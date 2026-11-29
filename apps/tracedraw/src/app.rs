@@ -1296,8 +1296,6 @@ pub struct App {
     /// The keys on the drawing as drawn this frame: each one's id and
     /// place (empty when they are not shown).
     pub touch_keys_shown: Vec<(&'static str, egui::Rect)>,
-    /// The strip that folds the panels away for a finger (touch_panels.rs).
-    pub touch_panels: crate::touch_panels::TouchPanels,
     /// A finger held down on one of those keys, and the finger drawing
     /// meanwhile (#2362, touch_modifiers.rs).
     pub key_fingers: crate::touch_modifiers::KeyFingers,
@@ -1485,8 +1483,6 @@ pub struct App {
     /// Eraser nib: thickness in mm and shape.
     pub eraser_width: f64,
     pub eraser_square: bool,
-    /// The eraser's shape: the nib, or a box, an oval or a lasso.
-    pub eraser_shape: crate::shape_tool::EraserShape,
     /// The Eraser on pictures (#3043): hardness, the share of the nib's
     /// radius erased fully before the edge fades out (0 to 1), and
     /// strength, how much of a pixel it erases at most (0 to 1).
@@ -1939,22 +1935,6 @@ pub struct App {
     >,
     pub rasterize_complex_effects: bool,
     pub show_bleed: bool,
-    /// Layout > Grids: the grid made last (replaced by the next one) and
-    /// the magazine and poster grid's settings and window.
-    pub grid_lines: Vec<tracedraw_core::document::GuideLine>,
-    pub page_grid: crate::layout_grids::PageGridForm,
-    pub show_page_grid: bool,
-    /// The square logo grid's cell and the clearspace distance, mm.
-    pub logo_cell: f64,
-    pub clearspace_mm: f64,
-    /// Object > Pattern Maker (pattern_maker.rs): its settings and window.
-    pub pattern_settings: crate::pattern_maker::Settings,
-    pub show_pattern_maker: bool,
-    /// The type the next Save As dialog starts at (File > Save As as
-    /// TraceDraw or CorelDRAW); None for the usual choice.
-    pub pending_save_cdr: Option<bool>,
-    /// The Free Transform box's drag in progress (free_transform.rs).
-    pub free_transform_drag: Option<crate::free_transform::Drag>,
     pub show_printable_area: bool,
     /// The printers' hard margins, read off the interface's thread: the
     /// printable area on the canvas and in Print Preview (#1924).
@@ -3467,7 +3447,6 @@ impl App {
             show_dockers: true,
             touch_mods: Default::default(),
             touch_keys_shown: Vec::new(),
-            touch_panels: Default::default(),
             key_fingers: Default::default(),
             touch_tap: Default::default(),
             copy_fingers: Default::default(),
@@ -3557,7 +3536,6 @@ impl App {
             brush_radius: 10.0,
             eraser_width: 6.35,
             eraser_square: false,
-            eraser_shape: Default::default(),
             eraser_hardness: 0.5,
             eraser_strength: 1.0,
             shadow_default: tracedraw_core::Shadow::default(),
@@ -3742,15 +3720,6 @@ impl App {
             view_plate_doc: std::cell::RefCell::new(None),
             rasterize_complex_effects: true,
             show_bleed: false,
-            grid_lines: Vec::new(),
-            page_grid: Default::default(),
-            show_page_grid: false,
-            logo_cell: 10.0,
-            clearspace_mm: 5.0,
-            pattern_settings: Default::default(),
-            show_pattern_maker: false,
-            pending_save_cdr: None,
-            free_transform_drag: None,
             show_printable_area: false,
             printer_margins: Default::default(),
             mask_outside_page: false,
@@ -9219,42 +9188,7 @@ impl App {
         })
     }
 
-    /// The page-space transform `t` applied to the chosen nodes of each
-    /// shape (in its own coordinates), as one undo step "Transform Nodes".
-    pub fn transform_chosen_nodes(&mut self, t: Affine) {
-        let mut by_shape: std::collections::BTreeMap<ShapeId, Vec<usize>> = Default::default();
-        for (id, i) in self.node_selection.clone() {
-            by_shape.entry(id).or_default().push(i);
-        }
-        let mut cmds = Vec::new();
-        for (id, idxs) in by_shape {
-            let Some(shape) = self.doc().find_shape(id).cloned() else {
-                continue;
-            };
-            let ShapeKind::Path { path, closed } = shape.kind.clone() else {
-                continue;
-            };
-            let local = shape.transform.inverse() * t * shape.transform;
-            cmds.push(Command::SetShapeKind {
-                shape: id,
-                kind: ShapeKind::Path {
-                    path: tracedraw_core::nodes::transform_nodes(&path, &idxs, local),
-                    closed,
-                },
-            });
-        }
-        if !cmds.is_empty() {
-            let _ = self.engine.run_batch("Transform Nodes", &cmds);
-        }
-    }
-
     pub fn transform_selection(&mut self, t: Affine) {
-        // Vector mode: with the Shape tool and nodes chosen, the transform
-        // moves, turns or scales those nodes, not the objects.
-        if self.tool == crate::tools::Tool::Shape && !self.node_selection.is_empty() {
-            self.transform_chosen_nodes(t);
-            return;
-        }
         if self.selection.is_empty() {
             return;
         }
@@ -10252,14 +10186,6 @@ impl App {
         }
     }
 
-    /// File > Save As as a TraceDraw or a CorelDRAW file: the Save As dialog
-    /// starts at that type (its version row shows when CorelDRAW).
-    pub fn save_as_format(&mut self, cdr: bool) {
-        self.pending_save_cdr = Some(cdr);
-        self.save_as_dialog();
-        self.pending_save_cdr = None;
-    }
-
     pub fn save(&mut self, save_as: bool) {
         self.save_with(save_as, false);
     }
@@ -10273,9 +10199,6 @@ impl App {
     }
 
     fn save_with(&mut self, save_as: bool, progress: bool) {
-        // Options > File Formats > Ask the type on Save: Save opens the
-        // Save As dialog (type and version) every time.
-        let save_as = save_as || self.settings.formats.ask_on_save;
         // A drawing from GitHub saves back as a commit (Save As saves a
         // file as usual).
         if !save_as && self.remote.is_some() {

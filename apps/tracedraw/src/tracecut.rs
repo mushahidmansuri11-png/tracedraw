@@ -1075,7 +1075,7 @@ impl App {
                     self.status = summary.clone();
                     return false;
                 }
-                self.tracecut_save_gcode(program, settings.cnc.dialect.extension());
+                self.tracecut_save_gcode(program);
                 true
             }
             Outcome::Laser { program, summary } => {

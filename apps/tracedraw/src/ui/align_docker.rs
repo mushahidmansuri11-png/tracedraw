@@ -516,12 +516,8 @@ pub fn align_distribute(app: &mut App, ui: &mut Ui) {
                 gap(ui);
             }
             if button(ui, Icon::Align(a), &tr(key), has, false).clicked() {
-                // With the Shape tool and two or more nodes chosen, the nodes
-                // align (as Object > Nodes does); else the objects do.
                 let to = app.align_to;
-                if !app.align_nodes_to(a) {
-                    app.align_with(a, to);
-                }
+                app.align_with(a, to);
             }
         }
     });

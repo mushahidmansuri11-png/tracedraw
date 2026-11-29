@@ -163,11 +163,9 @@ impl SaveAsState {
             });
         // A drawing without a file of its own starts at the type Options >
         // Global > File Formats chooses for new drawings (#613).
-        let cdr = app.pending_save_cdr.unwrap_or(
-            file.is_some_and(|f| crate::app::is_cdr_path(f))
-                || app.cdr_version.is_some()
-                || (file.is_none() && app.settings.formats.save_new_as_cdr),
-        );
+        let cdr = file.is_some_and(|f| crate::app::is_cdr_path(f))
+            || app.cdr_version.is_some()
+            || (file.is_none() && app.settings.formats.save_new_as_cdr);
         let cdr_faces = crate::app::cdr_font_faces(doc);
         let mut st = SaveAsState {
             dir_text: dir.display().to_string(),
