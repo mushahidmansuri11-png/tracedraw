@@ -60,6 +60,22 @@ To break to the next column at a given place, insert
 
 ![The Bullets dialog box](../../img/text-paragraphs-bullets.png)
 
+[[menu.text > menu.text.toggle_bullets]] (Ctrl+Shift+L) turns the bullets
+on or off without the dialog box: for the selected paragraph text, or
+for the paragraphs at the cursor while you type. The bullet keeps the
+symbol and indent set for it.
+
+In the same dialog box, [[dialog.bullet_color]] and [[dialog.bullet_style]]
+give the bullet or number a colour, bold and italic of its own instead of
+the first letter's. For a list inside a list,
+[[menu.text > menu.text.list_level_down]] sets the paragraphs one
+level deeper and [[menu.text > menu.text.list_level_up]] brings them back
+(the dialog box has the [[dialog.bullet_level]] too). Each level is set in
+by the [[dialog.bullet_level_indent]] and counts on its own, starting again under
+each paragraph above it. [[dialog.bullet_restart]] starts a number again,
+and [[dialog.bullet_continue]] goes on from the last number of its level
+after paragraphs without bullets.
+
 ## Drop caps {#drop-cap}
 
 A drop cap is a large first letter that spans several lines.
@@ -72,7 +88,13 @@ A drop cap is a large first letter that spans several lines.
 
 The letter is scaled so its top meets the top of the first line and it sits
 on the baseline of the last line it spans; the lines beside it are shortened
-to make room.
+to make room, as wide as the letter's ink (an italic letter leans out of
+its width), an accent on the letter drops with it, and the lines stay
+shortened down to the end of the tail of a g, y or j.
+
+The letter is still a character of the text: click it with the Text tool,
+or drag over it, to select it and change its colour, font or size as for
+any other letter.
 
 ![The Drop Cap dialog box](../../img/text-paragraphs-drop-cap.png)
 

@@ -43,3 +43,13 @@ the shadow on that edge, or into the middle for a flat shadow.
 [[menu.object > menu.object.clear_effect]] removes the shadow. To copy the
 shadow of another object, use
 [[menu.object > menu.object.copy_effect > menu.object.copy_shadow_from]].
+
+**Break Drop Shadow Apart** in the **Object** menu (<kbd>Ctrl+K</kbd>) makes the
+shadow a bitmap of its own, just behind the object. When the object also has a
+block shadow or an inner shadow, the command reads **Break Shadow Apart** and
+takes those off too: the block shadow as curves behind the object, the inner
+shadow as a bitmap in front of it. Select a detached shadow and drag with
+the [[tool.interactive_fill]] tool to give it a color gradient, or with the
+[[tool.transparency]] tool to fade it across the drag. A palette color
+(left or right click) gives a detached drop or inner shadow one color again.
+The shadow keeps its original soft edges.

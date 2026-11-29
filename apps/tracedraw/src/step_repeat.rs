@@ -213,13 +213,22 @@ impl App {
                 });
                 continue;
             }
+            // New ids for the objects inside a group or a PowerClip
+            // too, as in Step and Repeat (#3066).
+            let mut round = Vec::new();
             for s in &shapes {
-                let mut c = s.clone();
-                c.id = self.engine.new_shape_id();
+                let id = self.engine.new_shape_id();
+                let mut c = crate::app::reid_pub(s.clone(), id, &mut self.engine);
                 c.transform_by(t);
                 new_sel.push(c.id);
-                cmds.push(Command::AddShape { layer, shape: c });
+                round.push(c);
             }
+            crate::textflow::relink_copies(&shapes, &mut round);
+            cmds.extend(
+                round
+                    .into_iter()
+                    .map(|shape| Command::AddShape { layer, shape }),
+            );
         }
         if sr.marks {
             let mut path = BezPath::new();
@@ -266,7 +275,17 @@ impl App {
         } else {
             sr.dy
         };
-        Some(Vec2::new(dx, dy))
+        // An axis turned off moves the copies none that way; Left and Up
+        // turn the step round (#2572). The page's y runs down.
+        let along = |on: bool, back: bool, d: f64| match (on, back) {
+            (false, _) => 0.0,
+            (true, true) => -d,
+            (true, false) => d,
+        };
+        Some(Vec2::new(
+            along(sr.use_x, sr.left, dx),
+            along(sr.use_y, sr.up, dy),
+        ))
     }
 
     /// The preview of the copies an Apply would make, worked out again
@@ -326,12 +345,7 @@ impl App {
                     Vec::new()
                 },
             ),
-            None => (
-                (1..=key.settings.copies.max(1))
-                    .map(|k| step * k as f64)
-                    .collect(),
-                Vec::new(),
-            ),
+            None => (key.settings.offsets(step), Vec::new()),
         };
         // A quarter of a screen pixel, as the canvas flattens.
         let tol = 0.25 / self.view.zoom.max(0.05) as f64;
@@ -454,6 +468,86 @@ mod tests {
             .expect("a rectangle");
         app.select(vec![id]);
         (app, id)
+    }
+
+    /// Every object id in the drawing, those inside groups and
+    /// PowerClips too, and whether each is used only once.
+    fn ids_are_unique(app: &App) -> (usize, bool) {
+        fn walk(s: &tracedraw_core::Shape, ids: &mut Vec<ShapeId>) {
+            ids.push(s.id);
+            match &s.kind {
+                ShapeKind::Group { children } => children.iter().for_each(|c| walk(c, ids)),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    walk(frame, ids);
+                    contents.iter().for_each(|c| walk(c, ids));
+                }
+                _ => {}
+            }
+        }
+        let mut ids = Vec::new();
+        for l in app.doc().all_layers() {
+            l.shapes.iter().for_each(|s| walk(s, &mut ids));
+        }
+        let n = ids.len();
+        ids.sort_by_key(|id| id.0);
+        ids.dedup();
+        (n, ids.len() == n)
+    }
+
+    /// Two rectangles grouped, and the group selected.
+    fn app_with_group() -> App {
+        let (mut app, a) = app_with_rect();
+        let b = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(40.0, 10.0, 60.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("another rectangle");
+        app.select(vec![a, b]);
+        app.group_selection();
+        assert_eq!(app.selection.len(), 1);
+        app
+    }
+
+    /// Step and Repeat and Fill page give the objects inside a copied
+    /// group new ids, as Duplicate does: they kept the original's, so
+    /// the drawing held two objects of one id (#3066).
+    #[test]
+    fn copies_of_a_group_give_its_objects_new_ids() {
+        let mut app = app_with_group();
+        app.step_repeat.copies = 2;
+        app.step_repeat.dx = 0.0;
+        app.step_repeat.dy = 30.0;
+        app.step_and_repeat_apply();
+        let (n, unique) = ids_are_unique(&app);
+        assert_eq!(n, 9, "three groups of two");
+        assert!(unique, "Step and Repeat");
+        app.undo();
+
+        let mut app = app_with_group();
+        app.step_repeat.fill = true;
+        app.step_and_repeat_apply();
+        let (n, unique) = ids_are_unique(&app);
+        assert!(n > 6, "{n}");
+        assert!(unique, "Fill page");
+    }
+
+    /// Two instances of a group symbol reverted to objects give two
+    /// groups of their own objects, not the same ids twice.
+    #[test]
+    fn reverted_symbol_instances_give_objects_of_their_own() {
+        let mut app = app_with_group();
+        app.create_symbol_from_selection();
+        let first = app.selection.clone();
+        app.insert_symbol_instance(0);
+        let second = app.selection.clone();
+        app.select(first.into_iter().chain(second).collect());
+        app.revert_symbol_instances();
+        assert_eq!(app.selection.len(), 2);
+        let (n, unique) = ids_are_unique(&app);
+        assert_eq!(n, 6, "two groups of two");
+        assert!(unique);
     }
 
     /// #1197: the preview has a copy for each one Apply makes, at the
@@ -662,5 +756,92 @@ mod tests {
             assert!(c.x0 >= 50.0 - 1e-9 && c.x1 <= 150.0 + 1e-9, "{c:?}");
             assert!(c.y0 >= 100.0 - 1e-9 && c.y1 <= 200.0 + 1e-9, "{c:?}");
         }
+    }
+
+    /// #2572: an axis turned off adds nothing that way, so the copies go
+    /// along the other one only; Left and Up send them the other way.
+    /// Across and down at once (#4230): 3 across and 2 down make a grid
+    /// of 4 by 3 places, the rectangle in its corner, so 11 copies, each
+    /// at its own place, previewed the same; off, the 3 copies go along
+    /// the diagonal step as before.
+    #[test]
+    fn copies_go_across_and_down_at_once() {
+        let (mut app, _) = app_with_rect();
+        let sr = &mut app.step_repeat;
+        sr.copies = 3;
+        sr.copies_down = 2;
+        sr.mode_x = 0;
+        sr.dx = 30.0;
+        sr.mode_y = 0;
+        sr.dy = 20.0;
+        let step = app.step_and_repeat_step().expect("step");
+        assert_eq!(app.step_repeat.offsets(step).len(), 3, "off: a run");
+        app.step_repeat.grid = true;
+        let offsets = app.step_repeat.offsets(step);
+        assert_eq!(offsets.len(), 11);
+        assert!(offsets.contains(&Vec2::new(90.0, 40.0)));
+        assert!(offsets.contains(&Vec2::new(0.0, 20.0)));
+        assert!(!offsets.contains(&Vec2::new(0.0, 0.0)));
+        assert_eq!(app.step_and_repeat_preview().expect("preview").copies, 11);
+        let before = shape_count(&app);
+        app.step_and_repeat_apply();
+        assert_eq!(shape_count(&app), before + 11);
+        let mut places: Vec<(i64, i64)> = app
+            .selected_shapes()
+            .iter()
+            .map(|s| {
+                let b = tracedraw_core::geometry::Shape::bounding_box(&s.page_path());
+                (b.x0.round() as i64, b.y0.round() as i64)
+            })
+            .collect();
+        places.sort();
+        places.dedup();
+        assert_eq!(places.len(), 11, "every copy at its own place");
+        // One axis off: a run again.
+        app.step_repeat.use_y = false;
+        assert!(!app.step_repeat.is_grid());
+    }
+
+    #[test]
+    fn copies_go_along_one_axis_either_way() {
+        let (mut app, _) = app_with_rect();
+        let sr = &mut app.step_repeat;
+        sr.copies = 3;
+        sr.mode_x = 1;
+        sr.dx = 5.0;
+        sr.mode_y = 1;
+        sr.dy = 2.0;
+        // Both on, as before: across by 25 and down by 12.
+        assert_eq!(app.step_and_repeat_step(), Some(Vec2::new(25.0, 12.0)));
+        // Across only, to the left.
+        app.step_repeat.use_y = false;
+        app.step_repeat.left = true;
+        assert_eq!(app.step_and_repeat_step(), Some(Vec2::new(-25.0, 0.0)));
+        // Up only.
+        app.step_repeat.use_x = false;
+        app.step_repeat.use_y = true;
+        app.step_repeat.up = true;
+        assert_eq!(app.step_and_repeat_step(), Some(Vec2::new(0.0, -12.0)));
+        let before = shape_count(&app);
+        app.step_and_repeat_apply();
+        assert_eq!(shape_count(&app), before + 3);
+        let tops: Vec<f64> = app
+            .selected_shapes()
+            .iter()
+            .map(|s| tracedraw_core::geometry::Shape::bounding_box(&s.page_path()).y0)
+            .collect();
+        assert_eq!(tops.len(), 3);
+        for (k, y) in tops.iter().enumerate() {
+            assert!(
+                (y - (10.0 - 12.0 * (k + 1) as f64)).abs() < 1e-9,
+                "{tops:?}"
+            );
+        }
+        let xs: Vec<f64> = app
+            .selected_shapes()
+            .iter()
+            .map(|s| tracedraw_core::geometry::Shape::bounding_box(&s.page_path()).x0)
+            .collect();
+        assert!(xs.iter().all(|x| (x - 10.0).abs() < 1e-9), "{xs:?}");
     }
 }

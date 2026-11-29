@@ -13,7 +13,11 @@ aparecem e como a paleta de cores se comporta.
 - [[options.center_dialogs]]: as caixas de diálogo abrem no meio da janela;
   desligado, abrem onde você as deixou.
 - [[options.ui_shadows]] (menos sombras ajudam gráficos mais lentos).
+- [[options.translucent_menus]]: os menus abertos deixam o desenho aparecer por trás, com a [[options.menu_opacity]] ao lado da caixa (desligado por padrão).
 - [[options.colored_icons]]: cada grupo de ferramentas recebe uma cor própria.
+- [[options.docker_tabs_icons_only]]: as abas dos painéis nas laterais da
+  janela mostram só as figuras, com o nome na dica. Desligado, mostram a
+  figura e o nome, e uma coluna com mais abas do que cabem rola.
 - [[options.ui_size]]: o tamanho de menus, barras, ícones e painéis, em
   relação à escala que o sistema dá ao monitor (100% de início).
   [[options.reset_to_default]] volta a 100%. O tamanho da interface nunca muda
@@ -52,6 +56,12 @@ teclas do comando de menu, assim como linhas que os menus mostram só às vezes
 ferramentas** tem todos os botões das barras Padrão e Zoom: arraste dali de
 volta para a barra um botão que você tirou.
 
+Um comando arrastado para uma barra de ferramentas mostra ali a figura dele,
+ou o nome quando não tem figura. Na aba **Geral**, **Ícone** mostra a figura
+do comando: **Escolher...** abre as figuras dos outros comandos e das
+ferramentas, e um clique dá aquela ao comando, nos menus e nas barras;
+**Restaurar padrão** devolve a figura dele.
+
 ## Barras de comando {#command-bars}
 
 ![A página Barras de comando das opções de personalização](../../img/customize-customization-command-bars.png)
@@ -83,3 +93,15 @@ volta para a barra um botão que você tirou.
   início) ou abrir o [[options.palette_context_menu]].
 
 Veja [Paletas de cores](../color/palettes.md).
+
+## Menus de contexto {#context-menus}
+
+Em Personalização, escolha [[options.context_menus]] para gerenciar separadamente os 32 locais de menus de contexto. Selecione um local com [[options.context_menu_scene]], use [[options.context_menu_search]] para procurar uma operação e desmarque sua caixa para ocultá-la nesse local. As operações continuam nesta lista mesmo quando a seleção atual não pode usá-las.
+
+Todas as operações ficam visíveis por padrão. Cada local tem suas próprias escolhas: ocultar uma operação de objeto na tela de desenho não a oculta no painel Objetos. Listas dinâmicas, como camadas de destino e coleções de fontes, são gerenciadas como uma única operação, de modo que alterar seus nomes não redefine suas escolhas.
+
+[[options.context_menu_reset]] restaura o menu selecionado e [[options.context_menu_reset_all]] restaura todos os menus. [[dialog.ok]] salva as escolhas nas configurações do aplicativo; [[dialog.cancel]], Escape ou o botão de fechar restaura as escolhas existentes quando as Opções foram abertas. Os menus principais, os atalhos e a pesquisa de comandos continuam oferecendo os comandos originais.
+
+Expanda um submenu para ver seus itens recuados. Arraste a alça de uma linha ou use [[options.context_menu_move_up]] e [[options.context_menu_move_down]] para reordenar itens do mesmo nível. Mover um menu pai leva seus itens junto; não é possível mover um item para outro menu pai. A pesquisa mantém visíveis os menus pais dos resultados. Restaurar um menu redefine a visibilidade e a ordem; cancelar as Opções retorna ambas ao estado em que estavam ao abrir a caixa de diálogo.
+
+O menu das amostras da paleta do documento e sua entrada no Gerenciador de paletas têm configurações separadas. Os destinos dinâmicos mantêm sua própria ordem; a lista de estilos do documento conserva sua posição entre as ações estáticas de Estilos de objeto. Novas operações adicionadas em versões posteriores permanecem visíveis, após os itens salvos do mesmo nível.

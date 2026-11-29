@@ -370,7 +370,10 @@ impl App {
         }
         grow_row_to_fit(&mut t, r, c);
         t.refit();
-        if self.engine.undo_label() == Some("Edit Cell") {
+        // Not during a preview (a font pointed at in a list): undoing the
+        // typing there took it out of the preview's reach, and ending the
+        // preview took back everything, the table included (#4102).
+        if self.engine.undo_label() == Some("Edit Cell") && !self.engine.in_preview() {
             let _ = self.engine.undo();
         }
         let _ = self.engine.run_with_label(
@@ -578,7 +581,10 @@ impl App {
                     inner.height().max(0.1),
                 )),
                 align: cell.align,
-                para: tracedraw_core::ParagraphStyle::default(),
+                para: tracedraw_core::ParagraphStyle {
+                    vertical_align: cell.valign,
+                    ..tracedraw_core::ParagraphStyle::default()
+                },
                 on_path: None,
             },
         ))
@@ -621,11 +627,24 @@ impl App {
                         self.cell_insert(&commit);
                     }
                 }
-                Event::Text(t) | Event::Paste(t) => self.cell_insert(t),
+                Event::Text(t) => self.cell_insert(t),
+                // Cells copied in a spreadsheet app go over the cells from
+                // the active one on (#4146).
+                Event::Paste(t) if crate::table_clipboard::spreads_over_cells(t) => {
+                    let rows = crate::table_clipboard::parse_tsv(t);
+                    if !self.table_paste_rows(&rows) {
+                        self.cell_insert(t);
+                    }
+                }
+                Event::Paste(t) => self.cell_insert(t),
                 Event::Copy => {
                     let sel = self.cell_selected_text();
                     if !sel.is_empty() {
                         ctx.copy_text(sel);
+                    } else if let Some(e) = self.table_edit.clone() {
+                        // No characters chosen: the chosen cells, for a
+                        // spreadsheet app (#4146).
+                        self.copy_table_cells_to_system(e.shape, &e.cells);
                     }
                 }
                 Event::Cut => {
@@ -990,7 +1009,7 @@ fn grow_row_to_fit(t: &mut Table, r: u32, c: u32) {
 /// Widen each column to hold its widest text on one line (cell margins
 /// and a little room included), so no word of a converted text is cut;
 /// columns stay as wide as they were when the text is narrower.
-fn fit_columns_to_text(t: &mut Table) {
+pub(crate) fn fit_columns_to_text(t: &mut Table) {
     let para = tracedraw_core::ParagraphStyle::default();
     let mut widths = t.col_widths.clone();
     for cell in &t.cells {
@@ -1027,6 +1046,48 @@ fn cell_text(t: &Table, r: u32, c: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A selected table's right-click menu has the table's commands
+    /// (#2976): they add and delete rows, delete the table and merge the
+    /// cells, as from Text > Table; other objects do not offer them.
+    #[test]
+    fn the_context_menu_has_the_table_commands() {
+        use crate::ui::context::{object_menu, run_menu_row};
+        let fresh = || {
+            let mut app = App::headless();
+            app.table_rows = 3;
+            app.table_cols = 2;
+            app.create_table(Rect::new(0.0, 0.0, 100.0, 60.0));
+            app
+        };
+        let rows = |app: &App| app.selected_table().map(|(_, t)| t.rows());
+        let app = run_menu_row(&fresh, object_menu, "menu.table.insert_row_below")
+            .expect("Insert Row Below is in the menu");
+        assert_eq!(rows(&app), Some(4));
+        let app = run_menu_row(&fresh, object_menu, "menu.table.delete_row")
+            .expect("Delete Row is in the menu");
+        assert_eq!(rows(&app), Some(2));
+        let app = run_menu_row(&fresh, object_menu, "menu.table.delete_table")
+            .expect("Delete Table is in the menu");
+        assert!(app.doc().pages[0]
+            .layers
+            .iter()
+            .all(|l| l.shapes.is_empty()));
+        assert!(run_menu_row(&fresh, object_menu, "menu.table.merge_cells").is_some());
+        let rect = || {
+            let mut app = App::headless();
+            let id = app
+                .new_shape(tracedraw_core::document::ShapeKind::Rect {
+                    rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("rect");
+            app.select(vec![id]);
+            app
+        };
+        assert!(run_menu_row(&rect, object_menu, "menu.table.delete_row").is_none());
+    }
+
     #[test]
     fn new_tables_take_the_bar_defaults() {
         use tracedraw_core::{Color, Fill, Stroke};

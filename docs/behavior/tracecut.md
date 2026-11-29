@@ -98,7 +98,7 @@ damaged file gives no presets and is logged.
 ## Cut tools
 
 The Cut group lists, in this order: Plotter Output, CNC Toolpath,
-Weeding, Bridges, Cut Order, CutContour, Registration Marks, Find
+Laser Output, Weeding, Bridges, Cut Order, CutContour, Registration Marks, Find
 Duplicates and Find Crossings. A new window opens on Plotter Output.
 
 ### Plotter Output
@@ -197,13 +197,92 @@ Z<safe>` up; then `M5`, `G0` back over X0 Y0 and `M30`. Coordinates in
 millimetres with three decimals. Apply shows the toolpaths in red and
 the moves at the safe height in blue; the status line gives the
 toolpaths, the passes, the length milled and the time at the feed and
+plunge rates. OK saves a `.nc` file (also `.gcode`, `.ngc`, `.tap`)
+where you say; the drawing does not change.
+
 plunge rates. "G-code for" picks the controller: Generic (above), GRBL
 (`G21 G90 G94 G17`, ends `M2`, `.gcode`), Mach3/Mach4 (adds `G40 G49
 G80`, ends `M30`, `.nc`), LinuxCNC (as Mach3 with `G64 P<tolerance>`,
 ends `M2`, `.ngc`) and Fanuc style (`%` and `O0001` first, `M30` and `%`
 last, `.tap`); the cuts are the same. OK saves a `.nc` file (also `.gcode`, `.ngc`, `.tap`; the
 name offered follows the controller)
-where you say; the drawing does not change.
+**Plasma cutter mode** (a checkbox beside Laser; one of the two at a
+time, and plasma wins if both are set): the program has the dialect's
+header, then for every toolpath a rapid to its start at the safe Z, down
+to the **pierce height** (3.8 mm), `M3`, a pause of the **pierce delay**
+(0.5 s; `G4 P0.500`, in milliseconds on Fanuc), a move down to the **cut
+height** (1.5 mm) at the plunge rate, the cut at the feed rate, `M5` and
+back to the safe Z. The width is the kerf (a kerf of 0 cuts on the line),
+there is no spindle and no depth, and the time counts the pauses
+(`cnc::tests::a_plasma_program_pierces_waits_and_cuts_at_height`).
+
+### Laser Output
+
+G-code for laser cutters and engravers run by GRBL or Marlin, from the
+selection. The geometry is `tracedraw_tracecut::laser`.
+
+- **Laser layers**: each drawn object (groups opened, a clip frame by
+  its frame, outlines as live effects leave them) goes to the layer of
+  its outline colour, `#RRGGBB`, the solid fill's when it has no
+  outline, black otherwise (**Layers by** Colour, at first), or to the
+  document layer it is on (**Layers by** Document layer). The window
+  lists the layers of the selection, each with its colour.
+- **Mode** per layer: **Cut** (at first: 100 %, 8 mm/s, air on),
+  **Score** (30 %, 40 mm/s), **Engrave** (40 %, 120 mm/s, interval
+  0.1 mm) and **Skip**; a new mode starts from its own values. **Power**
+  0 to 100 % of **full power (S)** (1000 for GRBL, 255 for Marlin, set
+  again when the controller changes), **speed** 0.1 to 2000 mm/s,
+  **passes** 1 to 100, **line interval** 0.02 to 10 mm, **air assist**
+  (`M8`/`M9`). The settings are kept per layer name in the tool's
+  settings and presets.
+- **Order**: Engrave layers, then Score, then Cut, each in the order its
+  objects are stacked. Cut and Score outlines (flattened within the
+  curve accuracy, 0.02 mm at first) are planned like Cut Order from where
+  the head is, inner ones first (**Cut inner outlines first**, on at
+  first); a layer with several passes runs all its outlines once per
+  pass.
+- **Engrave**: horizontal lines `interval` apart fill the closed
+  outlines even-odd (holes and counters stay clear), run both ways; each
+  line starts **overscan** (2 mm) before its first stretch and ends that
+  far after its last with `S0`, and the gaps inside a line are crossed
+  with `S0` at the same speed. A layer gets at most 100000 lines (the
+  interval doubles past it).
+- **Program**: comments, `G21`, `G90`, then GRBL `M4 S0` (**dynamic
+  power**, at first) or `M3 S0`, Marlin `M3 I S0` (inline power). Burns
+  are `G1 X Y S F` (S and F written when they change, F in mm/min);
+  moves are `G0 X Y` (GRBL's laser mode keeps the beam off) or Marlin
+  `G0 X Y S0`. The end: `M9` if air was on, `M5` (Marlin `M5 I`) and a
+  move back to X0 Y0. X0 Y0 is the bottom-left corner of what burns (at
+  first) or the ruler origin. Numbers have up to three decimals.
+- **Destination**: a `.gcode` file (also `.nc`, `.ngc`, `.gc`), a port
+  path or `host[:port]` on the network as for Plotter Output. With
+  **Wait for each line's ok** (on) the program goes a line at a time,
+  comments and blank lines left out, each waiting up to 120 s for an
+  answer starting `ok`; `error`, `ALARM` or `!!`, no answer or a closed
+  connection stops the send, sends `M5` and the status line names the
+  line. Off, the program goes in one piece.
+- **Frame**: `M5` (or `M3 S` at **frame power**, 0 % at first), `G0` to
+  the bottom-left corner of what burns and `G1` round its box at **frame
+  speed** (50 mm/s), then `M5`; sent or saved like the program.
+- **Material test**: a grid of **columns x rows** (5 x 5, up to 20 x 20)
+  squares of **square size** (8 mm) and **gap** (2 mm), power from the
+  first to the last column (20 to 100 %), speed from the top row to the
+  bottom one (20 to 100 mm/s), each square engraved (at first), scored or
+  cut; with **Score the values** the power is scored above each column
+  and the speed left of each row in seven-segment digits (at 30 %, 40
+  mm/s). X0 Y0 is the grid's bottom-left corner, labels included.
+- **Save DXF for laser**: an R12 ASCII DXF in millimetres of the layers
+  that run: one `POLYLINE` per outline (curves flattened, closed flag
+  set), an outline repeated (same points within 0.001 mm, any start,
+  either way round) kept once, a DXF layer per laser layer named after
+  it (letters, digits, `-`, `_`) in the nearest of the first DXF
+  colours. No hatches and no text.
+
+Apply shows the cuts in red, scored lines and some of the engraving
+lines as scored lines, and the moves with the beam off; the status line
+gives the layers, the length burnt, the job's size and about how long it
+takes (moves counted at 6000 mm/min). OK saves or sends the program; the
+drawing does not change.
 
 ### Weeding
 
@@ -249,6 +328,11 @@ travel before and after.
 
 ### CutContour
 
+A picture with see-through pixels gets a new cut line round its opaque
+pixels (the outline the contour uses, see `contour.md`), not round its
+box; TraceCut reads pictures by that outline everywhere (#3245,
+`tracecut_cut::tests::a_picture_is_cut_round_its_opaque_pixels`).
+
 Marks the selected objects' outlines as cut lines for print and cut: OK
 gives them an outline in the spot colour named **CutContour** (added to
 the drawing's spot colours once, its stand-in 100 % magenta), a hairline
@@ -267,6 +351,19 @@ Separation colour space named CutContour (as for every spot colour), EPS
 and PostScript a Separation colour space with the ink's name and its
 process stand-in, and SVG, which has no spot colours, writes the colour
 and `data-spot-stroke="CutContour"` (`data-spot-fill` for a fill).
+
+**Bleed** (0 mm at first, up to 20 mm) adds, behind each object, a copy
+of its outer shape grown by that much, filled with the object's own
+colour (its fill, a fountain's first colour, a group member's fill, else
+its outline colour) and with no outline, named Bleed, so a print that
+shifts a little against the cut still runs past the line (#2098).
+**Merge overlaps** cuts each object, or each group, along the
+outer edge of all its parts welded: the objects keep their own outline,
+and a new path named Cut line, above them, carries the CutContour
+outline. A group always gets one such line round all its members, so
+the knife does not cut between overlapping parts. Both come in the same
+undo step and show in the preview (#2098,
+`tracecut_cut::tests::bleed_and_merged_cut_line_go_round_the_outer_shape`).
 
 ### Registration Marks
 
@@ -439,6 +536,9 @@ first), added as a group named Eyelets. The geometry is
   from the edge to an eyelet's centre); an eyelet in each of its four
   corners and more along its sides. An inset deeper than half the box
   puts the eyelets on its middle line.
+  The **placement** buttons (as in Banner Hems and Eyelets) choose the
+  corners and each side: bottom, top, left, right; a side takes its two
+  ends too. All are on at first (#2759).
 - **Along each closed curve**: every closed outline of the selection is
   offset inward by the distance from the edge (the offset Contour
   uses); an eyelet goes on every corner of the result (a turn sharper
@@ -452,7 +552,11 @@ first), added as a group named Eyelets. The geometry is
   corners, `count` in all). They are spread evenly by length, and
   eyelets closer than 0.001 mm are one.
 
-The preview shows the circles; the status line counts them.
+The preview is live, as for the Measure tools: it changes as soon as a
+setting or the selection changes, without Apply. Each eyelet is drawn
+as a grommet at its size (a metal ring round the hole) on a dashed blue
+line, the box or curve the centres follow (#2759); the status line
+counts them. OK adds the hairline circles of the holes.
 
 ### Box Maker
 
@@ -554,3 +658,16 @@ pass. CNC Toolpath cuts the open grooves on the line and the closed
 outlines outside or inside; Cut Order and Plotter Output take them as
 they take any outline. The status line gives the flat size and counts
 the grooves and cut lines.
+
+### Cutting Grid
+
+A grid of cut lines to cut a sheet into equal pieces (#2098): a frame
+with **columns** and **rows** of cells (4 by 4 at first, up to 500
+each), the outer frame first, then the inner lines down and across, as
+a group named Cutting grid. With **Size of the selection** (on at first) the
+grid takes the size of the selected objects' box and lies on it, so
+stickers or labels set out in rows are cut apart; without a selection,
+or with it off, it is **width** by **height** (100 mm at first, 1 mm to
+5 m), centred on the selection or on the page. The preview shows it
+live; the status line gives the cells and the size
+(`tracecut_make::tests::the_cutting_grid_goes_round_the_selection_in_one_step`).

@@ -15,9 +15,9 @@ baseline point; paragraph text: a frame with wrapping. Shortcut F8.
 | Alignment | left; justify stretches the spaces and the gaps beside Chinese and Japanese characters (a line with neither, between its letters), last line left |
 | Hyphenation | off; when on, at least 2 letters before and 3 after a break, from a compact pattern set (a vowel and consonant rule for words it leaves whole); digraphs (ch, ck, gh, ph, sh, th, wh, qu) stay together; words with a capital letter (names, acronyms) are never broken. Options > Text > Paragraph Text > Hyphenation patterns picks a hyphenation dictionary instead (`hyph_*.dic`, found where the spelling dictionaries are, see `writing-tools.md`): its first line names the character set; `LEFTHYPHENMIN` and `RIGHTHYPHENMIN` set the minimums (else 2 and 3); `%` and `#` lines are comments; `NEXTLEVEL` starts a second level of patterns, a word breaking where either level allows; patterns with a replacement (`/`) are left out. With a dictionary a capital first letter no longer stops a break (nouns in some languages); other capitals still do. A dictionary that is gone at start-up leaves the built-in patterns and a status message (`hyphen::tests::pattern_files`, `spell::tests::real_hyphenation_files`, ignored, over English, Brazilian Portuguese, German and Italian files: hy-phen-ation, com-pu-ta-dor, Haus-tür, Schiff-fahrt, in-for-ma-zione). Punctuation before or after a word (a comma at a line's end, quotation marks) is left aside and the letters between break; an apostrophe inside a word (' or ’) is kept for the patterns, and without a pattern file only the part after the last apostrophe breaks (#255, `hyphen::tests::punctuation_round_a_word_and_apostrophes_inside_it`). Text > Use Hyphenation turns hyphenation on or off for the selected texts (off when they all have it); while a text is edited it is the setting of the paragraphs at the caret, its check following them; with no text selected it is the setting new text takes (`writing_tools::tests::use_hyphenation_acts_on_the_selected_text`). Typing keeps a text's own hyphenation; it took the setting for new text, so editing a text turned its hyphenation on or off (#470, `writing_tools::tests::editing_a_text_keeps_its_hyphenation`) |
 | Chinese and Japanese line breaks | text written without spaces breaks between any two characters when one of them is Chinese or Japanese (ideographs, kana, full-width forms and their punctuation), except before a character that may not start a line (，。、；：？！ and their half-width forms, closing brackets and quotes such as ）」』】”’, iteration marks, ー and small kana) and after one that may not end a line (opening brackets and quotes such as （「『【“‘, and ￥ ＄ £ before a sum); the character before goes down to the next line with it. Latin text keeps breaking at spaces and hyphenation points (#847, `tests::cjk_punctuation_never_starts_a_line`) |
-| Columns | 1, gutter 5 mm |
-| Bullets | off; indent 5 mm, bullet "*" from the paragraph font |
-| Drop cap | off; 3 lines. The paragraph's first letter is scaled so it sits on the baseline of the last line it spans and its top meets the top of the first line's letters; the lines beside it are narrowed by its width plus 1 mm, so they wrap and justify inside the column |
+| Columns | 1, gutter 5 mm, equal widths, left to right. With Equal column width off (Text > Columns) each column has a width and the gap after it as typed (mm); the frame's width is shared in those proportions, so resizing the frame scales them. Right to left (horizontal text) fills the right-hand column first (#2192, `document::tests::column_boxes_share_the_frame`, `tests::uneven_columns_take_their_own_widths_and_order`) |
+| Bullets | off; indent 5 mm, bullet "*" from the paragraph font. Style: the symbol, or numbers 1, 2, 3 / a, b, c / A, B, C / i, ii, iii / I, II, III with a prefix (none) and suffix (".") and a start (1); a run of numbered paragraphs counts on, a paragraph without bullets or with a symbol ends it. Own font (off: the paragraph's first letter's), size 100 %, baseline shift 0, text frame to bullet 0 (the bullet sits that far past the left indent, the text a further indent past it), hanging indent on (off: the lines after the first start at the left indent, under the bullet) (#1443, `document::tests::bullet_numbers_count_runs_of_paragraphs`, `tests::numbered_bullets_count_the_paragraphs`). Own colour, bold and italic (off: the first letter's); a bullet of its own colour is drawn as a part of its own (#3682, `document::tests::bullets_of_their_own_colour_are_a_part_of_their_own`). List level 1 (up to 21), each level set in 6.35 mm and counting on its own, starting again under each paragraph of the level above; Restart starts a number again within a run, Continue goes on from the last number of its level after paragraphs without bullets; Text > Increase List Level and Decrease List Level move the bulleted paragraphs, a number taking the next of 1, a, i and a symbol the next of the plain bullets (#3685, `document::tests::list_levels_number_on_their_own`, `pick_drag_tests::list_level_menu_items_move_bulleted_paragraphs`) |
+| Drop cap | off; 3 lines. The paragraph's first letter is scaled so it sits on the baseline of the last line it spans and its top meets the top of the first line's letters; the lines beside it are narrowed by its width plus 1 mm, so they wrap and justify inside the column. A paragraph shorter than its drop cap leaves the letter beside the next paragraph's first lines, which are narrowed the same way; a next paragraph with a drop cap of its own starts below the letter |
 | Tabs | none of the paragraph's own: a left stop every 12.7 mm (half an inch) from the frame's left edge, Options > Text > Paragraph Text > Default tab spacing (see Tab stops below) |
 | Text on path | distance 0, offset 0, orientation "rotate letters" |
 
@@ -134,14 +134,66 @@ Text and Glyphs dockers and Options (default font):
   instead (#1754,
   `pick_drag_tests::arrows_in_the_font_field_step_the_selected_texts_font`,
   `ui::font_list::live_tests::arrows_in_the_font_field_with_no_text_open_the_list`).
+- English names (#1249): a family listed by a name in another language
+  (a Hindi, Japanese or other name the font's name table gives for a
+  language other than English, or a legacy name in another script) shows
+  its English name at the end of its row, small and light, so a name the
+  user cannot read still says which font it is. The EN button left of
+  Filter turns it off and on for every font list, kept with the
+  preferences (`font_english_names`, on at first). A Latin legacy name
+  ("Arial Narrow" of a face filed under "Arial") and an English name show
+  nothing more (`tracedraw_text::english_name`,
+  `tests::a_name_in_another_language_shows_its_english_name` in
+  `tracedraw-text`).
 - At the top of the list, the number of families shown and the Filter
   button (#867). It shows or hides the filter's choices beside the list,
   in the same popup (only one menu is open at a time, so a menu opened
   from the list closed it): a click there filters at once and leaves the
   list open (`ui::font_list::live_tests::the_filter_opens_inside_the_font_list`).
+  Left open, the choices show again the next time any font list opens,
+  also after a restart (`font_filter_open` in the settings). They scroll
+  beside the list in the height the list takes, so the popup has no
+  empty space under the list (until 0.45.0 they made it taller, #867).
   The choices, Clear filter at the top, in sections that fold:
   - Fonts shown: all fonts, installed fonts, the fonts in this drawing,
-    or, in the browser, the fonts to download.
+    or, in the browser, the fonts to download; and a box for the
+    protected system fonts alone, the families with a face in the
+    operating system's own font folders, which the Font Manager never
+    uninstalls (`FamilyInfo::system`, #867).
+  - My Collections, after Folders: Favorites and each collection made
+    in the Font Manager; a family shows when one of its faces is in a
+    collection checked, matched by the face's PostScript name as the
+    Font Manager keeps it (`FamilyInfo::face_keys`,
+    `traits::tests::collections_and_protected_system_fonts`, #867).
+  - Folders, right after Fonts shown: the folders added to the Font
+    Manager's libraries, once each, whatever subfolder a file lies in;
+    not the operating system's font folders, which Installed fonts
+    already stands for (`font_folders::the_filter_folders_leave_out_the_systems`,
+    a system folder added to the libraries is listed; until 0.45.0 they
+    were listed and came last, #867). Each shows the folder's
+    name, its path as the tip (`FontSystem::folder_of`, the deepest
+    library or system folder a file lies under, else its own folder;
+    `font_folders::fonts_count_as_in_their_library_folder`). Until
+    0.27.0 every subfolder was listed on its own (#867). The system's
+    folders left out (`system_font_roots`) are the ones the font database reads
+    at startup: on Windows `Fonts` under `SYSTEMROOT` and the user's
+    local and roaming `Microsoft\Windows\Fonts`; on macOS
+    `/Library/Fonts`, `/System/Library/Fonts`, each
+    `com_apple_MobileAsset_Font*` folder of the fonts downloaded on
+    demand under `/System/Library/AssetsV2` (one subfolder per font
+    inside), `/Network/Library/Fonts` and `~/Library/Fonts`; on Linux
+    the folders fontconfig lists (`FONTCONFIG_FILE`, else the user's
+    `fontconfig/fonts.conf`, else `/etc/fonts/local.conf`, and
+    `/etc/fonts/fonts.conf`), else `/usr/share/fonts`,
+    `/usr/local/share/fonts`, `~/.fonts` and `~/.local/share/fonts`
+    (`font_folders::system_folders_are_the_ones_the_database_reads`).
+    On Windows and macOS the Adobe Fonts Creative Cloud activates count
+    as installed too (#2741): its `Adobe/CoreSync/plugins/livetype/.r`
+    (or `r`) folder under the roaming `APPDATA` or `~/Library/Application
+    Support` holds them as files with no extension that Windows' font
+    registry does not list, so every file there that starts as a font is
+    loaded at startup, after the registry's list
+    (`font_folders::adobe_fonts_with_no_extension_are_loaded`).
   - Style: Serif, Sans serif, Script, Decorative, Monospaced, Symbol.
   - Weight: Light (below 350), Regular (350 to 599), Bold (600 and up),
     from each face's OS/2 `usWeightClass`; a variable font counts for
@@ -164,25 +216,6 @@ Text and Glyphs dockers and Options (default font):
   - Embedding rights: Installable, Editable, Preview and print,
     Restricted, Bitmap only, from OS/2 `fsType`; a family counts by its
     most restrictive face.
-  - Folders: the folders the fonts are in, as the Font Manager has them:
-    each folder added to the libraries, and the operating system's font
-    folders, once each, whatever subfolder a file lies in (the folder's
-    name, its path as the tip; `FontSystem::folder_of`, the deepest
-    library or system folder a file lies under, else its own folder;
-    `font_folders::fonts_count_as_in_their_library_folder`). Until
-    0.27.0 every subfolder was listed on its own (#867). The system's
-    folders (`system_font_roots`) are the ones the font database reads
-    at startup: on Windows `Fonts` under `SYSTEMROOT` and the user's
-    local and roaming `Microsoft\Windows\Fonts`; on macOS
-    `/Library/Fonts`, `/System/Library/Fonts`, each
-    `com_apple_MobileAsset_Font*` folder of the fonts downloaded on
-    demand under `/System/Library/AssetsV2` (one subfolder per font
-    inside), `/Network/Library/Fonts` and `~/Library/Fonts`; on Linux
-    the folders fontconfig lists (`FONTCONFIG_FILE`, else the user's
-    `fontconfig/fonts.conf`, else `/etc/fonts/local.conf`, and
-    `/etc/fonts/fonts.conf`), else `/usr/share/fonts`,
-    `/usr/local/share/fonts`, `~/.fonts` and `~/.local/share/fonts`
-    (`font_folders::system_folders_are_the_ones_the_database_reads`).
 
   In each section a family needs one of the choices ticked; of the
   OpenType features it needs every one ticked; it needs what every
@@ -268,6 +301,20 @@ formatting of the character before it, and linked frames reflow
 `ops2::text_dialog_tests::char_edits_keep_what_both_texts_share`).
 A double click on a text still edits it in place.
 
+The dialog is a window the user sizes, the box filling it (#3270), with
+a second row under the formatting row: the text's alignment (No align,
+Left, Centre, Right, Justify), set with OK in the same undo step; Change
+case (Sentence case, lowercase, UPPERCASE, Title Case, tOGGLE cASE) on
+the selected characters, all of them without a selection, each keeping
+its formatting; a zoom of the box from 50 to 400 % (the text on the page
+keeps its size); Show marks, spaces as grey dots and tabs as grey arrows,
+one character for one so the cursor keeps its place (paragraph ends are
+not marked); Import Text, which adds the characters of a TXT, RTF or
+DOCX file at the end of the box; and Spell Check, which keeps the box's
+text and opens Writing Tools on its Spell Check page
+(`ui::dialogs::edit_text_tests`). The box shows the characters in its
+own font, not the text's.
+
 ## Editing in place
 
 Clicking text with the Text tool (or double-clicking it with the Pick
@@ -284,7 +331,11 @@ concatenated spans; the layout's line boxes give its place on the page.
 | Up / Down | the same x on the previous / next line (the x is remembered across moves) |
 | Home / End, Ctrl+Home / End | line start / end, text start / end |
 | Ctrl+A | select all |
+| Text > Show Non-Printing Characters | while a text is edited, each space shows as a dot, a tab as an arrow across its width, a paragraph end (Enter) as a pilcrow after the line's last letter and a line break (Shift+Enter) as a bent arrow, blue on a white edge; they go when the editing ends and are never printed or exported. The option was kept and saved but showed nothing (#3271, `text_editing::tests::non_printing_characters_show_while_editing`) |
 | Mixed directions (an Arabic or Hebrew word in English text, or the other way round) | the Unicode bidirectional algorithm gives each character its level, the first strong letter setting the direction; it is worked out for each run of one formatting between tabs and line ends, so a direction change across differently formatted characters keeps them in text order. Each run of one level is shaped its own way; lines break in text order and each line shows its runs in display order: Arabic typed after "Asasa " reads right to left, joined, to the right of it, and a paragraph too narrow for "Hi مرحبا بك" keeps "Hi مرحبا" on the first line; digits inside right-to-left text read left to right (#628, `tracedraw_text::tests::mixed_text_is_cut_into_runs_of_one_direction`, `tracedraw_text::tests::lines_are_seen_in_bidi_order`, `tracedraw_text::tests::mixed_directions_lay_each_run_its_own_way`, `tracedraw_text::tests::mixed_paragraph_text_breaks_in_text_order`, `pick_drag_tests::right_to_left_typed_after_english_runs_right_to_left`) |
+| A text begun in Hebrew or Arabic | its first letters typed (or pasted) into an empty text that is left aligned or not aligned, the default, align it to the right: artistic text grows to the left of the click and paragraph text starts at the frame's right edge, as right-to-left text is read. A text whose first letter is Latin (digits and spaces do not count) keeps its alignment, and an alignment chosen later stays (discussion #2122, `text_editing::tests::a_text_begun_in_hebrew_runs_from_the_right`) |
+| Text direction (discussion #2670) | the Text docker's Paragraph section has Direction, Left to right (the default) or Right to left, for the paragraphs acted on. Right to left runs the bidirectional algorithm with a right-to-left base: each line starts at the right, Latin words and digits keep their order inside their run, a full stop or other neutral character at a run's end goes to the right-to-left side (the left), and a right-to-left word after Latin ones goes to their left. The left and right indents change sides and the first line's indent goes to the right. Turning text right to left aligns left-aligned (or not aligned) text right, and turning it back aligns right-aligned text left. Saved as `direction: right_to_left` in the paragraph's style; older files read as left to right (`tracedraw_text::tests::a_right_to_left_paragraph_runs_from_the_right`, `document::tests::text_direction_defaults_to_left_to_right_and_round_trips`). Full justify sets a right-to-left paragraph's last line from the right edge (set right to left, or right to left by its first strong letter, Hebrew or Arabic); it was set from the left like a left-to-right one's (#3216, `tracedraw_text::tests::a_justified_right_to_left_paragraph_ends_at_the_right`) |
+| Kashida (#3827) | the Text docker's Paragraph section has Kashida (Off, the default; Low; Medium; High), shown for a right-to-left paragraph or text with Arabic-script letters. In a justified line of Arabic, Persian or other Arabic-script text it stretches the joins between connected letters with the face's kashida (U+0640) drawn widened, instead of only widening the spaces: each word stretches one join, the best place by the usual preference (after a typed kashida, after the seen and sad letters, before a final heh or hah, before a final alef, lam, kaf or gaf, before a final reh, waw, ain, qaf or feh, before a final yeh, then any other join), the last of equal places. A join is only between a letter that connects forward and one that connects back (the Unicode joining types): never after alef, dal, reh, waw or hamza, never between lam and the alef after it, never at a line's end. Low gives the joins about a third of the line's room, at most half an em each; Medium about two thirds, at most an em; High all of it, at most two and a half ems; what they do not take widens the spaces, and a line without spaces gives them all. A face without a kashida glyph stretches nothing. The line breaks do not change. Writers that keep text as text get each kashida as a glyph widened by its transform, with no characters, so copied text has none. Saved as `kashida` in the paragraph's style; older files read as Off (`tracedraw_text::tests::a_justified_line_stretches_the_best_join_of_each_word`, `tracedraw_text::tests::justified_arabic_stretches_joins_with_kashida`, `tracedraw_text::kashida::tests`) |
 | Right-to-left text (Arabic, Hebrew) | the caret before a letter is at its right end and the end of the text at its left; a selection shades the letters it holds, all of them after Ctrl+A, where it used to shade only the first letter (#629, `tracedraw_text::tests::right_to_left_carets_run_from_the_right`, `pick_drag_tests::select_all_in_right_to_left_text_highlights_all_of_it`); character backgrounds and a callout's box cover such text too, mixed directions included (`callouts::tests::text_boxes_and_backgrounds_cover_mixed_direction_text`) |
 | Ctrl+B / I / U | toggle bold, italic, underline on the selection, or on the whole text without one |
 | Ctrl+C / X / V, Edit > Cut / Copy / Paste / Delete, the toolbar's buttons, the right-click menu | act on the characters of the text being edited, never on the object (#1377): Copy keeps the selected characters with their formatting (font, size, colours, outline, every character setting) for a paste into a text here and puts their plain text on the system clipboard for other programs (line breaks as the system's line end); Paste puts them back with their formatting while the clipboard still holds that text, also into another text (characters showing their text's own fill or outline get it as theirs where the texts differ), and pastes text copied elsewhere as it is, in the style at the caret. Objects copied with Edit > Copy (SVG on the system clipboard) paste their text with its formatting, never the SVG markup; Cut and Paste are one undo step each. Copied characters are the last copy (they replace objects copied before) and, pasted with the Pick tool, make an artistic text of them with their formatting and their text's fill and outline (`text_editing::tests::copied_characters_pasted_outside_a_text_keep_their_colours`). The right-click menu while editing has Undo, Cut, Copy, Paste, Delete, Select All (and Insert Placeholder Text in a paragraph frame) and Properties. On the desktop the clipboard is read when Paste is chosen from a menu; in the browser a menu's Paste has only the characters copied here, Ctrl+V the clipboard's text; on Android the system clipboard is read first (#1378, `text_editing::tests::copied_characters_keep_their_colours_when_pasted`, `text_editing::tests::copied_objects_paste_their_text_not_their_markup`) |
@@ -296,6 +347,7 @@ concatenated spans; the layout's line boxes give its place on the page.
 | Undo of typing | the typing of one editing session of one text is one step ("Edit Text"); a session folds keystrokes only into its own step, while it is the last one, so editing another text never touches it (#373, `text_editing::tests::editing_a_second_text_keeps_the_edit_of_the_first`) |
 | Undo of a new text | a text started with a click of the Text tool is made in one step with its first characters ("Create Object"): the font, size or colour picked for it before typing and the typing that follows while nothing else happens join that step, so one Undo takes the whole text back and never leaves an empty text object. An artistic text started and left with no characters leaves no object and no undo step (an empty paragraph text frame stays, #1822); a text emptied by deleting its characters goes in the step that emptied it, so Undo gives it back with its characters (#1481, `text_editing::tests::undoing_a_new_text_leaves_no_empty_text`, `text_editing::tests::a_style_given_before_typing_joins_the_new_text`, `text_editing::tests::a_new_text_left_empty_leaves_no_step`, `text_editing::tests::a_text_emptied_comes_back_with_its_characters`) |
 | Typing while a field has the keyboard (the font search field, a docker's box) | goes to the field only; the text waits until the field lets the keyboard go (#342, `pick_drag_tests::typing_in_a_focused_field_leaves_the_edited_text_alone`) |
+| Drawing while typing | the rest of the page stays as drawn; only the edited text is drawn anew, in a small picture over it (#3904). A text inside plain groups is drawn the same way, where its groups put it; inside a see-through group, or one with effects, a shadow or a mask, or inside a clip frame, the whole page is drawn (#4156, `text_editing::tests::grouped_text_is_typed_with_the_overlay`). Editing a text already on the page starts drawing the page without it; until that is done the text's box is drawn with all it holds over the paper, so each letter shows at once (#4156, `text_editing::tests::existing_text_shows_typing_before_the_page_without_it_is_drawn`). The caret, the marks of non-printing characters and the letters drawn share one layout of the text (#4172) |
 
 The caret is a black bar on a white edge, so it shows on the white page
 and on dark fills whatever the interface theme; selected characters are
@@ -424,6 +476,14 @@ together keep their stacking order
 `text_effect_tests::break_apart_keeps_the_hole_of_a_single_warped_letter`,
 `text_effect_tests::breaking_several_warped_texts_keeps_the_stacking_order`).
 
+The Text tool edits a text inside a group, a clip frame or a grouped
+blend where it is drawn, through an envelope, a perspective or another
+warp on the group (#2169). The caret goes by the letter clicked, as on
+a text of its own: through a warp, the point is taken back to where the
+letters are laid out by drawing a grid over the text through the same
+warp and keeping the grid point drawn nearest the click (#3010,
+`text_editing::tests::a_click_in_an_enveloped_grouped_text_puts_the_caret_by_the_letter`).
+
 Text takes blends (with another text or any object) and extrusions like
 any other object; the steps and sides follow the letters' outlines
 (`text_effect_tests::the_blend_tool_blends_two_texts_and_a_text_with_a_shape`,
@@ -473,6 +533,14 @@ rings as curves).
 
 ## Paragraph text frames
 
+- Alt held on a side handle of the Pick tool stretches a paragraph
+  text's letters with its frame (#1553): the lines stay as they are.
+  Across, the character width takes the scale; up and down, the size
+  (and baseline shifts, and line spacing set in points) does, the
+  character width giving it back so the letters keep their width.
+  Tables do the same to their cells' text. While dragging, the text
+  shows as a plain stretch (`text_frames::tests::alt_on_a_side_handle_stretches_the_letters_with_the_frame`).
+  Corner handles keep Alt for free scaling of the frame.
 - A paragraph text's bounds are its whole frame (with the letters, when
   they run over it): the selection handles sit on the frame, a click
   anywhere in it picks the text, and alignment and snapping use it.
@@ -490,6 +558,13 @@ rings as curves).
   into the next frame of a linked chain. Options > Text > Show Text Frames (on by default, kept between
   sessions) shows every frame; off, only the selected and edited ones
   show.
+- An empty frame that is shown, with no text flowing into it and not
+  being edited, has a grey hint in its middle ("Click here with the Text
+  tool to add paragraph text", `canvas.empty_text_frame_hint`). It is
+  on screen only, like the frame line, and is left out where the frame
+  is too small on screen to hold it
+  (`text_frames::tests::an_empty_frame_shows_a_hint_until_it_has_text`,
+  #2524).
 - Scaling a paragraph text with the Pick tool's handles, or with the
   property bar's size and scale fields, changes its frame and the text
   flows anew in it; the letters keep their size and the text's transform
@@ -546,8 +621,18 @@ on its own line, which is why the lines are joined first.
   afterwards flows on into the empty one (picked first, the empty frame
   took the whole text and the frame it came from was left empty;
   `textflow::tests::linking_to_an_empty_frame_keeps_the_source_text_whatever_the_order`).
-- Deleting a frame of a chain (Delete, Cut, or a group or clip frame
-  holding it) removes only the frame: the frames left are linked to one
+- The flow joins the step of the change that made it: linking, an edit
+  of the text (typing, Edit Text) and a move, scale or resize of a frame
+  are one Undo each, the text going back to the frames it was in. The
+  flow was a step of its own, so one Undo left the frames linked, or the
+  frame at its new size, with the text flowed as before
+  (`textflow::tests::a_change_to_linked_frames_and_its_flow_are_one_undo`).
+- Copies of a whole chain (Duplicate, Paste, Step and Repeat and the
+  Transformations docker's copies) are a chain of their own; a copy of
+  only some of its frames is in no chain
+  (`textflow::tests::transformation_copies_of_a_chain_are_linked`).
+- Deleting a frame of a chain (Delete, Cut, a group or clip frame
+  holding it, or the page or layer it is on) removes only the frame: the frames left are linked to one
   another in their order and the chain's whole text flows anew over them,
   so the frame after the deleted one shows what it showed and the last
   frame takes the rest (with the overflow mark when it does not fit). A
@@ -559,7 +644,8 @@ on its own line, which is why the lines are joined first.
   `deleting_the_last_frame_of_a_chain_keeps_its_text`,
   `deleting_a_frame_of_a_chain_of_two_leaves_one_frame_with_all_the_text`,
   `cutting_a_frame_of_a_chain_keeps_its_text`,
-  `deleting_a_group_holding_a_frame_of_a_chain_keeps_its_text`).
+  `deleting_a_group_holding_a_frame_of_a_chain_keeps_its_text`,
+  `deleting_a_page_or_layer_holding_a_frame_of_a_chain_keeps_its_text`).
 - Text > Convert keeps the letters in place both ways: the new frame
   (paragraph text) is the text's own box plus 2 mm, and the new text is
   moved so that its first letter sits where the old one's did, in the
@@ -767,6 +853,18 @@ every text holds the whole text.
   upturned T (centre stop) and a T with a dot (decimal stop). A
   paragraph with no stops shows the default grid (Default tab spacing,
   12.7 mm unless set) in a lighter colour.
+  - With the rulers shown and the frame upright (its top edge level,
+    not turned or mirrored), the strip is the page's own horizontal
+    ruler over the frame's width, as in the reference program: no strip
+    is drawn on the page; the frame's width shows lighter in the ruler
+    between two lines, the ruler's ticks and numbers stay, and the stops
+    and indent markers stand in it. Everything below works there the
+    same (a stop dragged more than 18 points below the ruler goes, the
+    lines of a drag run down the drawing). A drag from the ruler beside
+    the frame still pulls out a guideline, and a right click there opens
+    the ruler's menu. A turned or mirrored frame, or rulers hidden, keep
+    the strip along the frame's top edge (#1912,
+    `pick_drag_tests::the_tab_ruler_is_the_page_ruler_over_the_frame`).
   - A click on the strip away from a marker adds a left stop there.
   - A drag of a marker (within 6 points) moves it, by 0.1 mm, with a
     line down the frame where it would go; a drag starting away from a
@@ -805,6 +903,18 @@ every text holds the whole text.
     style change as the Text docker's indent fields). A click on a
     marker adds no stop
     (`pick_drag_tests::the_tab_ruler_drags_the_left_and_right_indents`).
+  - First-line and hanging indent (#3911): the first line's indent has
+    a triangle of its own hanging from the outer edge at the left indent
+    plus the first-line indent, and the left indent's triangle sits
+    below it, pointing up at it. A press in the outer quarter takes the
+    first line's, in the quarter below it the left indent's. Dragging
+    the first line's sets the first-line indent (counted from the left
+    indent; left of it is a hanging indent), the first line staying
+    between the frame's left edge and 1 mm short of the right indent.
+    Dragging the left one moves every line, the first line keeping its
+    place from it. The text flows while it moves and each drag is one
+    undo step
+    (`pick_drag_tests::the_tab_ruler_drags_the_first_line_indent`).
 - `.cdr` (#1852, see `docs/cdr-format.md`): opening reads each
   paragraph's stops, from the style table's tab entries (versions 7 to
   15) or the `tabs` member of the paragraph style string (16 on); the
@@ -892,6 +1002,13 @@ the preferences, `text_sections_closed`).
   made by mistake changed the font of every new text without a word
   (`pick_drag_tests::a_size_picked_with_nothing_selected_asks_before_changing_the_default`).
   The Enter that applies a typed size does not answer the question.
+  Bold and Italic clicked with no text selected ask the same; an
+  alignment picked so becomes that of new text. Bold, italic or an
+  alignment given to a selected text stay that text's: a new text
+  starts with those of new text, and the bar shows them again once no
+  text is selected; every new text took the bold, italic or alignment
+  given last (#2346,
+  `pick_drag_tests::bold_italic_and_alignment_of_a_text_do_not_go_to_new_text`).
 - Labels show without a trailing colon.
 
 ## Glyphs docker
@@ -916,6 +1033,12 @@ Window > Panels > Glyphs. From the top:
 - A search field: a character or characters ("é", "aB") keeps those; a
   code point with a U+ or 0x prefix, or bare hex digits with at least one
   digit ("20AC", "004"), keeps the characters whose code starts with it.
+  A word of three Latin letters or more keeps instead the characters whose
+  Unicode name holds every word typed, in any case ("euro" finds the
+  euro sign, "arrow right" the rightwards arrows; #1328). The names
+  are read once per font, the first time a name is searched in it, and
+  the result is worked out again only when the font, the range or the
+  search changes.
 - An info line: the code point, the character and its range of the glyph
   last under the pointer, and the keystroke that types it when code page
   1252 has it ("Keystroke: Alt+0169" for ©, `keystroke`). While text is
@@ -1016,6 +1139,15 @@ alternates (`salt`), Swash (`swsh`); then Superscript and Subscript.
   Character section and on the Shape tool's property bar; they act on
   the selected characters while editing, on the chosen character nodes
   with the Shape tool, else on every character of the selected texts.
+- Character width (#2190): the letters narrowed or widened about their
+  origin, as a percentage of their own width (1 to 1000 %, 100 = as the
+  font draws them); their advances follow, their height stays with the
+  size, and the range kerning keeps counting in the full size
+  (`TextSpan::width_pct`, left out of the file at 100 %; exports carry
+  the font's glyphs with the width,
+  `tests::character_width_scales_letters_and_advances`). The field
+  (an A over a double-headed line) is on its own row in the Text panel's Character
+  section and on the Shape tool's property bar.
 - Paragraph: Character spacing (percent of the width of a space, -100 to
   2000, added after every character) and Word spacing (percent of the
   space's own width, 0 to 2000), besides line spacing.
@@ -1025,11 +1157,23 @@ alternates (`salt`), Swash (`swsh`); then Superscript and Subscript.
 
 ## Shape tool on text
 
+- The property bar has the text fields the Text tool's bar has (font,
+  size, bold, italic, underline, strikethrough, alignment and the
+  rest), then the character offsets and angle, the character width
+  and the Superscript (X²) and Subscript (X₂) buttons (#2164): a click
+  sets the chosen characters' position, a click on the lit button puts
+  them back on the baseline (see OpenType features, superscript and
+  subscript). They act on the
+  characters whose nodes are chosen, else on the whole text
+  (`text_path_bar::tests::the_shape_tool_shows_the_text_fields_on_a_text`,
+  #2365).
 - A node at the lower left of every character (of its own glyph, in right-to-left text too, each under its letter in reading order, #474,
   `text_nodes::tests::right_to_left_characters_have_their_nodes_under_their_glyphs`), on its (shifted)
   baseline; newlines have none. Click chooses one, Ctrl+click adds or
   removes, Shift+click adds, a marquee (rectangular or freehand) chooses
-  the nodes inside. Chosen nodes are filled. A second click on a node
+  the nodes inside; with Shift held it adds them to the chosen ones, so a
+  line at a time can be added (#2331,
+  `pick_drag_tests::shift_marquee_adds_character_nodes`). Chosen nodes are filled. A second click on a node
   within the double-click time and distance counts as a click: a quick
   Shift+click on the next character's node, a few pixels away, adds it
   too; it used to select the text again and let go of the chosen
@@ -1057,12 +1201,23 @@ alternates (`salt`), Swash (`swsh`); then Superscript and Subscript.
   space. The Interactive vertical spacing arrow, below the lower left
   corner, changes line spacing so the last baseline follows the pointer:
   `leading' = leading * (pitch - dy / (lines - 1)) / pitch`.
+  Each arrow has a head at both ends, left and right or up and down, as
+  the spacing goes both ways (#2985,
+  `canvas::node_look_tests::spacing_arrows_point_both_ways`).
 - The arrows act on every paragraph of the text, those with spacing of
   their own too, so they keep their differences: the character or word
   spacing change (in percent) is added to each paragraph's, and each
   paragraph's line spacing is multiplied by the same factor. One undo
   step per drag.
-- Text fitted to a path shows no character nodes.
+- Text fitted to a path has a node at each letter too, where it stands
+  along the path (#3252): chosen as above, and dragging one moves the
+  chosen letters along the path and away from it as the path runs at
+  the first of them (the move becomes their offsets: the horizontal
+  offset carries a letter that far along the path, turned with it,
+  instead of off to the side). It keeps the horizontal spacing arrow
+  only (#193)
+  (`text_nodes::tests::text_on_a_path_has_character_nodes_that_move_along_it`,
+  `tracedraw_text`: `tests::a_character_moved_sideways_on_a_path_moves_along_it`).
 
 ## Placeholder text
 
@@ -1339,6 +1494,24 @@ stand-in next to each missing family: "Arial (Liberation Sans)".
   the path, upside down; mirror horizontally reads the text from the
   path's end, letters mirrored; both together turn the text half round
   onto the other side, reading the other way (the older single mirror).
+- Text on path, the letters' turn: a letter stands turned to the
+  path's direction at its middle. Along a curve (pieces of the
+  flattened path turning less than 20 degrees from one to the next)
+  the direction turns smoothly from piece to piece, so letters round a
+  circle follow it within a fraction of a degree; at a sharper corner
+  each piece keeps its own direction (#2715,
+  `document::tests::text_baselines_turn_smoothly_round_a_curve_and_keep_corners`).
+- Text on path, editing it: with the Text tool the caret stands on the
+  path, at the place of the letter it is before, as tall as the line and
+  turned to the path's direction there; the selection is one band per
+  selected letter, each turned with its letter; and a click or drag picks
+  the letter nearest along the path to the point clicked (#2423,
+  `text_path::tests::the_caret_of_a_text_on_a_path_stands_on_the_path`).
+  Round a closed path the letters that go on past its start (the
+  right half of a text centred on the top of a circle) are clicked
+  where they stand: a point is measured along the line from the side
+  of the gap nearer the text's middle, not a whole round back (#2714,
+  `text_path::tests::every_letter_round_a_circle_can_be_clicked`).
 - Fit text to frame: scale size so the paragraph fills the frame height.
 - Underline and strike lines: thin `= size / 14`, thick `= size / 7`;
   a double line is two thin lines a thin line apart; the underline hangs
@@ -1348,6 +1521,22 @@ stand-in next to each missing family: "Arial (Liberation Sans)".
   `0.6 size` and stroke `size / 14`, centred on the glyph's advance,
   `0.35 size` above the baseline; the advance grows to at least
   `1.3 size`.
+
+## Text height and sorted lines
+
+- Text > Text Height... (#4094, `text_height.rs`): the size typed as
+  the height of the capitals on the page, mm in the model: the outline
+  of an H in the first character's font and size (an x when the text
+  has no capital letter), times the object's vertical scale. Every
+  span's `size_pt` and `baseline_shift_pt` are multiplied by
+  `wanted / measured`; one undo step for all the selected texts.
+- Text > Sort Lines (#4078, `quick_commands.rs`): A to Z, Z to A
+  (lower-cased, runs of digits compared by value), or by the first
+  number of each line (an optional minus sign before it, a decimal part
+  after a point or a comma), smallest or largest first; lines without
+  a number after the others, blank lines last, the sort stable. Lines
+  are split at `\n`; each keeps its spans, so its formatting and its
+  paragraph format go with it. No undo step when no line moves.
 
 ## Checks
 
@@ -1477,6 +1666,13 @@ stand-in next to each missing family: "Arial (Liberation Sans)".
   at once. Otherwise the status bar asks for a click on the path (a
   right-click cancels): the selected text goes on it, or with no text
   selected an empty text starts on the path, ready to type.
+- A text squeezed or stretched on one axis (a side handle of the Pick
+  tool) keeps its letters' shape on the path: the squeeze goes into the
+  character width (`width_pct`, times the x axis's length over the y
+  axis's) and the transform keeps only the even scale, the turn and the
+  place, one undo step with the fit; before, the letters standing on
+  the sides of a circle were squeezed across (#3485,
+  `text_path::tests::a_squeezed_text_keeps_its_letters_on_a_circle`).
 - While it waits, the pointer over a path or within 150 screen pixels of
   one shows the selected text where a click puts it: its letters
   outlined in blue, the line they stand on dashed, a dashed line from
@@ -1530,8 +1726,22 @@ stand-in next to each missing family: "Arial (Liberation Sans)".
   preferences: a drag off the path then moves the text away from it in
   whole steps,
   `text_path::tests::tick_snapping_moves_the_text_off_the_path_in_steps`),
-  Mirror horizontally and Mirror vertically (pressed while on) and
-  Straighten Text. Mirror horizontally flips the letters left to right
+  Mirror horizontally and Mirror vertically (pressed while on),
+  Follow path and Straighten Text. Follow path (off by default, shown
+  while the path the text was fitted to is in the drawing; the text keeps
+  the path's identity in its object data, `text_path.follow`) fits the
+  text again whenever the path's outline changes, in the step that
+  changed it: moved, resized or reshaped, the distance, offset and
+  placement kept; on a closed path the start keeps its share of the
+  outline's length. Undo takes both back; a deleted path leaves the text
+  as it is (#3571, `text_follow::tests`).
+  The three lists show the current setting as a small
+  diagram next to a separate arrow area in the bar. Open a list to see
+  the diagrams and hover over a choice to read its name. The guide line
+  shows how the letters turn, which part of the
+  letters touches the guide, or where along the guide the text sits.
+  Use Up or Down to move between choices and Enter to apply one.
+  Mirror horizontally flips the letters left to right
   (the text reads the other way along the path), Mirror vertically
   turns them upside down onto the path's other side, and both together
   turn the text round by 180 degrees. The mirrors keep the letters where they are along
@@ -1540,6 +1750,16 @@ stand-in next to each missing family: "Arial (Liberation Sans)".
   the end one (and back), the centre one staying
   (`ops2::tests::text_goes_where_the_path_is_clicked_and_mirrors_keep_it_there`,
   `ops2::tests::the_horizontal_mirror_keeps_text_on_a_line_in_place`).
+  The Pick tool's own Mirror horizontally and Mirror vertically (the
+  object fields, the Arrange menu, the toolbar) on a selection holding a
+  fitted text, alone or with its circle or curve, mirror the text's path
+  and leave its letters reading (#3255): mirrored top to bottom, a text
+  on the outside of a circle's top comes to the inside of its bottom,
+  reading left to right as Bottom centre puts it; mirrored left to right
+  it keeps its side of the path and goes to the mirrored place along it.
+  The other objects mirror as before, all in one undo step ("Mirror";
+  `ops2::tests::mirroring_a_fitted_text_with_its_circle_keeps_it_readable`).
+  The letters themselves came out upside down or back to front.
   Each change is one undo step and is stored with the
   text, so the bar shows it again when the text is selected again
   (`text_path::tests::the_bar_settings_edit_the_text_with_undo_and_come_back_on_reselect`).
@@ -1559,14 +1779,28 @@ stand-in next to each missing family: "Arial (Liberation Sans)".
   (`text_path::tests::fit_text_to_path_with_nothing_selected_leaves_no_stray_text`).
 - With the Text tool, a click on the outline of a path (within 4 pixels;
   not a text, a bitmap or a group) starts an empty text on that path,
-  placed the same way, ready to type. A click elsewhere starts an
-  artistic text as before
+  placed the same way, ready to type. While the pointer is over such an
+  outline the path shows outlined in blue, "Click to type along the
+  path" stands by the pointer and the status bar says so, so the way to
+  put text on a path is seen before the click (#3255). A click elsewhere
+  starts an artistic text as before
   (`ops2::tests::closed_paths_turn_clockwise_and_start_at_the_top`,
   `ops2::tests::text_fitted_to_an_ellipse_sits_centred_on_its_top_outside`,
   `ops2::tests::text_on_a_straight_line_stands_on_it_from_the_start`,
   `ops2::tests::the_text_tool_on_a_paths_outline_starts_text_on_it`).
 - Change Case opens a dialog with Sentence case, lowercase, UPPERCASE,
-  Title Case and tOGGLE cASE; it needs a text selected.
+  Title Case and tOGGLE cASE; it needs a text selected. The runs of a
+  text (its parts in their own fonts, sizes, colours or bold) change as
+  one text: a bold word in the middle of a sentence keeps its small
+  letter in Sentence case, and a word in two looks takes one capital in
+  Title Case. Each run was changed as a text of its own, so Sentence case
+  gave "The big Dog Runs." A word starts after any white space, a line
+  break or a tab too
+  (`ops2::tests::the_runs_of_a_text_change_case_as_one_text`). Several
+  selected texts change in one undo step, and texts already in the case
+  asked for are left alone: with none to change there is no step, so
+  Undo never does nothing
+  (`ops2::tests::change_case_is_one_step_and_no_step_when_nothing_changes`).
 
 ## Font Sampler
 
@@ -1583,3 +1817,56 @@ in each chosen font, one under the other, on white cards.
 - A font that is not installed shows in its stand-in, and says which.
 - A click on a sample gives the selected text that font (or makes it the
   text font when nothing is selected); the text font is ticked.
+
+## Curve Text
+
+With artistic text selected, the text property bar shows a Curve Text
+button after the alignment list (its picture is the current curve, an
+arch while straight). Its list: Straight, Circle, Arch, Bowl, Wave. A
+curve makes the text text on a path of its own (`TextOnPath::preset`
+names it; no path object), centred, its middle kept where the text's box
+middle was, one undo step "Curve Text" (`text_curve.rs`):
+
+- Circle: a whole circle of circumference `w / 0.85` (`w` the straight
+  text's width), from the top clockwise, the text centred over the top,
+  letters outward.
+- Arch / Bowl: a third of a circle, `1.15 w` long, over the top of a
+  circle below / along the bottom of one above.
+- Wave: two sine waves `1.05 w` long, half the letter size high.
+
+Straight drops a Curve Text curve (a path of the text's own from Fit
+Text to Path stays). Distance and mirrors of an earlier curve are kept.
+
+A circle text let go after a move with its circle's middle within half
+the radius of a round object's middle (an ellipse, or a closed shape
+whose box is square within 10 % and covers pi/4 of it within 0.05; the
+topmost under it) takes that centre, its circle `r - 1.15 size` round
+(`size` the letter size), so the letter tops run just inside the edge;
+undo step "Fit Text to Shape" after the move's
+(`text_curve::tests::circle_text_fits_a_round_object_it_is_dropped_on`).
+
+## Type block
+
+The text panel's frame settings, under the vertical alignment row: Type
+block (`ParagraphStyle::type_block`, off at first, a setting of the whole
+frame as Fit Text to Frame is). On, paragraph text is laid out by
+`FontSystem::type_block` (text crate) before its lines are broken:
+
+- Words are the runs between spaces; a line break or paragraph break
+  always breaks. Each word's natural width is measured in its own fonts.
+- For 49 target widths from the widest word to the longest paragraph,
+  each paragraph is broken greedily into lines nearest the target; a line
+  scaled to the frame's width stands `1.3 size w / natural` high. The line
+  sets are ranked: those whose estimated height fits the frame first,
+  then the nearest to its height.
+- For the best sets in turn (at most 8), each line's characters are
+  scaled so that its width as laid out is 99 % of the frame's width, the
+  space before each line but a paragraph's first becomes a line break
+  (one character for another, so carets and selections keep their
+  places), and the block is laid out with forced justification, no
+  indents, no space between paragraphs; the first that does not overflow
+  is drawn. None fits: the best set scaled down by 8 % at a time.
+- Laid out anew on every change of the frame or the text.
+
+Test: `tracedraw_text::tests::a_type_block_fills_the_frame_width_line_by_line`.
+

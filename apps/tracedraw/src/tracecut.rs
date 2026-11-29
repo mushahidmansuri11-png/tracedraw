@@ -10,7 +10,8 @@
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::tracecut_cut::{
-    BridgeSettings, Changes, CutContourSettings, Job, MarksSettings, OrderSettings, PlotterSettings,
+    BridgeSettings, Changes, CutContourSettings, Job, LaserSettings, MarksSettings, OrderSettings,
+    PlotterSettings,
 };
 use crate::tracecut_nest::{
     CostSettings, RectNestSettings, Report, ShapeNestSettings, TimeSettings,
@@ -65,6 +66,7 @@ pub enum ToolId {
     #[default]
     PlotterOutput,
     CncToolpath,
+    LaserOutput,
     Weeding,
     Bridges,
     CutOrder,
@@ -80,12 +82,14 @@ pub enum ToolId {
     Eyelets,
     BoxMaker,
     FoldedTray,
+    CuttingGrid,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 17] = [
+    pub const ALL: [ToolId; 19] = [
         ToolId::PlotterOutput,
         ToolId::CncToolpath,
+        ToolId::LaserOutput,
         ToolId::Weeding,
         ToolId::Bridges,
         ToolId::CutOrder,
@@ -101,13 +105,16 @@ impl ToolId {
         ToolId::Eyelets,
         ToolId::BoxMaker,
         ToolId::FoldedTray,
+        ToolId::CuttingGrid,
     ];
 
     pub fn group(self) -> Group {
         match self {
             ToolId::ShapeNesting | ToolId::RectNesting => Group::Nesting,
             ToolId::Measure | ToolId::CuttingTime | ToolId::Cost => Group::Measure,
-            ToolId::Eyelets | ToolId::BoxMaker | ToolId::FoldedTray => Group::Make,
+            ToolId::Eyelets | ToolId::BoxMaker | ToolId::FoldedTray | ToolId::CuttingGrid => {
+                Group::Make
+            }
             _ => Group::Cut,
         }
     }
@@ -117,6 +124,7 @@ impl ToolId {
         match self {
             ToolId::PlotterOutput => "plotter_output",
             ToolId::CncToolpath => "cnc_toolpath",
+            ToolId::LaserOutput => "laser_output",
             ToolId::Weeding => "weeding",
             ToolId::Bridges => "bridges",
             ToolId::CutOrder => "cut_order",
@@ -132,19 +140,27 @@ impl ToolId {
             ToolId::Eyelets => "eyelets",
             ToolId::BoxMaker => "box_maker",
             ToolId::FoldedTray => "folded_tray",
+            ToolId::CuttingGrid => "cutting_grid",
         }
     }
 
     /// Whether the tool works on the selection (Box Maker and Folded
     /// Tray make their objects from their settings alone).
     pub fn needs_selection(self) -> bool {
-        !matches!(self, ToolId::BoxMaker | ToolId::FoldedTray)
+        !matches!(
+            self,
+            ToolId::BoxMaker | ToolId::FoldedTray | ToolId::CuttingGrid
+        )
     }
 
     /// Whether the window works the result out as the settings change,
     /// without Apply (the Measure tools and Folded Tray, all cheap).
     pub fn live(self) -> bool {
-        self.group() == Group::Measure || self == ToolId::FoldedTray
+        self.group() == Group::Measure
+            || matches!(
+                self,
+                ToolId::FoldedTray | ToolId::Eyelets | ToolId::CuttingGrid
+            )
     }
 
     /// The i18n key of the tool's name; `<key>_desc` describes it.
@@ -152,6 +168,7 @@ impl ToolId {
         match self {
             ToolId::PlotterOutput => "tracecut.plotter_output",
             ToolId::CncToolpath => "tracecut.cnc_toolpath",
+            ToolId::LaserOutput => "tracecut.laser_output",
             ToolId::Weeding => "tracecut.weeding",
             ToolId::Bridges => "tracecut.bridges",
             ToolId::CutOrder => "tracecut.cut_order",
@@ -167,6 +184,7 @@ impl ToolId {
             ToolId::Eyelets => "tracecut.eyelets",
             ToolId::BoxMaker => "tracecut.box_maker",
             ToolId::FoldedTray => "tracecut.tray",
+            ToolId::CuttingGrid => "tracecut.grid",
         }
     }
 }
@@ -249,6 +267,7 @@ pub const TOLERANCE_RANGE: (f64, f64) = (0.001, 10.0);
 pub struct ToolSettings {
     pub plotter: PlotterSettings,
     pub cnc: CncSpec,
+    pub laser: LaserSettings,
     pub weeding: WeedSpec,
     pub bridges: BridgeSettings,
     pub order: OrderSettings,
@@ -264,6 +283,7 @@ pub struct ToolSettings {
     pub eyelets: EyeletSpec,
     pub boxes: BoxSpec,
     pub tray: TraySpec,
+    pub grid: crate::tracecut_make::GridSpec,
 }
 
 /// Perimeter and Area has nothing to set; its presets are empty.
@@ -280,6 +300,10 @@ macro_rules! with_settings {
             }
             ToolId::CncToolpath => {
                 let $v = &mut $s.cnc;
+                $body
+            }
+            ToolId::LaserOutput => {
+                let $v = &mut $s.laser;
                 $body
             }
             ToolId::Weeding => {
@@ -340,6 +364,10 @@ macro_rules! with_settings {
             }
             ToolId::FoldedTray => {
                 let $v = &mut $s.tray;
+                $body
+            }
+            ToolId::CuttingGrid => {
+                let $v = &mut $s.grid;
                 $body
             }
         }
@@ -501,6 +529,11 @@ pub enum Outcome {
         program: Box<Program>,
         summary: String,
     },
+    /// A laser program and its line for the status strip.
+    Laser {
+        program: Box<tracedraw_tracecut::laser::Program>,
+        summary: String,
+    },
     /// Changes of the drawing a Cut tool worked out.
     Changes(Box<Changes>),
     /// A result to read; OK changes nothing.
@@ -518,7 +551,9 @@ impl Outcome {
     /// The line under the preview that says what was found.
     pub fn summary(&self) -> String {
         match self {
-            Outcome::Job { summary, .. } | Outcome::Gcode { summary, .. } => summary.clone(),
+            Outcome::Job { summary, .. }
+            | Outcome::Gcode { summary, .. }
+            | Outcome::Laser { summary, .. } => summary.clone(),
             Outcome::Changes(c) => c.summary.clone(),
             Outcome::Report(r) => r.lines.first().cloned().unwrap_or_default(),
             Outcome::Duplicates(d) if d.is_empty() => tr("tracecut.no_duplicates"),
@@ -565,6 +600,10 @@ pub struct TraceCutState {
     pub views: Vec<(ToolId, PreviewView)>,
     /// The targets the views were set on: another selection fits again.
     pub view_targets: Vec<ShapeId>,
+    /// Laser Output: the laser layers of the selection (name and colour)
+    /// and the drawing revision, settings and targets they were found on.
+    pub laser_keys: Vec<(String, [u8; 3])>,
+    pub laser_keys_of: Option<(u64, tracedraw_tracecut::laser::GroupBy, Vec<ShapeId>)>,
 }
 
 /// A zoomed or panned preview: interface points per millimetre and the
@@ -602,6 +641,19 @@ impl TraceCutState {
         }
     }
 
+    /// Load the preset the preset list shows for the current tool (the
+    /// one chosen last), so the settings are the preset's: the list named
+    /// it but the settings stayed the defaults or the last tool's
+    /// (d#3234). Nothing is written to the presets file.
+    pub fn load_shown_preset(&mut self) {
+        let tool = self.tool;
+        let p = self.presets.tool(tool);
+        let Some(v) = p.current.as_ref().and_then(|n| p.items.get(n)).cloned() else {
+            return;
+        };
+        self.settings.load_json(tool, &v);
+    }
+
     /// Forget every tool's zoom when the objects worked on change.
     pub fn track_targets(&mut self, targets: &[ShapeId]) {
         if self.view_targets != targets {
@@ -624,6 +676,10 @@ pub struct Scene {
     pub moves: Vec<(Point, Point)>,
     /// Lines grooved or scored, not cut through.
     pub scored: Vec<BezPath>,
+    /// Eyelets: centre and hole diameter, drawn as grommet rings.
+    pub rings: Vec<(Point, f64)>,
+    /// Guide lines, drawn dashed.
+    pub guides: Vec<BezPath>,
     pub extent: Option<Rect>,
 }
 
@@ -632,6 +688,7 @@ impl App {
     pub fn open_tracecut(&mut self) {
         let mut st = TraceCutState::new(self.settings.tracecut.tool);
         st.settings.tray = self.settings.tracecut.tray.clone();
+        st.load_shown_preset();
         self.dialog = crate::ui::dialogs::Dialog::TraceCut(Box::new(st));
     }
 
@@ -696,6 +753,14 @@ impl App {
                     summary,
                 }
             }
+            ToolId::LaserOutput => {
+                let program = self.tracecut_laser(&settings.laser);
+                let summary = self.tracecut_laser_summary(&program);
+                Outcome::Laser {
+                    program: Box::new(program),
+                    summary,
+                }
+            }
             ToolId::Weeding => Outcome::Changes(Box::new(self.tracecut_weeding(&settings.weeding))),
             ToolId::Bridges => Outcome::Changes(Box::new(self.tracecut_bridges(&settings.bridges))),
             ToolId::CutOrder => {
@@ -716,6 +781,7 @@ impl App {
             ToolId::Eyelets => Outcome::Changes(Box::new(self.tracecut_eyelets(&settings.eyelets))),
             ToolId::BoxMaker => Outcome::Changes(Box::new(self.tracecut_box(&settings.boxes))),
             ToolId::FoldedTray => Outcome::Changes(Box::new(self.tracecut_tray(&settings.tray))),
+            ToolId::CuttingGrid => Outcome::Changes(Box::new(self.tracecut_grid(&settings.grid))),
             ToolId::Measure => Outcome::Report(Box::new(self.tracecut_measure())),
             ToolId::CuttingTime => Outcome::Report(Box::new(self.tracecut_time(&settings.time).0)),
             ToolId::Cost => {
@@ -953,6 +1019,11 @@ impl App {
                     scene.marked = program.toolpaths.iter().map(|t| t.path()).collect();
                     scene.moves = program.rapids.clone();
                 }
+                Outcome::Laser { program, .. } => {
+                    scene.marked = program.cuts.clone();
+                    scene.scored = program.marked.clone();
+                    scene.moves = program.moves.clone();
+                }
                 Outcome::Report(_) => {}
                 Outcome::Changes(c) => {
                     if c.hide_objects {
@@ -962,6 +1033,8 @@ impl App {
                     scene.scored = c.scored.clone();
                     scene.points = c.points.clone();
                     scene.moves = c.moves.clone();
+                    scene.rings = c.rings.clone();
+                    scene.guides = c.guides.clone();
                 }
             }
         }
@@ -1003,6 +1076,19 @@ impl App {
                     return false;
                 }
                 self.tracecut_save_gcode(program, settings.cnc.dialect.extension());
+                true
+            }
+            Outcome::Laser { program, summary } => {
+                if program.layers == 0 {
+                    self.status = summary.clone();
+                    return false;
+                }
+                self.tracecut_laser_output(
+                    &settings.laser,
+                    program.gcode.clone(),
+                    "laser.gcode",
+                    ctx,
+                );
                 true
             }
             Outcome::Changes(c) => self.tracecut_apply_changes(c),
@@ -1232,7 +1318,9 @@ mod tests {
         // The lower one locked: the upper one stays, the lower moves.
         app.select(vec![b]);
         app.set_locked(true);
-        app.select(vec![a, b]);
+        // Set as such: a locked object is never selected (#2347), but a
+        // selection that held one still leaves it in place.
+        app.selection = vec![a, b];
         settings.crossings.separate = true;
         let w = app.tracecut_work_out(ToolId::FindCrossings, &settings);
         assert!(app.tracecut_commit(&w, &settings, None));
@@ -1242,7 +1330,7 @@ mod tests {
         app.undo();
         app.select(vec![a]);
         app.set_locked(true);
-        app.select(vec![a, b]);
+        app.selection = vec![a, b];
         let w = app.tracecut_work_out(ToolId::FindCrossings, &settings);
         let rev = app.engine.revision();
         assert!(!app.tracecut_commit(&w, &settings, None));

@@ -89,7 +89,174 @@ impl GuidePreset {
     }
 }
 
+/// The guidelines of a modular grid over `area` (page space, y up):
+/// `rows` by `columns` equal fields with `row_gutter` between one row and
+/// the next and `column_gutter` between one column and the next, a line
+/// on every field edge (one line where a gutter is zero). The fields
+/// share what the gutters leave of the area.
+pub fn modular_grid_lines(
+    area: tracedraw_core::geometry::Rect,
+    rows: u32,
+    columns: u32,
+    row_gutter: f64,
+    column_gutter: f64,
+) -> Vec<GuideLine> {
+    fn edges(from: f64, to: f64, n: u32, gutter: f64) -> Vec<f64> {
+        let n = n.clamp(1, 200);
+        let span = (to - from).max(0.0);
+        let gutter = if gutter.is_finite() {
+            gutter.clamp(0.0, span / n.max(1) as f64)
+        } else {
+            0.0
+        };
+        let field = ((span - gutter * (n - 1) as f64) / n as f64).max(0.0);
+        let mut out = vec![from];
+        let mut at = from;
+        for i in 0..n {
+            at += field;
+            out.push(at);
+            if i + 1 < n && gutter > 0.0 {
+                at += gutter;
+                out.push(at);
+            }
+        }
+        out.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        out
+    }
+    let mut out = Vec::new();
+    for x in edges(area.x0, area.x1, columns, column_gutter) {
+        out.push(GuideLine::Vertical { x });
+    }
+    // Rows count from the top of the area down.
+    for y in edges(area.y0, area.y1, rows, row_gutter) {
+        out.push(GuideLine::Horizontal {
+            y: area.y1 - (y - area.y0),
+        });
+    }
+    out
+}
+
+impl GuidePreset {
+    /// The lines of a Margins preset with the page edge each keeps its
+    /// distance from (#4268), in the order [`GuidePreset::lines`] gives
+    /// them; `None` for the other presets.
+    pub fn anchors(self) -> Option<[tracedraw_core::document::GuideAnchor; 4]> {
+        use tracedraw_core::document::{GuideAnchor, GuideEdge};
+        let GuidePreset::Margins {
+            top,
+            bottom,
+            left,
+            right,
+        } = self
+        else {
+            return None;
+        };
+        let a = |edge, distance| GuideAnchor { edge, distance };
+        Some([
+            a(GuideEdge::Top, top),
+            a(GuideEdge::Bottom, bottom),
+            a(GuideEdge::Left, left),
+            a(GuideEdge::Right, right),
+        ])
+    }
+}
+
+/// Where a Guides row's Move To sends its guidelines (#3578): to the
+/// guidelines every page shows, or to the own guidelines of the odd or
+/// the even pages (counted from 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuidesTarget {
+    AllPages,
+    OddPages,
+    EvenPages,
+}
+
 impl App {
+    /// Name the guideline `index` of those being edited (#3574); an empty
+    /// name takes the name away.
+    pub fn rename_guide(&mut self, index: usize, name: &str) {
+        let Some(g) = self.page_guides().get(index).cloned() else {
+            return;
+        };
+        let name = name.trim();
+        let name = (!name.is_empty()).then(|| name.to_string());
+        if g.name == name {
+            return;
+        }
+        self.replace_guide(index, Guide { name, ..g }, "Rename Guideline");
+    }
+
+    /// Move all the guidelines being edited to `target` (#3578), in one
+    /// undo step: the page's own to the guidelines of all pages, or the
+    /// page's or all pages' to the own guidelines of every odd or even
+    /// page. A page among the targets keeps its own; the guidelines of
+    /// all pages moved to them are no longer on the others.
+    pub fn move_guides_to(&mut self, target: GuidesTarget) {
+        let moved = self.page_guides();
+        if moved.is_empty() || (self.edit_master_guides && target == GuidesTarget::AllPages) {
+            return;
+        }
+        let doc = self.doc();
+        let from_page = (!self.edit_master_guides).then_some(self.page);
+        let mut cmds = Vec::new();
+        match target {
+            GuidesTarget::AllPages => {
+                let mut all = doc.master_guides.clone();
+                all.extend(moved.iter().cloned());
+                cmds.push(Command::SetMasterGuides { guides: all });
+                if let Some(page) = from_page {
+                    cmds.push(Command::SetGuides {
+                        page,
+                        guides: Vec::new(),
+                    });
+                }
+            }
+            GuidesTarget::OddPages | GuidesTarget::EvenPages => {
+                let odd = target == GuidesTarget::OddPages;
+                let mut source_is_target = false;
+                let mut reached = 0;
+                for (k, p) in doc.pages.iter().enumerate() {
+                    if (k % 2 == 0) != odd {
+                        continue;
+                    }
+                    if Some(p.id) == from_page {
+                        source_is_target = true;
+                        continue;
+                    }
+                    reached += 1;
+                    let mut own = p.guides.clone();
+                    own.extend(moved.iter().cloned());
+                    cmds.push(Command::SetGuides {
+                        page: p.id,
+                        guides: own,
+                    });
+                }
+                // No page to take them (Even Pages in a one-page
+                // drawing): nothing moves, nothing is lost.
+                if reached == 0 {
+                    return;
+                }
+                match from_page {
+                    None => cmds.push(Command::SetMasterGuides { guides: Vec::new() }),
+                    Some(page) if !source_is_target => cmds.push(Command::SetGuides {
+                        page,
+                        guides: Vec::new(),
+                    }),
+                    Some(_) => {}
+                }
+            }
+        }
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Move Guidelines", &cmds) {
+            self.status = format!("Move Guidelines: {e}");
+            return;
+        }
+        self.selected_guides.clear();
+        self.guide_rotate = None;
+    }
+
     /// The guidelines being edited: the active page's own, or the master
     /// page's (every page shows them, #1928) while those are chosen.
     pub fn page_guides(&self) -> Vec<Guide> {
@@ -116,6 +283,38 @@ impl App {
         }
     }
 
+    /// Whether the guidelines being edited are shown: guidelines on, and
+    /// their own eye in the Objects docker open (#1775).
+    pub fn edited_guides_shown(&self) -> bool {
+        self.show_guides
+            && self
+                .doc()
+                .guides_shown((!self.edit_master_guides).then_some(self.page))
+    }
+
+    /// Whether the other set of guidelines on the page (see
+    /// [`App::other_guides_on_page`]) is shown.
+    pub fn other_guides_shown(&self) -> bool {
+        self.show_guides
+            && self
+                .doc()
+                .guides_shown(self.edit_master_guides.then_some(self.page))
+    }
+
+    /// Show or hide one set of guidelines by its eye: the master page's
+    /// (`page` `None`) or a page's own (#1775). One undo step. Showing a
+    /// set turns guidelines on when they were off.
+    pub fn set_guides_shown(&mut self, page: Option<tracedraw_core::PageId>, shown: bool) {
+        if self.doc().guides_shown(page) != shown {
+            self.run(tracedraw_core::Command::SetGuidesShown { page, shown });
+        }
+        if shown {
+            self.show_guides = true;
+        } else if page.is_none() == self.edit_master_guides {
+            self.selected_guides.clear();
+        }
+    }
+
     /// Choose which guidelines are edited: the master page's (every page
     /// shows them) or the active page's own (#1928). The selection of
     /// guidelines is dropped.
@@ -130,13 +329,13 @@ impl App {
     /// The topmost guideline under `p` (page coordinates), when guidelines
     /// are shown.
     pub fn guide_at(&self, p: Point) -> Option<usize> {
-        if !self.show_guides {
+        if !self.edited_guides_shown() {
             return None;
         }
         let tol = PICK_PX / self.view.zoom.max(1e-6) as f64;
         self.page_guides()
             .iter()
-            .rposition(|g| g.distance(p).abs() <= tol)
+            .rposition(|g| !g.hidden && g.distance(p).abs() <= tol)
     }
 
     /// The guideline under `p` to pick: one of the guidelines being edited,
@@ -148,14 +347,14 @@ impl App {
         if let Some(i) = self.guide_at(p) {
             return Some(i);
         }
-        if !self.show_guides {
+        if !self.other_guides_shown() {
             return None;
         }
         let tol = PICK_PX / self.view.zoom.max(1e-6) as f64;
         let i = self
             .other_guides_on_page()
             .iter()
-            .rposition(|g| g.distance(p).abs() <= tol)?;
+            .rposition(|g| !g.hidden && g.distance(p).abs() <= tol)?;
         self.choose_master_guides(!self.edit_master_guides);
         Some(i)
     }
@@ -164,6 +363,35 @@ impl App {
     /// default guideline colour.
     pub fn guide_color(&self, g: &Guide) -> Color {
         g.color.unwrap_or(self.doc().metadata.guides.color)
+    }
+
+    /// A value typed in the Guidelines panel's fields: the one selected
+    /// guideline moves to `line` (#311), and the panel remembers where it
+    /// was, for Add (#3068).
+    pub fn move_guide_from_form(&mut self, line: GuideLine) -> bool {
+        if let [i] = self.selected_guides.as_slice() {
+            let i = *i;
+            if self.guide_form_from.as_ref().is_none_or(|(at, _)| *at != i) {
+                self.guide_form_from = self.page_guides().get(i).cloned().map(|g| (i, g));
+            }
+        }
+        self.set_selected_guide_line(line)
+    }
+
+    /// The Guidelines panel's Add: a new guideline at `line`, selected.
+    /// A selected guideline the typed values moved goes back where it was,
+    /// so Add leaves it in place and only adds the new one (#3068); Modify
+    /// is how it moves for good.
+    pub fn add_guide_from_form(&mut self, line: GuideLine) {
+        if let (Some((i, was)), [sel]) = (self.guide_form_from.clone(), self.selected_guides.as_slice()) {
+            if i == *sel && self.page_guides().get(i).is_some_and(|g| g.line == line) {
+                self.replace_guide(i, was, "Move Guideline");
+            }
+        }
+        self.guide_form_from = None;
+        self.add_guide(Guide::from(line));
+        self.selected_guides = vec![self.page_guides().len().saturating_sub(1)];
+        self.guide_form_for = self.selected_guides.first().copied();
     }
 
     pub fn add_guide(&mut self, guide: Guide) {
@@ -228,7 +456,7 @@ impl App {
             return false;
         };
         let i = *i;
-        let Some(g) = self.page_guides().get(i).copied() else {
+        let Some(g) = self.page_guides().get(i).cloned() else {
             return false;
         };
         if g.locked {
@@ -246,7 +474,7 @@ impl App {
     /// it or Properties in its menu asks: the guideline selected (alone),
     /// the panel shown with its values in the fields.
     pub fn open_guide_properties(&mut self, index: usize) {
-        let Some(g) = self.page_guides().get(index).copied() else {
+        let Some(g) = self.page_guides().get(index).cloned() else {
             return;
         };
         if !self.selection.is_empty() {
@@ -257,9 +485,12 @@ impl App {
         self.show_dockers = true;
         self.docker_tab = crate::app::DockerTab::Guidelines;
         self.guide_form_for = Some(index);
+        self.guide_form_from = None;
         let mut form = self.guide_form;
         form.load(self, &g.line);
         self.guide_form = form;
+        // Its position is ready to be typed over (#2883).
+        self.guide_focus_field = true;
     }
 
     /// The Guidelines panel's fields follow the one selected guideline:
@@ -273,7 +504,8 @@ impl App {
             return;
         }
         self.guide_form_for = single;
-        if let Some(g) = single.and_then(|i| self.page_guides().get(i).copied()) {
+        self.guide_form_from = None;
+        if let Some(g) = single.and_then(|i| self.page_guides().get(i).cloned()) {
             let mut form = self.guide_form;
             form.load(self, &g.line);
             self.guide_form = form;
@@ -305,7 +537,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(i, g)| g.locked || !self.selected_guides.contains(i))
-            .map(|(_, g)| *g)
+            .map(|(_, g)| g.clone())
             .collect();
         if keep.len() == guides.len() {
             return false;
@@ -314,6 +546,59 @@ impl App {
         self.guide_rotate = None;
         self.set_guides(keep, "Delete Guideline");
         true
+    }
+
+    /// Move guidelines from one set to another (#3599): from the master
+    /// page's (`from` `None`) or a page's own to the master page's (`to`
+    /// `None`) or a page's own, at the same places, in one undo step.
+    /// Locked ones stay. The guidelines moved become the ones edited, on
+    /// `to`'s page, selected. Returns how many moved.
+    pub fn move_guides_between(
+        &mut self,
+        from: Option<tracedraw_core::PageId>,
+        indices: &[usize],
+        to: Option<tracedraw_core::PageId>,
+    ) -> usize {
+        use tracedraw_core::Command;
+        if from == to {
+            return 0;
+        }
+        let set = |app: &App, page: Option<tracedraw_core::PageId>| match page {
+            None => Some(app.doc().master_guides.clone()),
+            Some(p) => app.doc().page(p).ok().map(|pg| pg.guides.clone()),
+        };
+        let (Some(source), Some(mut target)) = (set(self, from), set(self, to)) else {
+            return 0;
+        };
+        let (moved, keep): (Vec<(usize, Guide)>, Vec<(usize, Guide)>) = source
+            .into_iter()
+            .enumerate()
+            .partition(|(i, g)| indices.contains(i) && !g.locked);
+        if moved.is_empty() {
+            return 0;
+        }
+        let n = target.len();
+        target.extend(moved.iter().map(|(_, g)| g.clone()));
+        let keep: Vec<Guide> = keep.into_iter().map(|(_, g)| g).collect();
+        let command = |page: Option<tracedraw_core::PageId>, guides: Vec<Guide>| match page {
+            None => Command::SetMasterGuides { guides },
+            Some(page) => Command::SetGuides { page, guides },
+        };
+        let cmds = [command(from, keep), command(to, target)];
+        if let Err(e) = self.engine.run_batch("Move Guidelines", &cmds) {
+            self.status = e.to_string();
+            return 0;
+        }
+        if let Some(i) = to.and_then(|p| self.doc().pages.iter().position(|pg| pg.id == p)) {
+            if self.doc().pages[i].id != self.page {
+                self.goto_page(i);
+            }
+        }
+        self.select(Vec::new());
+        self.edit_master_guides = to.is_none();
+        self.selected_guides = (n..n + moved.len()).collect();
+        self.guide_rotate = None;
+        moved.len()
     }
 
     /// Edit > Copy (and Cut) with guidelines selected and no objects: the
@@ -327,7 +612,7 @@ impl App {
             .filter_map(|i| guides.get(*i))
             .map(|g| Guide {
                 locked: false,
-                ..*g
+                ..g.clone()
             })
             .collect();
         if copied.is_empty() {
@@ -375,6 +660,62 @@ impl App {
             .reduce(|a, b| a.union(b))
     }
 
+    /// The centre of rotation of the guideline in rotate mode, moved on
+    /// the canvas or where it was clicked, while guidelines and no objects
+    /// are selected: the Transformations docker's Rotate page turns the
+    /// selected guidelines about it with Relative centre on, as it turns
+    /// objects about their moved centre (#2335). A guideline out of rotate
+    /// mode, selected alone again, keeps the centre it was last given.
+    pub fn guide_rotation_center(&self) -> Option<Point> {
+        if !self.selection.is_empty() || self.selected_guides.is_empty() {
+            return None;
+        }
+        let p = match self.guide_rotate {
+            Some(index) => {
+                let unlocked = self.page_guides().get(index).is_some_and(|g| !g.locked);
+                unlocked.then_some(self.guide_pivot)?
+            }
+            None => match self.selected_guides.as_slice() {
+                [index] => self.remembered_guide_pivot(*index)?,
+                _ => return None,
+            },
+        };
+        (p.x.is_finite() && p.y.is_finite()).then_some(p)
+    }
+
+    /// The rotation centre guideline `index` was last given, while it is
+    /// where it was then and not locked (#2335).
+    pub fn remembered_guide_pivot(&self, index: usize) -> Option<Point> {
+        let g = self
+            .page_guides()
+            .get(index)
+            .cloned()
+            .filter(|g| !g.locked)?;
+        self.guide_pivots
+            .iter()
+            .rev()
+            .find(|(line, _)| *line == g.line)
+            .map(|(_, p)| *p)
+    }
+
+    /// Remember the rotation centre of the guideline in rotate mode, for
+    /// when it is selected again (#2335).
+    fn remember_guide_pivot(&mut self) {
+        let Some(index) = self.guide_rotate else {
+            return;
+        };
+        let Some(line) = self.page_guides().get(index).map(|g| g.line) else {
+            return;
+        };
+        let p = self.guide_pivot;
+        self.guide_pivots.retain(|(l, _)| *l != line);
+        self.guide_pivots.push((line, p));
+        // A long session keeps only the latest ones.
+        if self.guide_pivots.len() > 256 {
+            self.guide_pivots.remove(0);
+        }
+    }
+
     /// The Transformations docker on guidelines (no objects selected): the
     /// selected ones moved, turned, scaled or skewed by `t` (page space),
     /// or with `copies` that many copies, each the one before transformed
@@ -409,14 +750,14 @@ impl App {
             self.set_guides(guides, label);
             return true;
         }
-        let mut last: Vec<Guide> = picked.iter().map(|i| guides[*i]).collect();
+        let mut last: Vec<Guide> = picked.iter().map(|i| guides[*i].clone()).collect();
         for _ in 0..copies {
             last = last
                 .iter()
                 .map(|g| Guide {
                     locked: false,
                     line: transformed_line(g.line, t, mid),
-                    ..*g
+                    ..g.clone()
                 })
                 .collect();
             guides.extend_from_slice(&last);
@@ -433,6 +774,33 @@ impl App {
         self.select(Vec::new());
         self.selected_guides = (0..self.page_guides().len()).collect();
         self.guide_rotate = None;
+    }
+
+    /// Show or hide one guideline of the set being edited by its own eye
+    /// (#1775): one undo step; a hidden one leaves the selection.
+    pub fn set_guide_hidden(&mut self, index: usize, hidden: bool) {
+        let mut guides = self.page_guides();
+        let Some(g) = guides.get_mut(index) else {
+            return;
+        };
+        if g.hidden == hidden {
+            return;
+        }
+        g.hidden = hidden;
+        if hidden {
+            self.selected_guides.retain(|i| *i != index);
+            if self.guide_rotate == Some(index) {
+                self.guide_rotate = None;
+            }
+        }
+        self.set_guides(
+            guides,
+            if hidden {
+                "Hide Guideline"
+            } else {
+                "Show Guideline"
+            },
+        );
     }
 
     /// Lock or unlock the given guidelines.
@@ -470,12 +838,12 @@ impl App {
             return true;
         }
         if let Some((index, pivot)) = self.rotate_handle_at(p) {
-            if let Some(g) = self.page_guides().get(index).copied() {
+            if let Some(g) = self.page_guides().get(index).cloned() {
                 let v = p - pivot;
                 self.drag = Drag::RotateGuide {
                     index,
                     pivot,
-                    guide: g,
+                    guide: g.clone(),
                     start: g,
                     grab: v.y.atan2(v.x).to_degrees(),
                 };
@@ -485,7 +853,7 @@ impl App {
         let Some(index) = self.pick_guide_at(p) else {
             return false;
         };
-        let Some(g) = self.page_guides().get(index).copied() else {
+        let Some(g) = self.page_guides().get(index).cloned() else {
             return false;
         };
         if extend {
@@ -505,7 +873,7 @@ impl App {
             Drag::MoveGuide {
                 index,
                 press: p,
-                start: g,
+                start: g.clone(),
                 guide: g,
                 delta: Vec2::ZERO,
             }
@@ -544,11 +912,17 @@ impl App {
                 Some(i) if i == index => None,
                 _ => Some(index),
             };
-            if let Some(g) = self.page_guides().get(index).filter(|g| !g.locked) {
-                // The pivot is where the guideline was clicked.
-                let (o, d) = g.line.point_and_direction();
-                let t = (p - o).dot(d);
-                self.guide_pivot = o + d * t;
+            if self.guide_rotate.is_some() {
+                if let Some(c) = self.remembered_guide_pivot(index) {
+                    // The centre it was given before (#2335).
+                    self.guide_pivot = c;
+                } else if let Some(g) = self.page_guides().get(index).filter(|g| !g.locked) {
+                    // The pivot is where the guideline was clicked.
+                    let (o, d) = g.line.point_and_direction();
+                    let t = (p - o).dot(d);
+                    self.guide_pivot = o + d * t;
+                    self.remember_guide_pivot();
+                }
             }
         } else {
             self.selected_guides = vec![index];
@@ -576,7 +950,7 @@ impl App {
         let picked: Vec<(GuideLine, Guide)> = self
             .selected_guides
             .iter()
-            .filter_map(|i| guides.get(*i).map(|g| (*i, *g)))
+            .filter_map(|i| guides.get(*i).map(|g| (*i, g.clone())))
             .map(|(i, g)| {
                 let from = last
                     .as_ref()
@@ -620,7 +994,7 @@ impl App {
         let kept: Vec<Guide> = all
             .iter()
             .filter(|g| g.locked || GuideKind::of(&g.line) != kind)
-            .copied()
+            .cloned()
             .collect();
         if kept.len() != all.len() {
             self.set_guides(kept, "Clear Guidelines");
@@ -679,11 +1053,11 @@ impl App {
                 let d = p - press;
                 let (line, delta) = match start.line {
                     GuideLine::Horizontal { y } => {
-                        let ny = self.snap_y_without_guides(y + d.y);
+                        let ny = self.snap_guide_near(y + d.y, false, p.x);
                         (GuideLine::Horizontal { y: ny }, Vec2::new(d.x, ny - y))
                     }
                     GuideLine::Vertical { x } => {
-                        let nx = self.snap_x_without_guides(x + d.x);
+                        let nx = self.snap_guide_near(x + d.x, true, p.y);
                         (GuideLine::Vertical { x: nx }, Vec2::new(nx - x, d.y))
                     }
                     GuideLine::Angled { x, y, angle } => {
@@ -701,8 +1075,8 @@ impl App {
                 self.drag = Drag::MoveGuide {
                     index,
                     press,
-                    start,
                     guide: start.with_line(line),
+                    start,
                     delta,
                 };
             }
@@ -756,7 +1130,7 @@ impl App {
             return Vec::new();
         };
         let guides = self.page_guides();
-        let mut out = vec![(*index, *guide)];
+        let mut out = vec![(*index, guide.clone())];
         for &i in &self.selected_guides {
             if i == *index {
                 continue;
@@ -798,13 +1172,13 @@ impl App {
                 } else if guide != start {
                     if copy {
                         let n = guides.len();
-                        guides.extend(moves.iter().map(|(_, g)| *g));
+                        guides.extend(moves.iter().map(|(_, g)| g.clone()));
                         self.set_guides(guides, "Copy Guidelines");
                         self.selected_guides = (n..n + moves.len()).collect();
                     } else {
                         for (i, g) in &moves {
                             if let Some(slot) = guides.get_mut(*i) {
-                                *slot = *g;
+                                *slot = g.clone();
                             }
                         }
                         let label = if moves.len() > 1 {
@@ -818,9 +1192,12 @@ impl App {
             }
             Drag::RotateGuide { index, guide, .. } => {
                 self.replace_guide(index, guide, "Rotate Guideline");
+                // The turned guideline keeps its centre (#2335).
+                self.remember_guide_pivot();
             }
-            // The rotation centre is where the drag left it.
-            Drag::GuidePivot => {}
+            // The rotation centre is where the drag left it, and stays
+            // there for the guideline selected again later (#2335).
+            Drag::GuidePivot => self.remember_guide_pivot(),
             other => self.drag = other,
         }
     }
@@ -850,7 +1227,7 @@ impl App {
         let g = self
             .page_guides()
             .get(index)
-            .copied()
+            .cloned()
             .filter(|g| !g.locked)?;
         let line = match &self.drag {
             Drag::RotateGuide {
@@ -968,6 +1345,151 @@ pub fn transformed_line(line: GuideLine, t: Affine, mid: Point) -> GuideLine {
     }
 }
 
+/// The guidelines that run along the straight sides of `path`: one per
+/// side, sides on one line giving one guideline. A path with no straight
+/// side (a circle, an ellipse, a free curve) gives the four edges of its
+/// bounding box instead (#3954).
+pub fn guide_lines_of_path(path: &tracedraw_core::geometry::BezPath) -> Vec<GuideLine> {
+    use tracedraw_core::geometry::PathEl;
+    let mut out: Vec<GuideLine> = Vec::new();
+    let push = |a: Point, b: Point, out: &mut Vec<GuideLine>| {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        if !(dx.is_finite() && dy.is_finite()) || dx.hypot(dy) < 1e-6 {
+            return;
+        }
+        let mut angle = dy.atan2(dx).to_degrees();
+        angle = angle.rem_euclid(180.0);
+        let line = if angle < 1e-6 || angle > 180.0 - 1e-6 {
+            GuideLine::Horizontal { y: a.y }
+        } else if (angle - 90.0).abs() < 1e-6 {
+            GuideLine::Vertical { x: a.x }
+        } else {
+            GuideLine::Angled {
+                x: a.x,
+                y: a.y,
+                angle,
+            }
+        };
+        if !out.iter().any(|g| same_line(g, &line)) {
+            out.push(line);
+        }
+    };
+    let mut start: Option<Point> = None;
+    let mut at: Option<Point> = None;
+    let mut curved = false;
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                start = Some(p);
+                at = Some(p);
+            }
+            PathEl::LineTo(p) => {
+                if let Some(a) = at {
+                    push(a, p, &mut out);
+                }
+                at = Some(p);
+            }
+            PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => {
+                curved = true;
+                at = Some(p);
+            }
+            PathEl::ClosePath => {
+                if let (Some(a), Some(s)) = (at, start) {
+                    push(a, s, &mut out);
+                }
+                at = start;
+            }
+        }
+    }
+    if out.is_empty() && curved {
+        let b = tracedraw_core::geometry::Shape::bounding_box(path);
+        if b.width().is_finite() && b.height().is_finite() && (b.width() > 1e-6 || b.height() > 1e-6) {
+            out.push(GuideLine::Vertical { x: b.x0 });
+            out.push(GuideLine::Vertical { x: b.x1 });
+            out.push(GuideLine::Horizontal { y: b.y0 });
+            out.push(GuideLine::Horizontal { y: b.y1 });
+            out.dedup_by(|a, b| same_line(a, b));
+        }
+    }
+    out
+}
+
+/// Whether two guidelines lie on the same line (within a micron).
+fn same_line(a: &GuideLine, b: &GuideLine) -> bool {
+    const E: f64 = 1e-3;
+    match (a, b) {
+        (GuideLine::Horizontal { y: p }, GuideLine::Horizontal { y: q })
+        | (GuideLine::Vertical { x: p }, GuideLine::Vertical { x: q }) => (p - q).abs() < E,
+        (
+            GuideLine::Angled { angle, .. },
+            GuideLine::Angled {
+                x: x2,
+                y: y2,
+                angle: a2,
+            },
+        ) => {
+            let d = (angle - a2).rem_euclid(180.0);
+            (d < 1e-3 || d > 180.0 - 1e-3) && a.distance(Point::new(*x2, *y2)).abs() < E
+        }
+        _ => false,
+    }
+}
+
+impl App {
+    /// Whether Convert to Guidelines has something to convert: an
+    /// unlocked selected object.
+    pub fn can_convert_to_guides(&self) -> bool {
+        self.selected_shapes().iter().any(|s| !s.locked)
+    }
+
+    /// Convert to Guidelines (#3954): each selected object becomes the
+    /// guidelines along its straight sides (the edges of its bounding box
+    /// for a curved one) and is removed, one undo step. Guidelines already
+    /// on the page are not added twice.
+    pub fn convert_to_guides(&mut self) {
+        let shapes: Vec<_> = self
+            .selected_shapes()
+            .into_iter()
+            .filter(|s| !s.locked)
+            .collect();
+        if shapes.is_empty() {
+            return;
+        }
+        let have = self.page_guides();
+        let mut added: Vec<GuideLine> = Vec::new();
+        for s in &shapes {
+            for line in guide_lines_of_path(&s.page_path()) {
+                let known = have.iter().any(|g| same_line(&g.line, &line))
+                    || added.iter().any(|g| same_line(g, &line));
+                if !known {
+                    added.push(line);
+                }
+            }
+        }
+        let ids: Vec<_> = shapes.iter().map(|s| s.id).collect();
+        let mut cmds = Vec::new();
+        if self.edit_master_guides {
+            if !added.is_empty() {
+                let mut guides = have;
+                guides.extend(added.into_iter().map(Guide::from));
+                cmds.push(Command::SetMasterGuides { guides });
+            }
+        } else {
+            let page = self.page;
+            cmds.extend(added.into_iter().map(|line| Command::AddGuide {
+                page,
+                guide: Guide::from(line),
+            }));
+        }
+        cmds.push(Command::DeleteShapes { shapes: ids });
+        if let Err(e) = self.engine.run_batch("Convert to Guidelines", &cmds) {
+            self.status = e.to_string();
+            return;
+        }
+        self.select(Vec::new());
+    }
+}
+
 pub fn moved_line(line: GuideLine, d: Vec2) -> GuideLine {
     match line {
         GuideLine::Horizontal { y } => GuideLine::Horizontal { y: y + d.y },
@@ -984,11 +1506,195 @@ pub fn moved_line(line: GuideLine, d: Vec2) -> GuideLine {
 mod tests {
     use super::*;
 
+    /// #3954: a triangle gives a guideline along each side (the slanted
+    /// one angled), a square's opposite sides two each, and a circle the
+    /// edges of its box.
+    #[test]
+    fn guidelines_run_along_the_straight_sides() {
+        use tracedraw_core::geometry::{BezPath, Circle, Shape as _};
+        let mut tri = BezPath::new();
+        tri.move_to((0.0, 0.0));
+        tri.line_to((10.0, 0.0));
+        tri.line_to((0.0, 10.0));
+        tri.close_path();
+        let lines = guide_lines_of_path(&tri);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.contains(&GuideLine::Horizontal { y: 0.0 }));
+        assert!(lines.contains(&GuideLine::Vertical { x: 0.0 }));
+        assert!(lines.iter().any(|l| matches!(l, GuideLine::Angled { angle, .. }
+            if (angle - 135.0).abs() < 1e-9)));
+        // Two sides on one line give one guideline.
+        let mut zig = BezPath::new();
+        zig.move_to((0.0, 0.0));
+        zig.line_to((5.0, 0.0));
+        zig.line_to((5.0, 5.0));
+        zig.move_to((8.0, 0.0));
+        zig.line_to((12.0, 0.0));
+        let lines = guide_lines_of_path(&zig);
+        assert_eq!(lines, [GuideLine::Horizontal { y: 0.0 }, GuideLine::Vertical { x: 5.0 }]);
+        let circle = Circle::new((5.0, 5.0), 3.0).to_path(0.1);
+        let lines = guide_lines_of_path(&circle);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines.iter().any(|l| matches!(l, GuideLine::Vertical { x } if (x - 2.0).abs() < 1e-6)));
+        assert!(lines.iter().any(|l| matches!(l, GuideLine::Horizontal { y } if (y - 8.0).abs() < 1e-6)));
+        assert!(guide_lines_of_path(&BezPath::new()).is_empty());
+    }
+
     fn app() -> App {
         let mut app = App::headless();
         app.view.zoom = 1.0;
         app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         app
+    }
+
+    /// #3068: a guideline double-clicked into the Guidelines panel, a new
+    /// position typed (which moves it, #311) and Add: the original stays
+    /// where it was and one new guideline is added at the typed place,
+    /// not two at the new place. Modify still moves it, and Add with
+    /// nothing typed adds a copy at the shown place.
+    #[test]
+    fn add_in_the_panel_after_a_typed_position_keeps_the_original() {
+        let mut app = app();
+        app.add_guide(Guide::vertical(50.0));
+        let i = app.page_guides().len() - 1;
+        app.open_guide_properties(i);
+        app.sync_guide_form();
+        let typed = GuideLine::Vertical { x: 80.0 };
+        assert!(app.move_guide_from_form(typed));
+        assert_eq!(app.page_guides()[i].line, typed, "moved as typed (#311)");
+        app.add_guide_from_form(typed);
+        let lines: Vec<GuideLine> = app.page_guides().iter().map(|g| g.line).collect();
+        assert_eq!(lines.len(), i + 2, "{lines:?}");
+        assert_eq!(lines[i], GuideLine::Vertical { x: 50.0 }, "the original stays");
+        assert_eq!(lines[i + 1], typed, "the new one at the typed place");
+        assert_eq!(app.selected_guides, vec![i + 1]);
+        // Typing again on the new one and Add: it stays at 80 too.
+        let again = GuideLine::Vertical { x: 120.0 };
+        app.sync_guide_form();
+        assert!(app.move_guide_from_form(again));
+        app.add_guide_from_form(again);
+        let lines: Vec<GuideLine> = app.page_guides().iter().map(|g| g.line).collect();
+        assert_eq!(&lines[i..], &[GuideLine::Vertical { x: 50.0 }, typed, again]);
+        // Add with nothing typed: a second guideline at the same place.
+        app.add_guide_from_form(again);
+        assert_eq!(app.page_guides().len(), i + 4);
+        assert_eq!(app.page_guides()[i + 3].line, again);
+    }
+
+    /// #3578: a page's own guidelines moved to all pages go to the
+    /// guidelines every page shows; all pages' moved to the odd pages go
+    /// to the own guidelines of pages 1 and 3 and leave the shared set;
+    /// a page among the targets keeps its own; each move undoes in one
+    /// step, and Even Pages in a drawing of one page moves nothing.
+    #[test]
+    fn a_guides_row_moves_its_guidelines_to_all_odd_or_even_pages() {
+        let mut app = app();
+        app.move_guides_to(GuidesTarget::EvenPages);
+        app.add_guide(Guide::vertical(30.0));
+        app.move_guides_to(GuidesTarget::EvenPages);
+        assert_eq!(app.doc().master_guides.len(), 1, "no even page: kept");
+        app.add_page();
+        app.add_page();
+        let pages: Vec<_> = app.doc().pages.iter().map(|p| p.id).collect();
+        assert_eq!(pages.len(), 3);
+        app.goto_page(0);
+        app.choose_master_guides(true);
+        app.move_guides_to(GuidesTarget::OddPages);
+        assert!(app.doc().master_guides.is_empty());
+        let own = |app: &App, k: usize| app.doc().page(pages[k]).unwrap().guides.len();
+        assert_eq!((own(&app, 0), own(&app, 1), own(&app, 2)), (1, 0, 1));
+        app.undo();
+        assert_eq!(app.doc().master_guides.len(), 1);
+        assert_eq!((own(&app, 0), own(&app, 1), own(&app, 2)), (0, 0, 0));
+        app.redo();
+        // Page 1's own to all pages: the shared set, page 1 empty.
+        app.choose_master_guides(false);
+        app.move_guides_to(GuidesTarget::AllPages);
+        assert_eq!(app.doc().master_guides.len(), 1);
+        assert_eq!(own(&app, 0), 0);
+        // Page 3's own to the odd pages: page 1 gets a copy, page 3 keeps
+        // its own.
+        app.goto_page(2);
+        app.choose_master_guides(false);
+        app.move_guides_to(GuidesTarget::OddPages);
+        assert_eq!((own(&app, 0), own(&app, 1), own(&app, 2)), (1, 0, 1));
+    }
+
+    /// #3574: a guideline takes a name (trimmed), saved with the drawing
+    /// and undone; an empty name takes it away.
+    #[test]
+    fn a_guideline_is_renamed() {
+        let mut app = app();
+        app.add_guide(Guide::vertical(30.0));
+        app.rename_guide(0, "  Fold  ");
+        assert_eq!(app.page_guides()[0].name.as_deref(), Some("Fold"));
+        let json = app.doc().to_json().expect("save");
+        let back = tracedraw_core::Document::from_json(&json).expect("open");
+        assert_eq!(back.master_guides[0].name.as_deref(), Some("Fold"));
+        app.rename_guide(0, " ");
+        assert_eq!(app.page_guides()[0].name, None);
+        app.undo();
+        assert_eq!(app.page_guides()[0].name.as_deref(), Some("Fold"));
+    }
+
+    /// #1775: in a new drawing a guideline goes to the master page's
+    /// guidelines, so every page has it; choosing a page's own Guides
+    /// row makes the next ones that page's. Each row's eye hides its own
+    /// guidelines only: hidden, they are neither picked nor snapped to,
+    /// the other set stays, and the drawing keeps the choice.
+    #[test]
+    fn guidelines_are_shared_at_first_and_each_set_has_its_own_eye() {
+        let mut app = app();
+        app.add_page();
+        let pages: Vec<_> = app.doc().pages.iter().map(|p| p.id).collect();
+        app.goto_page(0);
+        app.add_guide(Guide::vertical(30.0));
+        assert_eq!(app.doc().master_guides.len(), 1, "shared by default");
+        assert!(app.doc().pages.iter().all(|p| p.guides.is_empty()));
+        app.choose_master_guides(false);
+        app.add_guide(Guide::horizontal(50.0));
+        assert_eq!(app.doc().page(pages[0]).unwrap().guides.len(), 1);
+        assert_eq!(app.doc().guides_on_page(pages[1]).unwrap().len(), 1);
+        assert_eq!(app.doc().guides_on_page(pages[0]).unwrap().len(), 2);
+
+        app.snap.guides = true;
+        app.snap.grid = false;
+        app.snap.objects = false;
+        // The master page's eye: page 1 keeps its own guideline.
+        app.set_guides_shown(None, false);
+        assert!(!app.doc().guides_shown(None));
+        assert!(app.show_guides, "the others still show");
+        let shown = app.doc().guides_on_page(pages[0]).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert!(matches!(shown[0].line, GuideLine::Horizontal { .. }));
+        assert!(!app.other_guides_shown());
+        assert!(app.edited_guides_shown());
+        let p = app.snap_point(Point::new(30.4, 10.0));
+        assert!(
+            (p.x - 30.4).abs() < 1e-9,
+            "not snapped to a hidden one: {p:?}"
+        );
+        assert_eq!(app.pick_guide_at(Point::new(30.0, 10.0)), None);
+        assert_eq!(app.guide_at(Point::new(10.0, 50.0)), Some(0));
+        // The page's own eye too: nothing left on page 1, page 2 not
+        // touched.
+        app.set_guides_shown(Some(pages[0]), false);
+        assert!(app.doc().guides_on_page(pages[0]).unwrap().is_empty());
+        assert_eq!(app.guide_at(Point::new(10.0, 50.0)), None);
+        assert!(app.doc().guides_shown(Some(pages[1])));
+        // Saved with the drawing, and undone one eye at a time.
+        let json = app.doc().to_json().expect("save");
+        let back = tracedraw_core::Document::from_json(&json).expect("open");
+        assert!(!back.guides_shown(None) && !back.guides_shown(Some(pages[0])));
+        app.undo();
+        assert!(app.doc().guides_shown(Some(pages[0])));
+        app.undo();
+        assert!(app.doc().guides_shown(None));
+        // With guidelines off, an eye opened turns them on again.
+        app.show_guides = false;
+        app.set_guides_shown(None, false);
+        app.set_guides_shown(None, true);
+        assert!(app.show_guides && app.doc().guides_shown(None));
     }
 
     /// #1928: with the master page's guidelines chosen (the Objects
@@ -1003,6 +1709,7 @@ mod tests {
         let pages: Vec<_> = app.doc().pages.iter().map(|p| p.id).collect();
         assert_eq!(pages.len(), 2);
         app.goto_page(0);
+        app.choose_master_guides(false);
         app.add_guide(Guide::horizontal(50.0));
         app.choose_master_guides(true);
         app.add_guide(Guide::vertical(30.0));
@@ -1172,6 +1879,37 @@ mod tests {
 
     /// The rotation centre of a guideline in rotate mode can be dragged,
     /// snapping to an object's node; the guideline then turns about it,
+    /// #3424: a guideline over an object that is not selected is picked
+    /// by a click as by a press (the click went to the object, so the
+    /// guideline could be dragged but not selected there); over the
+    /// selected object the click stays the object's.
+    #[test]
+    fn a_click_on_a_guideline_over_an_object_selects_the_guideline() {
+        let mut app = app();
+        let id = app
+            .new_shape(tracedraw_core::ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 90.0, 90.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a rectangle");
+        app.add_guide(Guide::horizontal(50.0));
+        let p = Point::new(30.0, 50.0);
+        assert_eq!(app.hit_test(p), Some(id));
+        // Selected, the object keeps the click.
+        app.select(vec![id]);
+        assert!(!app.guide_wins_press(p));
+        // Not selected, the guideline takes press and click alike.
+        app.select(Vec::new());
+        assert!(app.guide_wins_press(p));
+        assert!(app.press_guide(p, false));
+        app.finish_guide_move(egui::pos2(30.0, 50.0));
+        assert!(app.guide_wins_press(p));
+        assert!(app.click_guide(p, false));
+        assert_eq!(app.selected_guides, vec![0]);
+        assert!(app.selection.is_empty());
+    }
+
     /// keeping its distance from it (#1850).
     #[test]
     fn a_guides_rotation_centre_drags_and_snaps_to_a_node() {
@@ -1227,7 +1965,7 @@ mod tests {
         app.add_guide(Guide::vertical(20.0));
         app.add_guide(Guide::horizontal(30.0));
         app.set_guides_locked(&[1], true);
-        let locked = app.page_guides()[1];
+        let locked = app.page_guides()[1].clone();
         app.select_all_guides();
         let red = tracedraw_core::Color::rgb8(255, 0, 0);
         assert!(app.edit_selected_guides("Guideline Color", |g| g.color = Some(red)));
@@ -1309,6 +2047,144 @@ mod tests {
         .lines(Size::new(100.0, 50.0));
         assert_eq!(grid.len(), 5 + 3);
         assert!(grid.contains(&GuideLine::Horizontal { y: 25.0 }));
+    }
+
+    /// A modular grid: fields with gutters between them, inside an area
+    /// (the margins); with no gutters it is the even grid of before.
+    #[test]
+    fn a_modular_grid_has_gutters_between_its_fields() {
+        use tracedraw_core::geometry::Rect;
+        let even = modular_grid_lines(Rect::new(0.0, 0.0, 100.0, 50.0), 2, 4, 0.0, 0.0);
+        let mut before = GuidePreset::Grid {
+            rows: 2,
+            columns: 4,
+        }
+        .lines(Size::new(100.0, 50.0));
+        let key = |l: &GuideLine| match l {
+            GuideLine::Vertical { x } => (0, (x * 1e6).round() as i64),
+            GuideLine::Horizontal { y } => (1, (y * 1e6).round() as i64),
+            _ => (2, 0),
+        };
+        let mut now = even.clone();
+        before.sort_by_key(key);
+        now.sort_by_key(key);
+        assert_eq!(now, before);
+        // 3 columns in 10..190 with 6 mm gutters: fields of 56.
+        let m = modular_grid_lines(Rect::new(10.0, 20.0, 190.0, 280.0), 2, 3, 4.0, 6.0);
+        let xs: Vec<f64> = m
+            .iter()
+            .filter_map(|l| match l {
+                GuideLine::Vertical { x } => Some(*x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(xs, vec![10.0, 66.0, 72.0, 128.0, 134.0, 190.0]);
+        // 2 rows in 20..280 with a 4 mm gutter, from the top: 280, 152,
+        // 148, 20.
+        let ys: Vec<f64> = m
+            .iter()
+            .filter_map(|l| match l {
+                GuideLine::Horizontal { y } => Some(*y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ys, vec![280.0, 152.0, 148.0, 20.0]);
+        // A gutter too wide for the area is held to it; nothing breaks.
+        let wide = modular_grid_lines(Rect::new(0.0, 0.0, 10.0, 10.0), 3, 3, 1e9, f64::NAN);
+        assert!(!wide.is_empty());
+    }
+
+    /// The Transformations docker turns a guideline in rotate mode about
+    /// its centre moved on the canvas, not about a point of the guideline
+    /// at the page's middle height (#2335).
+    #[test]
+    fn the_docker_turns_a_guideline_about_its_moved_centre() {
+        let mut app = app();
+        app.add_guide(Guide::vertical(100.0));
+        app.select(Vec::new());
+        // Rotate mode, the centre dragged up the guideline (#2335).
+        let p = Point::new(100.0, 150.0);
+        assert!(app.click_guide(p, false));
+        assert!(app.click_guide(p, false));
+        assert_eq!(app.guide_rotate, Some(0));
+        assert!(app.press_guide(p, false));
+        app.drag_guide_to(Point::new(100.0, 40.0));
+        app.finish_guide_move(egui::pos2(100.0, 100.0));
+        let centre = app.guide_pivot;
+        assert!((centre.y - 40.0).abs() < 1.0, "{centre:?}");
+        assert!((app.page_rect().center().y - centre.y).abs() > 20.0);
+        // The docker: 45 degrees, one copy, Relative centre on.
+        app.transform = Default::default();
+        app.transform.tab = crate::app::TransformTab::Rotate;
+        app.transform.angle = 45.0;
+        app.transform.copies = 1;
+        assert!(app.transform.relative_center);
+        crate::ui::transform_docker::apply(&mut app);
+        let g = app.page_guides();
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].line, GuideLine::Vertical { x: 100.0 });
+        // The copy crosses the original at the centre, turned 45 degrees.
+        assert!(g[1].line.distance(centre).abs() < 1e-6, "{:?}", g[1].line);
+        assert!(
+            (g[1].line.angle() - 45.0).abs() < 1e-6 || (g[1].line.angle() - 135.0).abs() < 1e-6,
+            "{:?}",
+            g[1].line
+        );
+        // Applied again, the next one turns about the same point.
+        crate::ui::transform_docker::apply(&mut app);
+        let g = app.page_guides();
+        assert_eq!(g.len(), 3);
+        assert!(g[2].line.distance(centre).abs() < 1e-6, "{:?}", g[2].line);
+    }
+
+    /// A guideline whose centre of rotation was moved keeps it once it is
+    /// deselected: selected again, alone or back in rotate mode, the
+    /// Transformations docker turns it about that centre, not about the
+    /// page's middle or where it was clicked again (#2335, khad96's video).
+    #[test]
+    fn a_guideline_keeps_its_moved_centre_once_deselected() {
+        let mut app = app();
+        app.add_guide(Guide::vertical(100.0));
+        app.select(Vec::new());
+        let p = Point::new(100.0, 150.0);
+        assert!(app.click_guide(p, false));
+        assert!(app.click_guide(p, false));
+        assert_eq!(app.guide_rotate, Some(0));
+        assert!(app.press_guide(p, false));
+        app.drag_guide_to(Point::new(100.0, 40.0));
+        app.finish_guide_move(egui::pos2(100.0, 100.0));
+        let centre = app.guide_pivot;
+        assert!((centre.y - 40.0).abs() < 1.0, "{centre:?}");
+        // Deselected (a click on an empty spot), then selected again
+        // with one click: no rotation handles, the centre kept.
+        app.deselect_guides();
+        assert!(app.selected_guides.is_empty());
+        assert_eq!(app.guide_rotation_center(), None);
+        let q = Point::new(100.0, 180.0);
+        assert!(app.click_guide(q, false));
+        assert_eq!(app.selected_guides, vec![0]);
+        assert_eq!(app.guide_rotate, None);
+        assert_eq!(app.guide_rotation_center(), Some(centre));
+        app.transform = Default::default();
+        app.transform.tab = crate::app::TransformTab::Rotate;
+        app.transform.angle = 45.0;
+        app.transform.copies = 1;
+        crate::ui::transform_docker::apply(&mut app);
+        let g = app.page_guides();
+        assert_eq!(g.len(), 2);
+        assert!(g[1].line.distance(centre).abs() < 1e-6, "{:?}", g[1].line);
+        // Back in rotate mode with a click elsewhere on it: the handles
+        // come back about the same centre.
+        app.deselect_guides();
+        assert!(app.click_guide(q, false));
+        assert!(app.click_guide(q, false));
+        assert_eq!(app.guide_rotate, Some(0));
+        assert_eq!(app.guide_pivot, centre);
+        // A guideline never given a centre has none out of rotate mode.
+        app.add_guide(Guide::horizontal(70.0));
+        app.deselect_guides();
+        assert!(app.click_guide(Point::new(30.0, 70.0), false));
+        assert_eq!(app.guide_rotation_center(), None);
     }
 
     /// Several selected guidelines move together; a right click during

@@ -298,9 +298,10 @@ impl EpiIntegration {
         }
 
         // TraceDraw: a paste shortcut that the application's gate says
-        // must not read the clipboard's text is not handed to egui-winit,
-        // which would read it (see vendor/README.md, #1488).
-        if super::paste_gate::blocks(event) {
+        // must not read the clipboard's text keeps its key press in egui
+        // without egui-winit reading it (see vendor/README.md, #1488).
+        if let Some(key) = super::paste_gate::blocked_key(event) {
+            egui_winit.egui_input_mut().events.push(key);
             return EventResponse {
                 repaint: true,
                 consumed: egui_winit.egui_ctx().egui_wants_keyboard_input(),
@@ -403,7 +404,9 @@ impl EpiIntegration {
         new_input: egui::RawInput,
     ) -> egui::RawInput {
         let mut raw_input = core::mem::take(&mut self.pending_raw_input);
-        raw_input.append(new_input); // The new input wins where they overlap
+        // The new input wins where they overlap. TraceDraw: the files
+        // hovered are its list whole (#3058).
+        super::pending_input::append_pending(&mut raw_input, new_input);
 
         raw_input.time = Some(self.beginning.elapsed().as_secs_f64());
 

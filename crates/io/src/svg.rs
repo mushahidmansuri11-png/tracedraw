@@ -45,7 +45,35 @@ fn spot_attrs(fill: &Fill, stroke: Option<&tracedraw_core::Stroke>) -> String {
     out
 }
 
+/// How text goes into an SVG file (#2289).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SvgText {
+    /// Every text as curves: the file needs no fonts and looks the same
+    /// everywhere.
+    #[default]
+    Curves,
+    /// Text as `<text>` elements naming their fonts, editable in other
+    /// programs; the viewer supplies the fonts.
+    Text,
+    /// Text as `<text>` elements with the font files inside the SVG
+    /// (`@font-face`), so the file shows the same fonts anywhere. Fonts
+    /// whose licence forbids embedding go in as curves.
+    TextWithFonts,
+}
+
+/// Options for [`page_to_svg_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SvgOptions {
+    pub text: SvgText,
+}
+
+/// One page as SVG, text as curves.
 pub fn page_to_svg(doc: &Document, page_index: usize) -> String {
+    page_to_svg_with(doc, page_index, &SvgOptions::default())
+}
+
+/// One page as SVG with `opts`.
+pub fn page_to_svg_with(doc: &Document, page_index: usize, opts: &SvgOptions) -> String {
     let doc = &*crate::for_export(doc, Some(page_index));
     INKS.with(|i| {
         *i.borrow_mut() = doc.inks.iter().map(|k| (k.id, k.name.clone())).collect();
@@ -65,7 +93,12 @@ pub fn page_to_svg(doc: &Document, page_index: usize) -> String {
     let flip = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, h]);
     let mut gradient_defs = String::new();
     let mut body = String::new();
-    let mut ctx = SvgCtx { next_grad: 0, flip };
+    let mut ctx = SvgCtx {
+        next_grad: 0,
+        flip,
+        text: opts.text,
+        fonts: Vec::new(),
+    };
     let layers = doc.layers_drawn_for_page(page.id).unwrap_or_default();
     for layer in layers {
         if !layer.visible {
@@ -90,6 +123,10 @@ pub fn page_to_svg(doc: &Document, page_index: usize) -> String {
         }
         let _ = writeln!(body, "  </g>");
     }
+    let font_faces = text_out::font_faces(&ctx.fonts);
+    if !font_faces.is_empty() {
+        gradient_defs.insert_str(0, &font_faces);
+    }
     if !gradient_defs.is_empty() {
         let _ = writeln!(out, "  <defs>\n{gradient_defs}  </defs>");
     }
@@ -104,6 +141,10 @@ pub fn page_to_svg(doc: &Document, page_index: usize) -> String {
 struct SvgCtx {
     next_grad: usize,
     flip: Affine,
+    /// How text goes in.
+    text: SvgText,
+    /// The fonts embedded so far, for the `@font-face` rules.
+    fonts: Vec<text_out::EmbeddedFont>,
 }
 
 impl SvgCtx {
@@ -160,6 +201,68 @@ fn drop_links(shape: &mut Shape) {
     }
 }
 
+/// The resolution drop shadows are drawn at.
+const SHADOW_DPI: f64 = 300.0;
+
+/// The drop shadow of `shape` (placed by `parent`, which holds the page's
+/// Y flip) as the drawing window draws it: the blurred silhouette in the
+/// shadow's colour and opacity as a picture (SVG filters blur differently
+/// in each viewer, and many leave them out), merged by the shadow's merge
+/// mode. The object is written over it by the caller.
+fn write_drop_shadow(
+    shape: &Shape,
+    parent: Affine,
+    out: &mut String,
+    defs: &mut String,
+    ctx: &mut SvgCtx,
+    indent: usize,
+) {
+    let Some(sh) = shape.shadow.filter(|sh| sh.opacity > 0.0) else {
+        return;
+    };
+    if shape.opacity <= 0.0 {
+        return;
+    }
+    // Page space: the flip undone (it is its own inverse).
+    let mut placed = shape.clone();
+    placed.transform = ctx.flip * parent * shape.transform;
+    let area = sh.bounds(placed.bounds());
+    // Within 40 million pixels.
+    let area_in2 = (area.width() / 25.4) * (area.height() / 25.4);
+    let dpi = SHADOW_DPI
+        .min((40.0e6 / area_in2.max(1e-9)).sqrt())
+        .max(1.0);
+    let Some((rect, pm)) = tracedraw_render::render_shadow_image(&placed, dpi) else {
+        return;
+    };
+    let Ok(png) = pm.encode_png() else {
+        return;
+    };
+    let mut pic = Shape::new(
+        shape.id,
+        ShapeKind::Bitmap {
+            rect,
+            width_px: pm.width(),
+            height_px: pm.height(),
+            png: png.into(),
+            fx: None,
+        },
+    );
+    pic.fill = Fill::None;
+    pic.stroke = None;
+    let pad = "  ".repeat(indent);
+    let blend = svg_blend_mode(sh.merge);
+    let _ = match blend {
+        Some(b) => writeln!(
+            out,
+            "{pad}<g data-shadow=\"1\" style=\"mix-blend-mode:{b}\">"
+        ),
+        None => writeln!(out, "{pad}<g data-shadow=\"1\">"),
+    };
+    write_unlinked(&pic, &[], ctx.flip, out, defs, ctx, indent + 1);
+    let _ = writeln!(out, "{pad}</g>");
+}
+
 fn write_unlinked(
     shape: &Shape,
     symbols: &[tracedraw_core::Symbol],
@@ -171,6 +274,13 @@ fn write_unlinked(
 ) {
     if !shape.visible {
         return;
+    }
+    // The drop shadow beneath the object and all its effects draw, once.
+    if shape.shadow.is_some() {
+        write_drop_shadow(shape, parent, out, defs, ctx, indent);
+        let mut rest = shape.clone();
+        rest.shadow = None;
+        return write_unlinked(&rest, symbols, parent, out, defs, ctx, indent);
     }
     let pad = "  ".repeat(indent);
     if !shape.effects.is_empty() {
@@ -188,13 +298,15 @@ fn write_unlinked(
         }
         let mut main = ev.main.clone();
         main.effects.clear();
-        // Lens and non-uniform transparency have no SVG equivalent here;
-        // approximate with the average opacity of the mask. The merge
-        // mode goes out as the CSS blend mode when one matches it.
+        // A lens has no SVG equivalent here; a transparency that varies
+        // goes out as a luminance mask painted with the mask's own fill,
+        // a flat one as the object's opacity. The merge mode goes out as
+        // the CSS blend mode when one matches it.
         let mut blend = None;
         // The transparency's opacity and its target (the fill, the
         // outline or the whole object, live test of 0.41).
         let mut fade: Option<(f64, u8)> = None;
+        let mut mask_fill: Option<&Fill> = None;
         for e in &shape.effects {
             match e {
                 tracedraw_core::live::Effect::Transparency {
@@ -203,6 +315,7 @@ fn write_unlinked(
                     target,
                 } => {
                     fade = Some((average_luminance(mask) as f64, *target));
+                    mask_fill = Some(mask).filter(|m| crate::pdf::varies(m));
                     blend = svg_blend_mode(*merge);
                 }
                 tracedraw_core::live::Effect::Lens(tracedraw_core::live::Lens::Transparency {
@@ -211,6 +324,12 @@ fn write_unlinked(
                 }) => {
                     main.fill = Fill::Solid(*color);
                     main.opacity *= rate / 100.0;
+                }
+                // A Cut lens changes the objects beneath on the screen only:
+                // the lens itself shows nothing (Frozen bakes what it does).
+                tracedraw_core::live::Effect::Lens(tracedraw_core::live::Lens::Cut { .. }) => {
+                    main.fill = Fill::None;
+                    main.opacity = 0.0;
                 }
                 tracedraw_core::live::Effect::Lens(_) => {
                     main.opacity *= 0.5;
@@ -226,6 +345,20 @@ fn write_unlinked(
             if !faded {
                 write_shape(&part, symbols, parent, out, defs, ctx, indent + 1);
                 continue;
+            }
+            // A mask that varies (a fountain, a pattern) as an SVG mask
+            // over the part: white keeps it, black clears it, as the
+            // drawing window applies it. The flat average stood in for it.
+            if let Some(mask) = mask_fill {
+                if let Some(id) = transparency_mask(&part, mask, symbols, parent, defs, ctx) {
+                    let style = blend
+                        .map(|b| format!(" style=\"mix-blend-mode:{b}\""))
+                        .unwrap_or_default();
+                    let _ = writeln!(out, "{pad}  <g mask=\"url(#{id})\"{style}>");
+                    write_shape(&part, symbols, parent, out, defs, ctx, indent + 2);
+                    let _ = writeln!(out, "{pad}  </g>");
+                    continue;
+                }
             }
             if let Some((opacity, _)) = fade {
                 part.opacity *= opacity;
@@ -257,6 +390,32 @@ fn write_unlinked(
         return;
     }
     let transform = parent * shape.transform;
+    if let (ShapeKind::Group { children }, Some(look)) = (&shape.kind, shape.group_look) {
+        if look.knockout {
+            // No knockout in SVG: the group goes in as a picture with its
+            // transparency, as the canvas draws it.
+            // Page space: the flip undone (it is its own inverse).
+            if let Some(raster) = crate::pdf::raster_of(shape, ctx.flip * parent, symbols, 300.0)
+            {
+                write_shape(&raster, symbols, ctx.flip, out, defs, ctx, indent);
+            }
+            return;
+        }
+        if look.as_one {
+            // A group's opacity in SVG goes on the group drawn as one.
+            let opacity = if shape.opacity < 1.0 {
+                format!(" opacity=\"{}\"", fmt(shape.opacity))
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "{pad}<g id=\"{}\"{opacity}>", shape.id.raw());
+            for c in children {
+                write_shape(c, symbols, transform, out, defs, ctx, indent + 1);
+            }
+            let _ = writeln!(out, "{pad}</g>");
+            return;
+        }
+    }
     if let ShapeKind::Group { children } = &shape.kind {
         let _ = writeln!(out, "{pad}<g id=\"{}\">", shape.id.raw());
         for c in children {
@@ -324,7 +483,14 @@ fn write_unlinked(
         return;
     }
     if let ShapeKind::ClipFrame { frame, contents } = &shape.kind {
-        // Frame fill, then the contents clipped to the frame, then its outline.
+        // Frame fill, then the contents clipped to the frame, then its
+        // outline; an outline behind the fill goes beneath both (#3110).
+        let behind = frame.stroke.as_ref().is_some_and(|st| st.behind_fill);
+        let mut outline = (**frame).clone();
+        outline.fill = Fill::None;
+        if behind {
+            write_shape(&outline, symbols, transform, out, defs, ctx, indent);
+        }
         let mut fill_only = (**frame).clone();
         fill_only.stroke = None;
         write_shape(&fill_only, symbols, transform, out, defs, ctx, indent);
@@ -343,9 +509,7 @@ fn write_unlinked(
             write_shape(c, symbols, transform, out, defs, ctx, indent + 1);
         }
         let _ = writeln!(out, "{pad}</g>");
-        let mut outline = (**frame).clone();
-        outline.fill = Fill::None;
-        if outline.stroke.is_some() {
+        if outline.stroke.is_some() && !behind {
             write_shape(&outline, symbols, transform, out, defs, ctx, indent);
         }
         return;
@@ -369,6 +533,8 @@ fn write_unlinked(
     {
         // Image space (pixels, y down) to the local rect to the page.
         use base64::Engine;
+        let painted = crate::bitmap_fill_png(shape, ctx.flip * parent);
+        let png = painted.as_deref().unwrap_or(png);
         let b64 = base64::engine::general_purpose::STANDARD.encode(png);
         let m = transform
             * Affine::new([
@@ -399,7 +565,13 @@ fn write_unlinked(
         return;
     }
     let path = transform * shape.local_path();
-    let d = path_data(&path);
+    // An unfilled line with arrowheads ends under them, as drawn (#2981).
+    let cut = shape
+        .stroke
+        .as_ref()
+        .filter(|_| matches!(shape.fill, tracedraw_core::Fill::None))
+        .and_then(|s| tracedraw_core::arrowhead_stroke_path(&shape.page_path(), s));
+    let d = path_data(&cut.map(|c| parent * c).unwrap_or_else(|| path.clone()));
     let bounds = path.bounding_box();
 
     let fill_attr = format!(
@@ -423,9 +595,16 @@ fn write_unlinked(
                 (band, paint)
             })
         });
+    // A gradient along the line: pieces of the outline, each in its colour.
+    let along = drawn
+        .as_ref()
+        .filter(|_| calligraphic.is_none())
+        .and_then(|(s, _)| tracedraw_core::shaping::along_slices(&shape.page_path(), s, s.width));
     let stroke_attr = match drawn.as_ref().map(|(s, _)| s) {
         None => "stroke=\"none\"".to_string(),
-        Some(s) if calligraphic.is_some() || s.painterly.is_some() => "stroke=\"none\"".to_string(),
+        Some(s) if calligraphic.is_some() || s.painterly.is_some() || along.is_some() => {
+            "stroke=\"none\"".to_string()
+        }
         Some(s) => {
             let cap = match s.cap {
                 LineCap::Butt => "butt",
@@ -461,6 +640,29 @@ fn write_unlinked(
         }
     };
 
+    // Text as text (#2289): plain fills and outlines only, since a
+    // gradient or pattern in user space would move with each `<text>`'s
+    // own transform.
+    if ctx.text != SvgText::Curves
+        && matches!(shape.kind, ShapeKind::Text { .. })
+        && calligraphic.is_none()
+        && !drawn.as_ref().is_some_and(|(s, _)| s.painterly.is_some())
+        && along.is_none()
+        && plain_paint(&fill_attr)
+        && plain_paint(&stroke_attr)
+    {
+        let spot = spot_attrs(&shape.fill, shape.stroke.as_ref());
+        if text_out::write_text(
+            shape,
+            transform,
+            &format!("{fill_attr} {stroke_attr}{spot}"),
+            out,
+            ctx,
+            indent,
+        ) {
+            return;
+        }
+    }
     let name = shape
         .name
         .as_deref()
@@ -485,7 +687,8 @@ fn write_unlinked(
         .unwrap_or_default();
     let painterly = drawn.as_ref().is_some_and(|(s, _)| s.painterly.is_some());
     let see_through = shape.opacity < 1.0;
-    let wrapped = see_through && (calligraphic.is_some() || painterly || !heads.is_empty());
+    let wrapped = see_through
+        && (calligraphic.is_some() || painterly || along.is_some() || !heads.is_empty());
     let opacity = if see_through && !wrapped {
         format!(" opacity=\"{}\"", fmt(shape.opacity.max(0.0)))
     } else {
@@ -507,14 +710,32 @@ fn write_unlinked(
             path_data(&band)
         );
     }
+    for (piece, color, alpha) in along.unwrap_or_default() {
+        let opacity = if alpha < 1.0 {
+            format!(" fill-opacity=\"{}\"", fmt(f64::from(alpha.max(0.0))))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "{pad}<path d=\"{}\" fill=\"{}\"{opacity} stroke=\"none\"/>",
+            path_data(&(parent * piece)),
+            color.to_hex()
+        );
+    }
     // A painterly outline: its marks, one path per opacity step.
     if let Some((s, brush)) = drawn
         .as_ref()
         .and_then(|(s, _)| s.painterly.as_ref().map(|b| (s, b)))
     {
-        for (alpha, marks) in
-            tracedraw_core::painterly::marks_by_opacity(&shape.page_path(), s.width, brush, 12)
-        {
+        for (alpha, marks) in tracedraw_core::painterly::marks_by_opacity_along(
+            &shape.page_path(),
+            s.width,
+            brush,
+            12,
+            &s.widths,
+            s.width,
+        ) {
             let _ = writeln!(
                 out,
                 "{pad}<path d=\"{}\" fill=\"{}\" fill-opacity=\"{}\" stroke=\"none\"/>",
@@ -540,6 +761,49 @@ fn write_unlinked(
     if wrapped {
         let _ = writeln!(out, "{pad}</g>");
     }
+}
+
+/// A luminance mask, in `defs`, painting `mask` as it lies over `part`:
+/// the fill's frame is the part's own box, padded out far past it so an
+/// outline is covered too. `None` for a part with no size.
+fn transparency_mask(
+    part: &Shape,
+    mask: &Fill,
+    symbols: &[tracedraw_core::Symbol],
+    parent: Affine,
+    defs: &mut String,
+    ctx: &mut SvgCtx,
+) -> Option<String> {
+    use tracedraw_core::geometry::Shape as _;
+    let transform = parent * part.transform;
+    let page_path = transform * part.local_path();
+    let bounds = if page_path.elements().is_empty() {
+        let mut placed = part.clone();
+        placed.transform = transform;
+        placed.bounds()
+    } else {
+        page_path.bounding_box()
+    };
+    if !(bounds.width() > 0.0 || bounds.height() > 0.0) || !bounds.area().is_finite() {
+        return None;
+    }
+    let grow = bounds.width().max(bounds.height()).max(1.0);
+    let area = bounds.inflate(grow, grow);
+    let paint = paint_value(mask, bounds, transform, symbols, defs, ctx);
+    let id = ctx.next("tmask");
+    let _ = writeln!(
+        defs,
+        "    <mask id=\"{id}\" maskUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\">\n      <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{paint}\"/>\n    </mask>",
+        fmt(area.x0),
+        fmt(area.y0),
+        fmt(area.width()),
+        fmt(area.height()),
+        fmt(area.x0),
+        fmt(area.y0),
+        fmt(area.width()),
+        fmt(area.height()),
+    );
+    Some(id)
 }
 
 /// The outline as the drawing window draws it under `transform`, and the
@@ -826,7 +1090,9 @@ fn paint_value(
                     );
                     let _ = writeln!(defs, "    <linearGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\">\n{stop_xml}    </linearGradient>");
                 }
-                tracedraw_core::FountainKind::Radial => {
+                tracedraw_core::FountainKind::Radial | tracedraw_core::FountainKind::Points => {
+                    // Colour points have no SVG gradient: a radial one
+                    // with the same colours.
                     let cx = bounds.center().x + f.offset.x * bounds.width() / 2.0;
                     let cy = bounds.center().y - f.offset.y * bounds.height() / 2.0;
                     let r = bounds.width().max(bounds.height()) / 2.0 * std::f64::consts::SQRT_2;
@@ -844,7 +1110,30 @@ fn paint_value(
         }
         Fill::Pattern(p) => pattern_paint(p, object, symbols, defs, ctx),
         Fill::Texture(t) => {
-            // Approximate with the average of the two colours.
+            // A holographic texture is its look, so it goes in as the
+            // renderer's picture (150 dpi, as in PDF) over the object's
+            // bounds; other textures, and a picture too large to make,
+            // are approximated with the average of the two colours.
+            if t.kind.is_holographic() && bounds.width() > 0.0 && bounds.height() > 0.0 {
+                if let Some(png) = tracedraw_render::render_fill_image(fill, bounds, 150.0)
+                    .and_then(|pm| pm.encode_png().ok())
+                {
+                    use base64::Engine;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+                    let id = ctx.next("pat");
+                    let (x, y, w, h) = (
+                        fmt(bounds.x0),
+                        fmt(bounds.y0),
+                        fmt(bounds.width()),
+                        fmt(bounds.height()),
+                    );
+                    let _ = writeln!(
+                        defs,
+                        "    <pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\">\n      <image width=\"{w}\" height=\"{h}\" preserveAspectRatio=\"none\" href=\"data:image/png;base64,{b64}\"/>\n    </pattern>"
+                    );
+                    return format!("url(#{id})");
+                }
+            }
             tracedraw_core::style::lerp_color(t.color_a, t.color_b, 0.5).to_hex()
         }
         Fill::Procedural(p) => {
@@ -927,8 +1216,8 @@ fn fmt(v: f64) -> String {
 pub fn svg_blend_mode(merge: tracedraw_core::live::MergeMode) -> Option<&'static str> {
     use tracedraw_core::live::MergeMode as M;
     Some(match merge {
-        M::Multiply | M::Texturize => "multiply",
-        M::Subtract | M::Difference => "difference",
+        M::Multiply | M::Texturize | M::Subtract => "multiply",
+        M::Difference => "difference",
         M::Divide | M::Screen => "screen",
         M::IfLighter => "lighten",
         M::IfDarker => "darken",
@@ -1020,12 +1309,22 @@ pub fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     pm.encode_png().unwrap_or_default()
 }
 
+/// A paint attribute (`fill="..."` or `stroke="..."` with the rest of
+/// the outline's attributes) holding a plain colour or none, no
+/// gradient or pattern.
+fn plain_paint(attr: &str) -> bool {
+    !attr.contains("url(")
+}
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
+
+#[path = "svg_text_out.rs"]
+mod text_out;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1079,6 +1378,51 @@ pub(crate) mod tests {
         }
     }
 
+    /// A clip frame's outline behind its fill is written before the fill
+    /// and the contents, so it lies beneath them (#3110); another
+    /// outline after them.
+    #[test]
+    fn a_clip_frame_outline_behind_its_fill_is_written_first() {
+        for behind in [true, false] {
+            let mut doc = Document::default();
+            let layer = doc.pages[0].layers[0].id;
+            let mut contents = Shape::new(
+                doc.ids_mut().shape(),
+                ShapeKind::Rect {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            contents.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+            let mut frame = Shape::new(
+                doc.ids_mut().shape(),
+                ShapeKind::Rect {
+                    rect: Rect::new(5.0, 5.0, 35.0, 35.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            frame.fill = Fill::Solid(Color::rgb8(0, 0, 255));
+            let mut st = Stroke::new(Color::rgb8(0, 255, 0), 4.0);
+            st.behind_fill = behind;
+            frame.stroke = Some(st);
+            let clip = Shape::new(
+                doc.ids_mut().shape(),
+                ShapeKind::ClipFrame {
+                    frame: Box::new(frame),
+                    contents: vec![contents],
+                },
+            );
+            doc.layer_mut(layer).unwrap().shapes.push(clip);
+            let svg = page_to_svg(&doc, 0);
+            let at = |s: &str| svg.find(s).unwrap_or_else(|| panic!("{s}: {svg}"));
+            let outline = at("stroke=\"#00ff00\"");
+            assert_eq!(outline < at("fill=\"#0000ff\""), behind, "{svg}");
+            assert_eq!(outline < at("fill=\"#ff0000\""), behind, "{svg}");
+        }
+    }
+
     #[test]
     fn opacity_masks_are_svg_masks() {
         let mut doc = Document::default();
@@ -1115,6 +1459,48 @@ pub(crate) mod tests {
         assert!(svg.contains(&format!("mask=\"url(#mask{id})\"")));
         assert!(svg.contains("feColorMatrix"), "inverted");
         assert!(!svg.contains("clip-path"));
+    }
+
+    /// A group drawn as one carries its opacity on the group; a knockout
+    /// group goes in as a picture where the group lies.
+    #[test]
+    fn group_looks_are_written() {
+        use tracedraw_core::document::GroupLook;
+        let svg_of = |look: GroupLook| {
+            let mut doc = Document::default();
+            let layer = doc.pages[0].layers[0].id;
+            let mut kids = Vec::new();
+            for x in [10.0, 20.0] {
+                let mut r = Shape::new(
+                    doc.ids_mut().shape(),
+                    ShapeKind::Rect {
+                        rect: Rect::new(x, 10.0, x + 20.0, 30.0),
+                        radius: 0.0,
+                        corners: None,
+                    },
+                );
+                r.fill = Fill::Solid(Color::rgb8(200, 0, 0));
+                r.opacity = 0.5;
+                kids.push(r);
+            }
+            let mut g = Shape::new(doc.ids_mut().shape(), ShapeKind::Group { children: kids });
+            g.opacity = 0.5;
+            g.group_look = Some(look);
+            doc.layer_mut(layer).unwrap().shapes.push(g);
+            page_to_svg(&doc, 0)
+        };
+        let one = svg_of(GroupLook {
+            as_one: true,
+            knockout: false,
+        });
+        assert!(one.contains("opacity=\"0.5\">"), "{one}");
+        assert!(!one.contains("<image"));
+        let ko = svg_of(GroupLook {
+            as_one: false,
+            knockout: true,
+        });
+        assert!(ko.contains("<image"), "{ko}");
+        assert!(!ko.contains("<rect") && !ko.contains("<path"), "{ko}");
     }
 
     /// An object's uniform transparency is written: SVG export left it
@@ -1328,6 +1714,64 @@ pub(crate) mod tests {
         assert!(svg_of(false).contains("stroke-width=\"10\""));
     }
 
+    /// A drop shadow goes out as a picture beneath its object, where the
+    /// window draws it; it was left out. Read back, the picture is there,
+    /// offset down and to the right of the object, and the object over it.
+    #[test]
+    fn a_drop_shadow_goes_out_beneath_its_object() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let id = doc.ids_mut().shape();
+        let mut s = Shape::new(
+            id,
+            ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        s.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+        s.stroke = None;
+        s.transform = Affine::translate((5.0, 100.0));
+        s.shadow = Some(tracedraw_core::document::Shadow {
+            offset: tracedraw_core::geometry::Vec2::new(4.0, -4.0),
+            ..Default::default()
+        });
+        let mut g = Shape::new(
+            doc.ids_mut().shape(),
+            ShapeKind::Group { children: vec![s] },
+        );
+        g.transform = Affine::translate((20.0, 0.0));
+        doc.layer_mut(layer).unwrap().shapes.push(g);
+        let svg = page_to_svg(&doc, 0);
+        let shadow = svg.find("data-shadow").expect("the shadow is written");
+        let object = svg.find("fill=\"#ff0000\"").expect("the object");
+        assert!(shadow < object, "the shadow goes beneath the object");
+        assert_eq!(svg.matches("data-shadow").count(), 1, "{svg}");
+        let mut ids = tracedraw_core::id::IdSource::default();
+        let back = crate::svg_import::parse(&svg, &mut ids).expect("reads back");
+        let mut leaves = Vec::new();
+        fn walk<'a>(s: &'a Shape, out: &mut Vec<&'a Shape>) {
+            match &s.kind {
+                ShapeKind::Group { children } => children.iter().for_each(|c| walk(c, out)),
+                _ => out.push(s),
+            }
+        }
+        back.shapes.iter().for_each(|s| walk(s, &mut leaves));
+        assert_eq!(leaves.len(), 2, "{leaves:?}");
+        assert!(matches!(leaves[0].kind, ShapeKind::Bitmap { .. }));
+        let (pic, obj) = (leaves[0].bounds(), leaves[1].bounds());
+        // The object at (35, 110)-(85, 140); the shadow 4 mm right and
+        // down, feathered round it.
+        assert!(
+            (obj.x0 - 35.0).abs() < 0.01 && (obj.y0 - 110.0).abs() < 0.01,
+            "{obj:?}"
+        );
+        assert!(pic.center().x > obj.center().x + 2.0, "{pic:?}");
+        assert!(pic.center().y < obj.center().y - 2.0, "{pic:?}");
+        assert!(pic.x1 >= obj.x1 + 4.0 && pic.y0 <= obj.y0 - 4.0, "{pic:?}");
+    }
+
     #[test]
     fn exports_a_filled_rect() {
         let mut doc = Document::default();
@@ -1365,6 +1809,7 @@ pub(crate) mod tests {
                 sharpness: 0.0,
                 complex: Some(1),
                 twist: 0.0,
+                bend: 0.0,
             },
         );
         s.fill = Fill::Solid(Color::rgb8(255, 0, 0));
@@ -1494,6 +1939,56 @@ pub(crate) mod tests {
         let pdf = crate::pdf::document_to_pdf(&doc);
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.contains("/ca "));
+    }
+
+    #[test]
+    fn a_gradient_along_the_line_is_written_as_pieces_in_its_colours() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let id = doc.ids_mut().shape();
+        let mut path = tracedraw_core::geometry::BezPath::new();
+        path.move_to(tracedraw_core::Point::new(10.0, 50.0));
+        path.line_to(tracedraw_core::Point::new(110.0, 50.0));
+        let mut s = Shape::new(
+            id,
+            ShapeKind::Path {
+                path,
+                closed: false,
+            },
+        );
+        let mut st = Stroke::new(Color::BLACK, 6.0);
+        let mut f = tracedraw_core::Fountain::two(
+            tracedraw_core::FountainKind::Linear,
+            Color::rgb8(255, 0, 0),
+            Color::rgb8(0, 0, 255),
+            90.0,
+        );
+        // Fading to half at the end.
+        f.stops[1].opacity = 0.5;
+        st.fill = Some(Box::new(tracedraw_core::Fill::Fountain(f)));
+        st.fill_along = true;
+        s.stroke = Some(st);
+        doc.layer_mut(layer).unwrap().shapes.push(s);
+        let svg = page_to_svg(&doc, 0);
+        assert!(!svg.contains("stroke-width=\"6\""));
+        // The pieces' colours, in order: red at the start, blue at the end.
+        let fills: Vec<[u8; 3]> = svg
+            .split("fill=\"#")
+            .skip(1)
+            .filter_map(|t| {
+                let h = t.get(..6)?;
+                let v = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+                Some([v(0)?, v(2)?, v(4)?])
+            })
+            .collect();
+        assert!(fills.len() >= 8, "{svg}");
+        let (first, last) = (fills[0], fills[fills.len() - 1]);
+        assert!(first[0] > 200 && first[2] < 50, "{first:?}");
+        assert!(last[2] > 200 && last[0] < 50, "{last:?}");
+        let pdf = crate::pdf::document_to_pdf(&doc);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(svg.contains("fill-opacity=\"0.5"), "{svg}");
+        assert!(text.contains("/ca 0.5"), "{text}");
     }
 
     /// A line from (10, 50) to (60, 50), 2 mm wide, with a custom
@@ -1985,5 +2480,30 @@ pub(crate) mod tests {
         // A plain gradient keeps its two stops.
         let svg = one_shape_svg(Fill::linear(red, blue, 0.0), None);
         assert_eq!(svg.matches("<stop ").count(), 2, "{svg}");
+    }
+
+    /// A holographic texture is written as its picture over the object,
+    /// not as a flat colour; the other textures stay a colour.
+    #[test]
+    fn holographic_texture_goes_in_as_a_picture() {
+        let holo = |kind| {
+            Fill::Texture(tracedraw_core::Texture {
+                kind,
+                color_a: Color::rgb8(28, 30, 44),
+                color_b: Color::rgb8(236, 238, 242),
+                scale: 20.0,
+                seed: 3,
+            })
+        };
+        for kind in [
+            tracedraw_core::TextureKind::Holographic,
+            tracedraw_core::TextureKind::HoloGlitter,
+        ] {
+            let svg = one_shape_svg(holo(kind), None);
+            assert!(svg.contains("fill=\"url(#pat"), "{svg}");
+            assert!(svg.contains("<image ") && svg.contains("data:image/png;base64,"));
+        }
+        let svg = one_shape_svg(holo(tracedraw_core::TextureKind::Clouds), None);
+        assert!(!svg.contains("<image "), "{svg}");
     }
 }

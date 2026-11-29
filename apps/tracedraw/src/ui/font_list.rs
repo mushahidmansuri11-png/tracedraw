@@ -251,8 +251,12 @@ pub fn render_text(
         .copied()
         .unwrap_or(0.0)
         .max(layout.bounds.x1);
+    // Ink left of the pen's start (a vowel sign drawn before the letter
+    // it follows in a legacy font, #3906) widens the picture to the left
+    // instead of being cut off.
+    let left = (-layout.bounds.x0).max(0.0);
     let pad = 1.0;
-    let w = ((advance.max(0.0) * scale).ceil() + 2.0 * pad).clamp(1.0, 2048.0) as u32;
+    let w = (((advance.max(0.0) + left) * scale).ceil() + 2.0 * pad).clamp(1.0, 2048.0) as u32;
     let h = (((ascent + descent) * scale).ceil() + 2.0 * pad).clamp(1.0, 1024.0) as u32;
     let path = tracedraw_render::to_sk_path(&layout.path)?;
     let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
@@ -265,7 +269,7 @@ pub fn render_text(
         0.0,
         0.0,
         -(scale as f32),
-        pad as f32,
+        (pad + left * scale) as f32,
         baseline,
     );
     pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, t, None);
@@ -396,6 +400,10 @@ struct ListState {
     /// Where the filter button and its choices were drawn last, with
     /// their labels, for tests.
     filter_hits: Vec<(String, Rect)>,
+    /// How tall the list beside the filter's choices was drawn last: the
+    /// choices scroll within it, the popup no taller than the list
+    /// (#867).
+    list_height: f32,
 }
 
 /// A font list showing `current`, `width` points wide. Returns what was
@@ -449,6 +457,9 @@ fn font_list_with(
     let popup_id = id.with("popup");
     let ctx = ui.ctx().clone();
     let mut st: ListState = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    // The filter's choices show as they were left, in every font list
+    // and the next time TraceDraw starts (#867).
+    st.filter_open = app.settings.font_filter_open;
     app.font_previews.refresh();
     let mut pick: Option<FontPick> = None;
 
@@ -724,7 +735,7 @@ fn font_list_with(
         })
         .show(|ui| {
             ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
+                let list = ui.vertical(|ui| {
                     ui.set_width(POPUP_W);
                     list_body(
                         app,
@@ -738,13 +749,15 @@ fn font_list_with(
                         &mut hovered_now,
                     );
                 });
+                st.list_height = list.response.rect.height();
                 // The filter's choices beside the list (#867).
                 if st.filter_open {
                     ui.separator();
                     ui.vertical(|ui| {
                         ui.set_width(FILTER_W);
                         let folders = app.font_previews.folders().to_vec();
-                        filter_panel(ui, &mut st, &folders);
+                        let lib = collections_of(&app.settings.font_manager);
+                        filter_panel(ui, &mut st, &folders, &lib);
                     });
                 }
             });
@@ -776,6 +789,7 @@ fn font_list_with(
         st.expanded = None;
         field.surrender_focus();
     }
+    app.settings.font_filter_open = st.filter_open;
     ctx.data_mut(|d| d.insert_temp(id, st));
     (pick, live)
 }
@@ -897,6 +911,7 @@ fn list_body(
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             filter_button(ui, st);
+            english_button(ui, st, &mut app.settings.font_english_names);
         });
     });
     let sample = app
@@ -1005,8 +1020,12 @@ fn list_body(
         let mut s = app.settings.font_sample_px;
         // The slider fills the row between the small and the large A.
         ui.spacing_mut().slider_width = (ui.available_width() - 24.0).max(60.0);
-        ui.add(crate::ui::Slider::new(&mut s, SAMPLE_SIZES).show_value(false).reserve(24.0))
-            .rich_tip(tr("font_list.sample_size"));
+        ui.add(
+            crate::ui::Slider::new(&mut s, SAMPLE_SIZES)
+                .show_value(false)
+                .reserve(24.0),
+        )
+        .rich_tip(tr("font_list.sample_size"));
         app.settings.font_sample_px = s;
         ui.label(
             egui::RichText::new("A")
@@ -1176,6 +1195,22 @@ fn filter_button(ui: &mut Ui, st: &mut ListState) {
     }
 }
 
+/// The EN button beside Filter: the families' English names beside
+/// names in other languages, on or off (#1249).
+fn english_button(ui: &mut Ui, st: &mut ListState, on: &mut bool) {
+    let label = tr("font_list.english");
+    let r = ui
+        .add(egui::Button::selectable(
+            *on,
+            egui::RichText::new(label.clone()).size(11.5),
+        ))
+        .rich_tip(tr("font_list.english_tip"));
+    st.filter_hits.push((label, r.rect));
+    if r.clicked() {
+        *on = !*on;
+    }
+}
+
 /// A check box of the filter: `on` as it is, the new value when clicked.
 fn filter_box(ui: &mut Ui, st: &mut ListState, label: String, on: bool) -> Option<bool> {
     let mut v = on;
@@ -1203,16 +1238,36 @@ where
     *field = if on { *field | bit } else { *field & !bit };
 }
 
-/// The filter's choices, beside the list: which fonts show, then a section
-/// each for the style, weight, width, technology, scripts, OpenType
-/// features, embedding rights and folders, every value read from the font
-/// files (#867). Ticking a box filters at once and leaves the list open.
-fn filter_panel(ui: &mut Ui, st: &mut ListState, folders: &[std::path::PathBuf]) {
+/// The Font Manager's Favorites and collections, each by its name with
+/// the keys of its faces, for the filter (#867).
+fn collections_of(prefs: &crate::ui::font_manager::FontManagerPrefs) -> Vec<(String, Vec<String>)> {
+    std::iter::once((tr("font_manager.favorites"), prefs.favorites.clone()))
+        .chain(
+            prefs
+                .collections
+                .iter()
+                .map(|c| (c.name.clone(), c.fonts.clone())),
+        )
+        .collect()
+}
+
+/// The filter's choices, beside the list: which fonts show (and the
+/// protected system fonts alone), the Font Manager's folders, its
+/// Favorites and collections, then a section each for the style,
+/// weight, width, technology, scripts, OpenType features and embedding
+/// rights, every value read from the font files (#867). Ticking a box
+/// filters at once and leaves the list open.
+fn filter_panel(
+    ui: &mut Ui,
+    st: &mut ListState,
+    folders: &[std::path::PathBuf],
+    collections: &[(String, Vec<String>)],
+) {
     let before = (st.filter.clone(), st.show);
     if ui
         .add_enabled(
             filter_count(st) > 0,
-            egui::Button::new(tr("font_list.filter_clear")),
+            crate::ui::btn_icons::Ib::new("font_list.filter_clear"),
         )
         .clicked()
     {
@@ -1224,9 +1279,18 @@ fn filter_panel(ui: &mut Ui, st: &mut ListState, folders: &[std::path::PathBuf])
             .color(Tokens::text_dim())
             .size(10.5),
     );
+    // The choices scroll in the height the list beside them takes, so the
+    // popup has no empty space under the list (#867).
+    let top = ui.min_rect().top();
+    let used = ui.cursor().top() - top;
+    let height = if st.list_height > 0.0 {
+        (st.list_height - used).max(120.0)
+    } else {
+        LIST_H + PREVIEW_H
+    };
     egui::ScrollArea::vertical()
         .id_salt("font_filter_scroll")
-        .max_height(LIST_H + PREVIEW_H + 60.0)
+        .max_height(height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             filter_section(ui, &tr("font_list.section_show"), |ui| {
@@ -1239,6 +1303,42 @@ fn filter_panel(ui: &mut Ui, st: &mut ListState, folders: &[std::path::PathBuf])
                     st.filter_hits.push((label, r.rect));
                     if r.clicked() {
                         st.show = s;
+                    }
+                }
+                let on = st.filter.system;
+                if let Some(v) = filter_box(ui, st, tr("font_manager.protected"), on) {
+                    st.filter.system = v;
+                }
+            });
+            filter_section(ui, &tr("font_manager.folders"), |ui| {
+                if folders.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("font_list.no_folders"))
+                            .color(Tokens::text_dim())
+                            .size(11.0),
+                    );
+                }
+                for dir in folders {
+                    let name = dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| dir.display().to_string());
+                    let on = st.filter.folders.contains(dir);
+                    let mut v = on;
+                    let r = ui
+                        .checkbox(&mut v, egui::RichText::new(name.clone()).size(11.5))
+                        .on_hover_text(dir.display().to_string());
+                    st.filter_hits.push((name, r.rect));
+                    if r.changed() {
+                        st.filter.set_folder(dir, v);
+                    }
+                }
+            });
+            filter_section(ui, &tr("font_manager.my_collections"), |ui| {
+                for (name, keys) in collections {
+                    let on = st.filter.has_collection(name);
+                    if let Some(v) = filter_box(ui, st, name.clone(), on) {
+                        st.filter.set_collection(name, keys, v);
                     }
                 }
             });
@@ -1295,30 +1395,6 @@ fn filter_panel(ui: &mut Ui, st: &mut ListState, folders: &[std::path::PathBuf])
                     let on = st.filter.embedding & embedding_bit(e) != 0;
                     if let Some(v) = filter_box(ui, st, tr(embedding_key(e)), on) {
                         set_bit(&mut st.filter.embedding, embedding_bit(e), v);
-                    }
-                }
-            });
-            filter_section(ui, &tr("font_manager.folders"), |ui| {
-                if folders.is_empty() {
-                    ui.label(
-                        egui::RichText::new(tr("font_list.no_folders"))
-                            .color(Tokens::text_dim())
-                            .size(11.0),
-                    );
-                }
-                for dir in folders {
-                    let name = dir
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| dir.display().to_string());
-                    let on = st.filter.folders.contains(dir);
-                    let mut v = on;
-                    let r = ui
-                        .checkbox(&mut v, egui::RichText::new(name.clone()).size(11.5))
-                        .on_hover_text(dir.display().to_string());
-                    st.filter_hits.push((name, r.rect));
-                    if r.changed() {
-                        st.filter.set_folder(dir, v);
                     }
                 }
             });
@@ -1444,6 +1520,25 @@ fn draw_row(
             false,
         );
         right = tag.left() - 6.0;
+    }
+    // The English name, light, at the end of a family listed by a name
+    // in another language (#1249).
+    if matches!(row, Row::Family(_)) && app.settings.font_english_names {
+        if let Some(en) = info.as_ref().and_then(|i| i.english.as_deref()) {
+            let font = egui::FontId::proportional(11.0);
+            let galley = painter.layout_no_wrap(en.to_string(), font, Tokens::text_dim());
+            let room = (right - left) * 0.5;
+            let w = galley.size().x.min(room);
+            let at = egui::pos2(right - w, rect.center().y - galley.size().y / 2.0);
+            let clip = Rect::from_min_max(
+                egui::pos2(right - w, rect.top()),
+                egui::pos2(right, rect.bottom()),
+            );
+            painter
+                .with_clip_rect(clip)
+                .galley(at, galley, Tokens::text_dim());
+            right -= w + 6.0;
+        }
     }
     // The name in its own font; symbol fonts, families to download and
     // names it cannot draw in the interface font.
@@ -1983,12 +2078,29 @@ mod tests {
             } else {
                 vec![std::path::PathBuf::from("/usr/share/fonts/truetype")]
             };
-            let mut out = ctx.run_ui(input, |ui| filter_panel(ui, &mut st, &folders));
+            // The Font Manager's Favorites and a collection (#867).
+            let mut prefs = crate::ui::font_manager::FontManagerPrefs::default();
+            prefs.favorites = vec!["Sans-Bold".into()];
+            prefs
+                .collections
+                .push(crate::ui::font_manager::FontCollection {
+                    name: "Book".into(),
+                    fonts: vec!["Serif-Regular".into()],
+                });
+            let lib = collections_of(&prefs);
+            let mut out = ctx.run_ui(input, |ui| filter_panel(ui, &mut st, &folders, &lib));
             out.textures_delta.clear();
-            assert!(st
-                .filter_hits
-                .iter()
-                .any(|(l, _)| *l == tr("font_manager.w_bold")));
+            for label in [
+                tr("font_manager.w_bold"),
+                tr("font_manager.favorites"),
+                "Book".to_string(),
+                tr("font_manager.protected"),
+            ] {
+                assert!(
+                    st.filter_hits.iter().any(|(l, _)| *l == label),
+                    "{label} in the filter"
+                );
+            }
         }
         // A pick keeps the family first among the fonts used last.
         remember(&mut app.settings.recent_fonts, "Picked");
@@ -2048,6 +2160,8 @@ impl App {
             self.text_font = f;
         }
         if let Some((bold, italic)) = style {
+            self.text_default_bold = bold;
+            self.text_default_italic = italic;
             self.text_bold = bold;
             self.text_italic = italic;
         }
@@ -2490,6 +2604,7 @@ mod live_tests {
             let id = egui::Id::new("font_host").with(("font_list", salt));
             let popup = id.with("popup");
             let state = || -> ListState { ctx.data(|d| d.get_temp(id)).unwrap_or_default() };
+            app.settings.font_filter_open = false;
             run(&mut app, Vec::new());
             // The arrow at the right of the field opens the list.
             click(&mut app, origin + egui::vec2(180.0 - 9.0, 9.0));
@@ -2549,8 +2664,23 @@ mod live_tests {
                 !egui::Popup::is_id_open(&ctx, popup),
                 "{salt}: closes outside"
             );
-            // The filter is kept for the next time the list opens.
+            // The filter is kept for the next time the list opens, and its
+            // choices show again there, in a popup no taller than the
+            // list: they scroll beside it (#867).
             assert!(state().filter.has(FontTrait::Serif));
+            assert!(app.settings.font_filter_open, "{salt}: left open");
+            click(&mut app, origin + egui::vec2(180.0 - 9.0, 9.0));
+            assert!(egui::Popup::is_id_open(&ctx, popup), "{salt}: opens again");
+            let st = state();
+            assert!(st.filter_open, "{salt}: choices show again");
+            assert!(st.list_height > 0.0);
+            let area = ctx.memory(|m| m.area_rect(popup)).expect("popup drawn");
+            assert!(
+                area.height() <= st.list_height + 30.0,
+                "{salt}: {area:?} for a list {} tall",
+                st.list_height
+            );
+            click(&mut app, egui::pos2(900.0, 880.0));
         }
     }
 

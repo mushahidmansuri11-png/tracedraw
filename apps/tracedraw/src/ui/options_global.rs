@@ -218,7 +218,11 @@ pub fn file_formats_page(app: &mut App, ui: &mut Ui) {
             ui,
             crate::ui::tips::keyed("dialog.output_condition"),
             |ui| {
-                ui.add(egui::TextEdit::singleline(&mut f.output_condition).desired_width(130.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut f.output_condition)
+                        .hint_text(tr("dialog.output_condition_drawing"))
+                        .desired_width(130.0),
+                );
             },
         );
 
@@ -257,11 +261,22 @@ pub fn file_formats_page(app: &mut App, ui: &mut Ui) {
         ));
     hint(ui, "options.export_presets_hint");
     chrome::section(ui, &tr("options.import_section"));
-    ui.checkbox(&mut f.import_with_cursor, tr("options.import_with_cursor"))
+    // Both on one row, so the page keeps its height.
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut f.import_with_cursor, tr("options.import_with_cursor"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.import_with_cursor",
+                "options.import_with_cursor_tip",
+            ));
+        ui.checkbox(
+            &mut f.import_link_pictures,
+            tr("options.import_link_pictures"),
+        )
         .rich_tip(crate::ui::tips::pair(
-            "options.import_with_cursor",
-            "options.import_with_cursor_tip",
+            "options.import_link_pictures",
+            "options.import_link_pictures_tip",
         ));
+    });
     // On one row, so the section keeps its height with the check box
     // above it.
     ui.horizontal_wrapped(|ui| {
@@ -293,11 +308,15 @@ pub fn file_formats_page(app: &mut App, ui: &mut Ui) {
             Some((&mut f.pdf_as_picture, &mut f.pdf_picture_dpi)),
         );
     });
-    ui.checkbox(&mut f.pdf_ask_text, tr("pdf_import.ask"))
-        .rich_tip(crate::ui::tips::pair(
-            "pdf_import.ask",
-            "pdf_import.ask_tip",
-        ));
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut f.pdf_ask_text, tr("pdf_import.ask"))
+            .rich_tip(crate::ui::tips::pair(
+                "pdf_import.ask",
+                "pdf_import.ask_tip",
+            ));
+        let text = !f.pdf_text_as_curves && !f.pdf_as_picture;
+        crate::ui::pdf_import_dialog::paragraphs_checkbox(ui, &mut f.pdf_text_paragraphs, text);
+    });
     crate::ui::pdf_import_dialog::reduce_pictures_checkbox(ui, &mut f.pdf_reduce_pictures);
     chrome::section(ui, &tr("options.cdr_save_section"));
     f.cdr_version = f.cdr_version.clamp(
@@ -323,6 +342,11 @@ pub fn file_formats_page(app: &mut App, ui: &mut Ui) {
 
         ui.end_row();
     });
+    ui.checkbox(&mut f.ask_on_save, tr("options.ask_on_save"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.ask_on_save",
+            "options.ask_on_save_tip",
+        ));
     ui.checkbox(&mut f.save_new_as_cdr, tr("options.save_new_as_cdr"))
         .rich_tip(crate::ui::tips::pair(
             "options.save_new_as_cdr",
@@ -391,11 +415,45 @@ pub fn warnings_page(app: &mut App, ui: &mut Ui) {
             "options.ask_missing_fonts",
             "options.ask_missing_fonts_tip",
         ));
+    ui.checkbox(&mut w.accept_missing_fonts, tr("options.accept_missing_fonts"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.accept_missing_fonts",
+            "options.accept_missing_fonts_tip",
+        ));
+    if w.accept_missing_fonts {
+        ui.indent("accept_missing_fonts", |ui| {
+            ui.radio_value(
+                &mut w.accept_missing_fonts_keep,
+                false,
+                tr("missing_fonts.session"),
+            );
+            ui.radio_value(
+                &mut w.accept_missing_fonts_keep,
+                true,
+                tr("missing_fonts.keep"),
+            );
+        });
+    }
     ui.checkbox(&mut w.shelf_remove, tr("options.warn_shelf_remove"))
         .rich_tip(crate::ui::tips::pair(
             "options.warn_shelf_remove",
             "options.warn_shelf_remove_tip",
         ));
+    ui.checkbox(&mut w.pixel_flatten, tr("options.warn_pixel_flatten"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.warn_pixel_flatten",
+            "options.warn_pixel_flatten_tip",
+        ));
+    if crate::ui::options::DesktopOnly::HardwareAcceleration.shown() {
+        ui.checkbox(
+            &mut w.hardware_acceleration,
+            tr("options.warn_hardware_acceleration"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.warn_hardware_acceleration",
+            "options.warn_hardware_acceleration_tip",
+        ));
+    }
     ui.add_space(6.0);
     hint(ui, "options.warnings_hint");
 }

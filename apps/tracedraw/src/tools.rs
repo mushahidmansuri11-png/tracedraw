@@ -18,11 +18,13 @@ pub enum Tool {
     Smudge,
     Roughen,
     VariableOutline,
+    Join,
     // Crop group
     Crop,
     Knife,
     SegmentDelete,
     Eraser,
+    ShapeBuilder,
     // Zoom group
     Zoom,
     Pan,
@@ -32,6 +34,7 @@ pub enum Tool {
     Bezier,
     Pen,
     BSpline,
+    CurvaturePen,
     Polyline,
     ThreePointCurve,
     // Drawing group
@@ -51,7 +54,9 @@ pub enum Tool {
     Spiral,
     CommonShapes,
     ActionLines,
+    Balloon,
     GraphPaper,
+    ShapeGenerator,
     // Text group
     Text,
     Table,
@@ -68,6 +73,7 @@ pub enum Tool {
     AnchorEditing,
     // Effect group
     DropShadow,
+    InnerShadow,
     Contour,
     Blend,
     Distort,
@@ -103,6 +109,7 @@ pub const GROUPS: &[ToolGroup] = &[
     ToolGroup {
         tools: &[
             Tool::Shape,
+            Tool::Join,
             Tool::Smooth,
             Tool::Smear,
             Tool::Twirl,
@@ -113,7 +120,13 @@ pub const GROUPS: &[ToolGroup] = &[
         hidden: false,
     },
     ToolGroup {
-        tools: &[Tool::Crop, Tool::Knife, Tool::SegmentDelete, Tool::Eraser],
+        tools: &[
+            Tool::Crop,
+            Tool::Knife,
+            Tool::SegmentDelete,
+            Tool::Eraser,
+            Tool::ShapeBuilder,
+        ],
         hidden: false,
     },
     ToolGroup {
@@ -127,6 +140,7 @@ pub const GROUPS: &[ToolGroup] = &[
             Tool::Bezier,
             Tool::Pen,
             Tool::BSpline,
+            Tool::CurvaturePen,
             Tool::Polyline,
             Tool::ThreePointCurve,
         ],
@@ -162,7 +176,9 @@ pub const GROUPS: &[ToolGroup] = &[
             Tool::Spiral,
             Tool::CommonShapes,
             Tool::ActionLines,
+            Tool::Balloon,
             Tool::GraphPaper,
+            Tool::ShapeGenerator,
         ],
         hidden: false,
     },
@@ -192,6 +208,7 @@ pub const GROUPS: &[ToolGroup] = &[
     ToolGroup {
         tools: &[
             Tool::DropShadow,
+            Tool::InnerShadow,
             Tool::Contour,
             Tool::Blend,
             Tool::Distort,
@@ -220,7 +237,7 @@ pub const GROUPS: &[ToolGroup] = &[
 ];
 
 impl Tool {
-    pub const ALL: [Tool; 64] = [
+    pub const ALL: [Tool; 70] = [
         Tool::Pick,
         Tool::FreeformPick,
         Tool::FreeTransform,
@@ -232,10 +249,12 @@ impl Tool {
         Tool::Smudge,
         Tool::Roughen,
         Tool::VariableOutline,
+        Tool::Join,
         Tool::Crop,
         Tool::Knife,
         Tool::SegmentDelete,
         Tool::Eraser,
+        Tool::ShapeBuilder,
         Tool::Zoom,
         Tool::Pan,
         Tool::Freehand,
@@ -243,6 +262,7 @@ impl Tool {
         Tool::Bezier,
         Tool::Pen,
         Tool::BSpline,
+        Tool::CurvaturePen,
         Tool::Polyline,
         Tool::ThreePointCurve,
         Tool::BrushStrokes,
@@ -258,7 +278,9 @@ impl Tool {
         Tool::Spiral,
         Tool::CommonShapes,
         Tool::ActionLines,
+        Tool::Balloon,
         Tool::GraphPaper,
+        Tool::ShapeGenerator,
         Tool::Text,
         Tool::Table,
         Tool::ParallelDimension,
@@ -271,6 +293,7 @@ impl Tool {
         Tool::RoundedConnector,
         Tool::AnchorEditing,
         Tool::DropShadow,
+        Tool::InnerShadow,
         Tool::Contour,
         Tool::Blend,
         Tool::Distort,
@@ -301,10 +324,12 @@ impl Tool {
             Tool::Smudge => "smudge",
             Tool::Roughen => "roughen",
             Tool::VariableOutline => "variable_outline",
+            Tool::Join => "join",
             Tool::Crop => "crop",
             Tool::Knife => "knife",
             Tool::SegmentDelete => "segment_delete",
             Tool::Eraser => "eraser",
+            Tool::ShapeBuilder => "shape_builder",
             Tool::Zoom => "zoom",
             Tool::Pan => "pan",
             Tool::Freehand => "freehand",
@@ -312,6 +337,7 @@ impl Tool {
             Tool::Bezier => "bezier",
             Tool::Pen => "pen",
             Tool::BSpline => "bspline",
+            Tool::CurvaturePen => "curvature_pen",
             Tool::Polyline => "polyline",
             Tool::ThreePointCurve => "three_point_curve",
             Tool::BrushStrokes => "brush_strokes",
@@ -327,7 +353,9 @@ impl Tool {
             Tool::Spiral => "spiral",
             Tool::CommonShapes => "common_shapes",
             Tool::ActionLines => "action_lines",
+            Tool::Balloon => "balloon",
             Tool::GraphPaper => "graph_paper",
+            Tool::ShapeGenerator => "shape_generator",
             Tool::Text => "text",
             Tool::Table => "table",
             Tool::ParallelDimension => "parallel_dimension",
@@ -340,6 +368,7 @@ impl Tool {
             Tool::RoundedConnector => "rounded_connector",
             Tool::AnchorEditing => "anchor_editing",
             Tool::DropShadow => "drop_shadow",
+            Tool::InnerShadow => "inner_shadow",
             Tool::Contour => "contour",
             Tool::Blend => "blend",
             Tool::Distort => "distort",
@@ -389,10 +418,6 @@ impl Tool {
             Tool::OutlineColor => "Shift+F12",
             _ => return None,
         })
-    }
-
-    pub fn shortcut_label(self) -> &'static str {
-        self.shortcut().unwrap_or("")
     }
 
     /// Parse a shortcut label like "Shift+F12" into (key, shift).
@@ -468,6 +493,7 @@ impl Tool {
                     | Tool::RoundedConnector
                     | Tool::Blend
                     | Tool::BlockShadow
+                    | Tool::InnerShadow
                     | Tool::ShapeRecognition
                     | Tool::Sketch
                     | Tool::Smooth
@@ -503,8 +529,26 @@ impl Tool {
                 | Tool::Polygon
                 | Tool::Star
                 | Tool::GraphPaper
+                | Tool::ShapeGenerator
                 | Tool::ActionLines
+                | Tool::Balloon
         )
+    }
+
+    /// Drawing tools whose drag from a handle of the selection resizes it
+    /// instead of starting a new shape (the handles show right after a
+    /// shape is drawn). The Text tool too, so a text just typed or a
+    /// frame just drawn resizes without going to the Pick tool (#3258).
+    pub fn resizes_by_handles(self) -> bool {
+        self.is_box_tool()
+            || matches!(
+                self,
+                Tool::ThreePointRectangle
+                    | Tool::ThreePointEllipse
+                    | Tool::Spiral
+                    | Tool::CommonShapes
+                    | Tool::Text
+            )
     }
 
     /// Tools that are listed but not implemented yet (shown greyed).

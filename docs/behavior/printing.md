@@ -6,6 +6,11 @@ viewer, where the printer is chosen (in the browser the PDF is
 downloaded; on Android it goes to the system's print service, whose
 dialog chooses the printer, the copies and the paper, #1398).
 `export::print` builds it; the sheets come from `imposition.rs`.
+On Android each sheet without a page background of its own goes out
+on opaque white paper: the print service, its Save as PDF and the
+printers' plugins draw the PDF on a transparent bitmap, and one that
+drops the alpha printed whatever the sheet leaves unpainted black
+(#2663, `export::tests::android_prints_go_out_on_white_paper`).
 
 ## Printers
 
@@ -23,7 +28,13 @@ destination picked meanwhile unless it names a printer the system does
 not have (#614).
 The printers come from CUPS (Linux and macOS): `lpstat -l -p -d` lists
 them with their state, description and location (`printers.rs`,
-`parse_lpstat`), and a print on one of them hands the PDF to `lp -d`
+`parse_lpstat`). Each query is limited to five seconds and 1 MiB of
+stdout; stderr is discarded instead of buffered, and an unfinished query
+is killed and reaped. If the verbose query fails or exceeds those
+bounds, the compact `lpstat -p -d` query is tried with the same bounds.
+That fallback retains names, states and the default, but has no
+description or location. Failed or partial output is not offered as a
+printer list. A print on a printer hands the PDF to `lp -d`
 with the number of copies and their collation (`lp_args`) and the
 drawing's name as the job title; the status bar says "Sent to printer
 name", or what `lp` complained about. The dialog starts on the printer
@@ -61,9 +72,25 @@ the printer's paper of its size when the printer has one (either way
 round, within 2 mm), a wide sheet turns the paper, and the sheet is
 drawn at its size from the paper's corner; the copies and their
 collation go to the printer, the drawing's name is the job title. The
-script runs without a window and shows no "Printing page" box, and gives
-up after five minutes; what came of each print (the sheets sent, or the
-error) is written to `tracedraw.log`. A one-sheet print used to fail
+script runs without a window and shows no "Printing page" box. A print
+of any number of sheets goes through (#4053, #4054): each sheet's
+pictures are written to files as it is drawn, up to four sheets at a
+time sharing the 16 million pixels, so only the sheets being drawn are
+in memory (`draw_sheets_to`); the script says a line for each sheet the
+queue takes, read while it runs (`run_watched`), and is given up only
+when it says nothing for five minutes, however long the whole job
+takes. The status bar counts both steps, "Drawing sheet 12 of 2000 for
+the printer…" then "Sending sheet 12 of 2000 to the printer…"
+(`PrintProgress`). Before, all the sheets were drawn into memory first,
+what the script said was read only at its end (so a job of some hundred
+sheets waited for ever to say its next line) and the whole job had five
+minutes, so a print merge of 2000 sheets never printed. What came of
+each print (the last lines the script said, or the error) is written to
+`tracedraw.log`
+(`printers::tests::a_job_that_says_much_is_read_while_it_runs`,
+`printers::tests::only_a_job_gone_silent_is_stopped`,
+`printers::tests::the_print_script_says_each_sheet_sent`,
+`export::tests::many_sheets_are_drawn_into_files_in_their_order`). A one-sheet print used to fail
 before it reached the printer, on every printer: the list of sheet sizes
 flattened in PowerShell when it held one sheet (#614; checked on a
 Windows machine with a printer writing to a file: one and two sheets
@@ -74,9 +101,11 @@ Next to the list a Properties button (a gear, available when a system
 printer is chosen) opens the printer's own settings: on Windows its
 printing preferences (`rundll32 printui.dll,PrintUIEntry /e /n name`),
 on macOS the system's Printers & Scanners settings, on Linux and other
-CUPS systems the printer's page of the CUPS web interface in the browser
-(`http://localhost:631/printers/name`, a web page, not a system dialog;
-`properties_command`). Under
+CUPS systems the printer's own properties window with its driver's
+options (`system-config-printer --configure-printer name`, when the
+desktop has it, #3764), else the printer's page of the CUPS web interface
+in the browser (`http://localhost:631/printers/name`, a web page, not a
+system dialog; `properties_command`). Under
 Orientation, Status, Location and Comment show what the system says of
 the printer chosen (empty for the PDF viewer and the files, #614).
 
@@ -109,13 +138,25 @@ has one.
     at its size, shrunk only when it does not fit and Keep page size is off,
     and the layouts repeat it; #1001, `selection_as_page`,
     `export::tests::the_selection_prints_alone_on_a_page_of_its_size`,
-    `export::tests::keep_size_keeps_the_selection_at_its_size`); and Odd and even pages,
+    `export::tests::keep_size_keeps_the_selection_at_its_size`; with Keep
+    their place on the page ticked under Selection, in the Print dialog
+    and in Print Preview, the selected objects print where they stand on
+    a page the size of the drawing's page instead, #3806,
+    `export::tests::the_selection_can_print_in_its_place_on_the_page`); and Odd and even pages,
     Odd pages or Even pages of the document or the list (#951).
   - Copies: a file gets its copies inside, as whole sets (Collate) or
     each sheet repeated. Reverse order (under Collate) prints the
     sheets last first, for a stack that comes out face up or for the
     backs of printed sheets; it reverses the sheets as imposed, so a
     booklet or n-up layout keeps its sheets whole (#1394, #1571).
+  - Two-sided by hand, for a printer that prints one side: the odd
+    sheets (the fronts) print first, then a prompt asks to turn the
+    stack over and put it back, and Print the backs sends the even
+    sheets. Backs from the last sheet runs them last first for a
+    printer whose stack comes out face up, an odd count's last front
+    getting a blank back first so each back meets its front; Reverse
+    order does not apply to the sides (`export::duplex_sides`,
+    `export::tests::manual_two_sided_prints_fronts_then_backs_each_meeting_its_front`).
   - Print as bitmap: each sheet becomes one picture at the resolution
     given (36 to 1200 dpi).
 - Color: Composite, with Grayscale under it, or Separations (one grey
@@ -135,6 +176,45 @@ has one.
   plate and its box in the print preview; before, the sheets lost the
   list and only the four process plates printed (#779,
   `export::tests::separations_print_a_plate_for_each_spot_ink`).
+  It reaches every spot ink that prints: the master layers' objects,
+  the pages' backgrounds, drop shadows and the colours of effects (a
+  contour's last step, an extrusion's shades, glows and the rest),
+  which kept their spot inks before
+  (`export::tests::spot_to_cmyk_reaches_master_layers_backgrounds_and_effects`).
+  The plates split those colours too: a contour's steps and a drop
+  shadow print as the coverage of each plate's ink and count as ink on
+  their plates; before, they printed in colour on every plate
+  (`export::tests::separations_split_the_colours_of_effects`).
+  Color profile (#3374, Color tab, beside its Intent, Perceptual at
+  first): None, then the RGB and CMYK profiles found on this computer
+  (`color_policy::system_profiles`). With one chosen, composite output
+  (not Grayscale or Separations) converts every colour of the sheets,
+  read as sRGB, to the profile's device values with black point
+  compensation: an RGB profile gives RGB colours, a CMYK one CMYK
+  colours; pictures go pixel by pixel (with a CMYK profile, back to RGB
+  from its CMYK), alpha kept, each colour worked out once. The
+  registration colour stays. The colours are reached as Grayscale
+  reaches them (`export::map_doc_colors`). The choice is kept with the
+  other print choices (`output_profile`, `output_intent`)
+  (`export::tests::a_printer_profile_converts_the_printed_colours`).
+  Leave out empty plates (under Separations in the Print dialog and
+  under the inks in Print Preview, off at first, kept in presets): each
+  sheet's plate that takes no ink does not print; a colour counts on a
+  plate where it has coverage of that ink, a picture counts on every
+  plate, the registration colour of the marks counts on none, and a
+  sheet with no ink at all keeps its first plate
+  (`export::plate_has_ink`). The count of pages to print in Print
+  Preview's status line still counts every plate.
+  Each plate in its own file (under Separations in the Print dialog,
+  with PDF or PostScript file as the destination; kept in presets):
+  the file name chosen names one file per plate, the ink's name after
+  it (`poster - Cyan.pdf`, `poster - Spot Red.pdf`), each holding that
+  plate of every sheet with the copies asked for. The plates unticked in
+  Print Preview get no file, nor, with Leave out empty plates, a plate
+  no sheet puts ink on; a sheet with no ink on a plate that has a file
+  prints blank there, so the files keep the sheets in step
+  (`export::plate_files`, `export::plate_file_path`,
+  `export::tests::each_plate_goes_to_a_file_of_its_own`).
   Pictures are split into their inks too (#1659): a picture that keeps
   its ink channels (a CMYK image of a `.cdr` file) prints each ink as it
   holds it, so cyan ink alone prints on the cyan plate alone and black
@@ -153,13 +233,20 @@ has one.
   (`export::tests::separations_split_pictures_into_their_inks`). Before,
   pictures printed whole on every plate.
 - Composite: Print text in black (fills, outlines and character colours
-  of every text); Always overprint black (100 % black fills and outlines
+  and outlines of every text, on the master layers too,
+  `export::tests::text_in_black_reaches_master_layers_and_character_outlines`);
+  Always overprint black (100 % black fills and outlines
   overprint).
 - Layout: As in document, Fit to page or Scale (percent). Fit to page
-  also brings objects that run off the page inside it: the objects the
-  page shows (every printed one when the range is the selection) shrink
-  as one to fit it, centred, when they do not fit; objects wholly off the
-  page stay out (#534, `fit_contents_to_page`,
+  scales each page to fill the room inside the paper's margins, up or
+  down, keeping its proportions (`imposition::Options::fit`,
+  `imposition::tests::fit_to_page_scales_the_page_to_the_paper`); As in
+  document only shrinks a page too big for the sheet. What runs off a
+  page stays cut at its edge, where it was drawn, on facing pages too:
+  it is not pulled onto the page nor shrunk with the page's objects
+  (#2678, `export::tests::fit_to_page_leaves_what_runs_off_the_page_where_it_is`).
+  With the selection printed, Fit to page shrinks every printed object
+  as one to fit the page, centred (#534, `fit_contents_to_page`,
   `export::tests::fit_to_page_shrinks_what_runs_off_the_page`). Choosing
   Fit to page (here, or ticking it in Print Preview) also puts back a
   page moved or stretched on the sheet in Print Preview: the artwork
@@ -177,7 +264,15 @@ has one.
   and Print page numbers (each page's number under it); Crop/fold marks;
   Registration marks; Color bars and Densitometer scale.
 - PostScript: with a PostScript file as the destination, the language
-  level written in its header (2 or 3).
+  level written in its header (2 or 3). Halftone screens: with
+  Separations, Set each plate's screen starts each plate's page with
+  its screen (`setscreen`, a round dot) at the frequency given (150 lpi
+  at first) and its ink's angle: cyan 15°, magenta 75°, yellow 0°,
+  black and spot inks 45°, each changeable in the list of the
+  document's inks and kept in presets by ink name. Off, the printer or
+  imagesetter keeps its own screens. Plates in files of their own get
+  theirs too (`export::page_screens`, `export::with_screens`,
+  `export::tests::each_plate_gets_its_halftone_screen`).
 - Issues: what the preflight finds, and the way to its dialog.
 
 ## Print Preview
@@ -186,6 +281,11 @@ File > Print Preview, or Print Preview in the Print dialog (which hands
 over its settings), fills the window with the sheets exactly as Print
 sends them: the imposition, the marks, Mirror and Invert, built by the
 same function (`export::print_sheets`).
+
+- Print sends the job and leaves the preview open, so pages or sheets
+  can be sent one at a time (to collate by hand); Print and Close,
+  beside it, sends the job and closes the preview (#4072). Print This
+  Sheet leaves it open too.
 
 - The printer's unprintable edge (#1924): with a printer chosen (not a
   file), the strip along each side of the sheet that the printer cannot
@@ -205,10 +305,52 @@ same function (`export::print_sheets`).
   left edge (`HardMargins::for_sheet`). The browser and Android have
   none.
 
-- Top bar: Print (prints these settings and closes), the sheet shown with previous and next (Page Up, Page Down), Zoom from 25 to 400 % of the fitted size
-  with Fit, the printer, and Close (Esc) at the right end (#534). The
+- Top bar: Print (prints these settings and closes), Print This Sheet
+  (the sheet shown alone, with its plates under separations:
+  `export::print_sheet`, `export::keep_one_sheet`), the sheet shown with
+  previous and next (Page Up, Page Down), the zoom (below), View, the
+  printer, and Close (Esc) at the right end (#534). The
   bar wraps onto a second row when the window is too narrow for it.
-- The printer sits in the top bar after Fit, as in the Print dialog's
+  Close stays at the top right of the first row and the rest wraps to
+  its left, in blocks that move to the next row whole (the zoom with its
+  slider and Fit, the printer with its list, the copies with Collate);
+  the slider is shorter in a narrow bar and a long printer name is cut
+  with an ellipsis. On a phone, upright or on its side, the bar fits the
+  screen and Close shows; it was laid out last, after a printer name as
+  long as Android's print service had widened the bar past the screen,
+  and went off it (#2666,
+  `print_preview::tests::close_stays_on_a_phone_screen`).
+- The view works like the drawing window (`print_preview_tests`:
+  `zooms_keep_the_point_under_the_pointer`,
+  `the_wheel_and_the_zoom_tool_zoom_the_sheet`,
+  `the_pan_tool_moves_the_view_not_the_artwork`,
+  `width_fits_the_sheet_s_width`):
+  - Zoom in the bar: minus, the zoom in percent of the sheet's real size
+    (typed too), plus (a step of 1.25), Fit (the whole sheet), Width (the
+    sheet's width, its top in view) and 1:1 (as large as on paper, at the
+    calibrated screen resolution of Options > Display). The zoom goes
+    from a tenth to 64 times the fitted sheet.
+  - The wheel zooms about the pointer by Options > Tools > Zoom/Pan's
+    step (with Ctrl when the wheel is set to scroll, which then pans,
+    Shift sideways); a touchpad pinch zooms.
+  - Tools at the left of the sheet: Pick (the drags below), Zoom (a
+    click zooms in twice about the point, a right click or Shift+click
+    out, a dragged box fills the view) and Pan (a drag moves the view).
+    The middle button, or a drag with Space held, pans with any tool.
+  - The whole sheet is rendered once at about its fitted size, so a zoom
+    or pan only scales it; zoomed in past that, the part in view is
+    rendered sharp once the view rests for 0.15 s.
+  - Rulers in millimetres along the top and left, from the sheet's top
+    left corner, the pointer marked on them.
+  - The sheet strip at the bottom: every sheet small (a few drawn a frame,
+    so a long job never stalls), the one shown outlined, a click shows
+    another; under it the status line: the sheet's size, the pages on it,
+    Composite or separations, the pages to print (sheets times the inks
+    ticked under separations, times the copies; `pages_to_print`) and
+    the pointer's place on the sheet in millimetres.
+  - View in the bar shows or hides the rulers, the sheet strip and the
+    options panel (off, the sheet takes the window).
+- The printer sits in the top bar after the zoom, as in the Print dialog's
   General tab (the system's printers in name order, the PDF viewer, PDF
   and PostScript files; read off the interface's thread when the preview
   opens, the list read last shown meanwhile), with the gear button that
@@ -228,7 +370,12 @@ same function (`export::print_sheets`).
   Prepress: Print separations, Bleed with its limit (the Print dialog's
   Bleed limit, the same setting: 0 to 50 mm, greyed while Bleed is off,
   #1653, `print_preview::tests::the_bleed_limit_is_set_beside_bleed`)
-  beside Crop marks, Registration
+  beside Crop marks; when Bleed is off and objects on the pages run past
+  their page's edges (a background made larger than the page), a button
+  Print bleed (n mm) turns Bleed on by that much, up to 50 mm, so the
+  print keeps what runs past the page and the crop marks stay at the page
+  edges outside it (#4071, `export::tests::the_overhang_is_how_far_objects_run_past_their_page`);
+  Registration
   marks beside Color bars, Densitometer scale beside Page information,
   Mirror beside Invert, Grayscale beside Reverse order (#1657, #1394),
   Transform and Artwork position; then the layout
@@ -251,6 +398,14 @@ same function (`export::print_sheets`).
   `print_preview::tests::plates_split_the_sheet_by_ink`). Pictures follow
   the ticked inks pixel by pixel (#1659,
   `print_preview::tests::plates_split_pictures_by_ink`).
+  The arrows (and Page Up / Page Down) then page through each plate of
+  the sheet after it, one page per ticked ink as File > Print sends them,
+  the plate's name beside the sheet number: the sheet with the ticked
+  inks together, then Cyan, Magenta, Yellow, Black and each spot ink, in
+  grey or, with "Show one ink in its color", in the ink's colour; an
+  unticked ink has no page (#2379,
+  `print_preview::tests::separations_preview_a_page_per_plate`). Before,
+  the preview showed only the inks together, never a page per plate.
 - A plate shows the ink's coverage in grey, black = full ink, as the
   separations print; registration colour shows on every plate. So cyan
   ink ticked alone shows a pure cyan square black, which reads as black
@@ -284,6 +439,30 @@ same function (`export::print_sheets`).
   a drag inside moves it; the stretch shows as x and y percentages
   there, typed or reset to 100 % (#595). The handles come before the
   margin lines, which come before moving.
+- Rotation (left panel, 0 at first, under Transform) turns every page
+  on the sheet about its middle by any angle from -360 to 360 degrees
+  counter-clockwise; the 90, 180 and 270 buttons add that turn. The
+  page's clip and marks follow it, the marks standing round the box that
+  holds the turned page, and Print prints it so
+  (`imposition::tests::pages_turn_about_their_middle`).
+- Arrange pages (left panel, under Transform, off at first; turning one
+  on turns the other off): with several pages on the sheet, a drag from
+  a page onto another place trades the two pages' places, the same
+  places on every sheet; the page dragged is shaded and the place under
+  the pointer outlined, and the artwork does not move. Each page keeps
+  its own size in its new place, and a place's turn stays with the
+  place. Reset order puts every page back where the layout puts it.
+  Presets keep the order with the print style; a saved order that is not
+  an arrangement of the places is dropped (`imposition::place_order`,
+  `imposition::tests::arranged_places_take_their_pages_on_every_sheet`,
+  `print_preview::tests::a_page_dragged_onto_another_place_trades_places`).
+- Place on the paper (nine buttons beside Artwork position, a square
+  of corners, sides and the middle): moves the artwork so that the pages
+  of the sheet shown sit at that corner, side or the middle of the paper
+  inside its margins, and with any mark on inside the marks' room too
+  (12 mm and the bleed); the offset fields show the move and Print
+  prints it so (`print_preview::anchor_offset`,
+  `print_preview::tests::an_anchor_puts_the_pages_at_that_place_of_the_paper`).
 - Stretch to fill (a fixed sheet): the pages stretch on each axis on
   their own to fill the room inside the paper margins (#591,
   `imposition::tests::pages_stretch_to_fill_and_follow_the_preview_transform`).
@@ -294,7 +473,7 @@ same function (`export::print_sheets`).
 
 - With facing pages each page prints with what its facing page holds
   across the spine and in the bleed beside it (not for the selection
-  alone, nor with Fit to page; see `facing-pages.md`, #1972).
+  alone; see `facing-pages.md`, #1972).
 - Pages keep their aspect ratio; each cell is as large as the largest
   page on its sheet and a smaller page sits in its middle.
 - Gap between pages (several pages per sheet and repeat on the sheet,
@@ -334,7 +513,16 @@ same function (`export::print_sheets`).
   order, sheet (by its name, or the Custom size) and orientation,
   Stretch to fill, Keep page size, Back side, both gaps, the paper
   margins, the booklet's binding, signature sheets, creep and gap, Bleed
-  with its limit and every printers' mark. "+" asks for a name and OK
+  with its limit and every printers' mark, and with them the rest of the
+  print style (`prefs::PrintStyle`): Fit to page and the scale, the
+  artwork's offset, stretch and rotation (and each place's turn), the
+  page information's place, copies, collate and reverse order,
+  separations, grayscale, mirror, invert, spots as CMYK, text in black,
+  overprint black, page background, print as bitmap with its resolution
+  and the PostScript level. A preset or file saved before it kept the
+  style (no `style` field) sets the layout alone and leaves those
+  settings as they are (`prefs::tests::a_preset_keeps_the_whole_print_style`).
+  "+" asks for a name and OK
   (or Enter) keeps the layout under it, replacing a preset of that name;
   "-" deletes the chosen preset after a Yes. A preset whose settings are
   changed afterwards is shown unchosen. Presets are kept in the
@@ -349,6 +537,25 @@ same function (`export::print_sheets`).
   `ui::dialogs::layout_preset_tests`). File access goes through the
   app's file dialogs, so it works on the desktop, in the browser and on
   Android.
+- Tile (a poster): under the sheet in the layout fields (Print dialog
+  and Print Preview), "Print in tiles" prints each sheet in tiles of the
+  paper chosen under Sheet (A4 when the sheet fits the pages), in its
+  orientation. The sheet then fits the pages at the print scale and the
+  paper margins go to the tiles: each tile prints its part of the sheet
+  inside them, overlapping its neighbours by Overlap (10 mm at first,
+  kept under half the printed part), the grid of tiles centred on the
+  sheet, left to right and top to bottom. Tiles across shows how many
+  tiles wide the first page prints and, typed, sets the scale (Fit to
+  page off) so that it prints that many; beside it the count across and
+  down. Trim marks and tile names (on at first) put short registration
+  lines in the margins at the middle of each overlap shared with a
+  neighbour (inside the printed edge when the margin is under 2 mm) and
+  each tile's name (row letter, column number: A1, A2, ... B1) in its
+  bottom margin. Mirror, invert and grayscale apply to the whole sheet
+  before it is cut, so the tiles go together as the sheet would print;
+  each tile is a sheet in the strip, the status line and the count of
+  pages to print (`imposition::tile_sheets`, `PrintState::tiling`;
+  `imposition::tests::a_large_sheet_prints_in_overlapping_tiles`).
 - A booklet's page count is rounded up to a multiple of four with blank
   pages at the back. The Layout fields (Print dialog and Print Preview)
   choose its binding by two pictures (#788, #947,
@@ -368,6 +575,21 @@ same function (`export::print_sheets`).
   - Gap (default 0, 0 to 100 mm): the space between the two pages of a
     spread, centred on the fold; a fitted sheet grows by it. No bleed is
     kept between the two pages.
+  - Pages per side (#3380, `Booklet::up`): 2 (default, the layout
+    above), 4 or 8. With 4 or 8 each sheet is a large sheet for offset
+    presses, 2 x 2 or 4 x 2 pages a side, that folds into a signature of
+    8 or 16 pages: folded across the rows (the top half behind) and
+    across the columns (the left half behind), 8 pages first across the
+    columns, the last fold the spine. The pages of the top row stand
+    upside down (heads to the fold). 8 pages, front: 5 4 over 8 1; back
+    (turned over side to side): 3 6 over 2 7. 16 pages, front: 5 12 9 8
+    over 4 13 16 1; back: 7 10 11 6 over 2 15 14 3
+    (`imposition::folded_sides`, worked out by folding the sheet).
+    Saddle stitch nests the signatures (the first holds the first and
+    the last pages), perfect binding gathers them in order (one sheet a
+    signature: Sheets per signature and Creep do not show). The page
+    count is rounded up to a multiple of 8 or 16; the fold mark goes on
+    the middle of the sheet.
   - Under the sketch: the pages, the blank pages added and the sheets of
     paper (each printed on both sides), and for perfect binding the
     signatures (`imposition::booklet_info`). The page range (Pages) picks
@@ -406,7 +628,14 @@ With any mark on, a 12 mm margin (plus the bleed) surrounds the pages.
 
 - Crop marks: 5 mm lines in registration colour, 0.1 mm wide, starting
   1.5 mm beyond the bleed, at every cut line of the grid, outside the
-  pages only. A booklet also gets a dashed fold mark at the spine, half way
+  pages only. Under Crop marks (Print dialog and Print Preview) Length
+  (1 to 10 mm), Offset (0 to 6 mm) and Width (0.02 to
+  1 mm) change them, and Marks between pages adds two lines at each
+  page's corners in the gaps between the pages, each kept only where it
+  stays clear of every other page and its bleed (`imposition::CropStyle`,
+  kept in presets with the print style;
+  `imposition::tests::crop_marks_take_their_style_and_go_between_pages`).
+  A booklet also gets a dashed fold mark at the spine, half way
   between its two pages.
 - Registration marks: a target (circle and cross) centred on each side
   of the pages.
@@ -437,6 +666,7 @@ With any mark on, a 12 mm margin (plus the bleed) surrounds the pages.
 
 - `imposition::tests::booklets_pair_the_pages_for_folding`
 - `imposition::tests::perfect_binding_folds_each_signature_on_its_own`
+- `imposition::tests::large_sheets_fold_into_signatures_of_8_and_16_pages`
 - `imposition::tests::booklet_gap_and_creep_move_the_pages`
 - `ui::dialogs::booklet_fields_tests::the_binding_pictures_choose_and_the_summary_counts`
 - `ui::dialogs::booklet_fields_tests::the_summary_counts_the_pages_of_the_range`

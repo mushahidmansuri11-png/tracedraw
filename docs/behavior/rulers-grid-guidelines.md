@@ -53,6 +53,12 @@ Show rulers, and a button that puts the origin back at the page corner.
 Document Setup > Rulers > Drawing scale makes a distance on the page
 stand for a distance in the world (`drawing_scale.rs`):
 
+The typical scales are also a list beside Units on the page bar (the
+Pick tool with nothing selected) and on the Dimension tools' bar; Custom
+there opens Document Setup > Rulers. The page bar had none, though the
+scale is the whole drawing's (#3450,
+`ui::propbar::tests::the_page_bar_shows_the_drawing_scale`).
+
 - Typical scales: 1:1 (default), 1:2, 1:5, 1:10, 1:20, 1:25, 1:50, 1:75,
   1:100, 1:200, 1:250, 1:500, 1:1000, 1:2000, 1:2500, 1:5000, 1:10000,
   2:1, 5:1, 10:1, and 1/16, 1/8, 1/4, 1/2 and 3/4 in = 1 ft, 1 in = 1 ft,
@@ -137,9 +143,17 @@ stand for a distance in the world (`drawing_scale.rs`):
   guidelines edited (the row is highlighted): new guidelines, from the
   rulers, the Guidelines panel or presets, go there; only those are
   picked, moved, locked and deleted, the others are drawn as they are
-  and still snapped to. The padlock of a row locks or unlocks all of its
-  guidelines, its eye shows or hides all guidelines. Each change is one
-  undo step (`Command::SetMasterGuides`). In `.tdraw` files they are
+  and still snapped to. When TraceDraw starts the master guidelines
+  are the ones chosen, so guidelines
+  dragged from the rulers are on every page; a click on a page's own
+  "Guides" row makes new ones that page's only (#1775). The padlock of
+  a row locks or unlocks all of its guidelines; its eye shows or hides
+  that row's guidelines only, the others staying (hidden ones are not
+  picked or snapped to; with guidelines off, opening an eye turns them
+  on), and the drawing keeps it (`master_guides_hidden`,
+  `page_guides_hidden` in `.tdraw`; `Command::SetGuidesShown`; #1775,
+  `guides::tests::guidelines_are_shared_at_first_and_each_set_has_its_own_eye`).
+  Each change is one undo step (`Command::SetMasterGuides`). In `.tdraw` files they are
   `master_guides`; in `.cdr` files they go on the master page's guides
   layer with the guidelines every page has (on each page's own layer
   when the pages differ in size).
@@ -153,6 +167,15 @@ stand for a distance in the world (`drawing_scale.rs`):
   step "Move Guidelines"; a right click during the drag leaves copies
   where it ends and the guidelines where they were ("Copy Guidelines",
   the copies selected); dropped outside the window they all go (#376).
+- A guideline across an unselected object (a picture, a shape, a group)
+  takes the press and the click: the pointer shows the arrows across it,
+  a drag moves the guideline and a click selects it, not the object
+  (pictures often fill the page behind the guidelines). Over a selected
+  object the press and the click stay the selection's
+  (#2640, `pick_drag_tests::a_guideline_over_a_picture_is_dragged_and_the_picture_stays`).
+  The click went to the object, so the guideline could be dragged there
+  but not selected (#3424,
+  `guides::tests::a_click_on_a_guideline_over_an_object_selects_the_guideline`).
 - Edit > Duplicate (Ctrl+D) with guidelines and no objects selected
   copies them, moved by the duplicate offset (unlocked), the copies
   selected; the Guidelines docker's Duplicate does the same, and its
@@ -185,6 +208,13 @@ stand for a distance in the world (`drawing_scale.rs`):
   where it is; a guideline turned about a pivot off it keeps its
   distance from the pivot. A click on the pivot keeps the handles
   (#1850, `guides::tests::a_guides_rotation_centre_drags_and_snaps_to_a_node`).
+- The pivot stays with its guideline: deselected and selected again,
+  alone with one click, the Transformations docker's Rotate page
+  (Relative center on) still turns it about that pivot, and a second
+  click brings the handles back with the pivot where it was, not where
+  the guideline was clicked. A guideline never given a pivot turns
+  about the docker's box. Moving the guideline by other means forgets
+  it (#2335, `guides::tests::a_guideline_keeps_its_moved_centre_once_deselected`).
 - Locked guidelines can be selected but not moved, rotated, nudged,
   deleted or edited: a click or double click on a locked guideline never
   shows its rotation handles, and locking one that shows them hides them;
@@ -209,7 +239,10 @@ stand for a distance in the world (`drawing_scale.rs`):
   (opens the Guidelines panel with the guideline's values). A double
   click on a guideline (where no object is) does the same: the panel
   opens with that guideline selected alone and its values in the
-  fields (`App::open_guide_properties`).
+  fields (`App::open_guide_properties`). The second click of the
+  double click was taken as a click on the guideline and went no
+  further, so the guideline was only selected (#3008,
+  `pick_drag_tests::a_double_click_on_a_guideline_opens_the_guidelines_panel`).
 - Property bar: with guidelines selected and no object, the bar shows
   the one selected guideline's type and its x, y and angle (counted
   from the ruler origin, as the panel shows them); a value typed there
@@ -220,6 +253,18 @@ stand for a distance in the world (`drawing_scale.rs`):
   so does Ctrl+A while a guideline is selected (it selects the objects
   otherwise, #1753,
   `pick_drag_tests::ctrl_a_with_a_guideline_selected_selects_all_guidelines`).
+
+### Convert to Guidelines
+
+Object > Convert to Guidelines, also in the objects' right-click menu
+under Convert Outline to Object (#3954): each selected unlocked object
+becomes guidelines and is removed, one undo step ("Convert to
+Guidelines"). Each straight side gives one guideline through it
+(horizontal, vertical or angled; sides on one line give one); an object
+with no straight side (a circle, an ellipse, a free curve) gives the
+four edges of its box. A guideline already on the page is not added
+again. With the master page's guidelines chosen they go there
+(`App::convert_to_guides`, `guides::guide_lines_of_path`).
 
 ### Guidelines panel
 
@@ -234,6 +279,18 @@ guideline as soon as it is entered (Enter or leaving the field), with no
 need for Modify, which stays for a change of type and for Add's values
 (`guides::tests::typed_values_move_the_selected_guideline_and_the_panel_follows_it`).
 
+From the keyboard (#2883): after a double click on a guideline (or its
+Properties) the position field (y for a horizontal guideline, x for the
+others) has the focus with its value selected, so a number typed and
+Enter move it; Tab goes on to the next field. Enter in a field with no
+guideline selected adds one there. Alt+A is Add and Alt+M Modify while
+the panel shows. In the list Shift+click selects the guidelines listed
+from the one selected last to the one clicked (with Ctrl, added to the
+others), and the selected guidelines are the ones highlighted on the
+drawing, whose colour and style the panel sets all at once
+(`pick_drag_tests::the_guidelines_panel_works_from_the_keyboard`,
+`ui::layout_options::tests::shift_click_selects_the_guidelines_listed_between`).
+
 ### Document Setup > Guidelines
 
 Show guidelines, Snap to guidelines, the default guideline colour, the
@@ -245,7 +302,15 @@ default preset guideline colour, and presets added in the preset colour:
   upper left quarter).
 - User defined: margins (top, bottom, left, right), columns (number,
   distance between, set between the margins when those are on), grid
-  (rows, columns).
+  (rows, columns, space between rows and space between columns, 0 by
+  default, a guideline on each side of a space; Inside the margins lays
+  it between the margin guidelines when Margins is on: a modular grid,
+  `guides::tests::a_modular_grid_has_gutters_between_its_fields`), and bleed (off; top, bottom, left, right, 3 mm each):
+  lines that far outside the page edges (#3916). Margins and bleed each
+  have Mirror: no mirror, top to bottom (the bottom takes the top's
+  value), left to right (the right takes the left's), or all four sides
+  (all take the top's); the fields that follow are greyed
+  (`ui::layout_options::tests::user_defined_bleed_guides_stand_outside_the_page_and_mirror`).
 
 A preset line already present is not added twice.
 
@@ -275,3 +340,26 @@ properties for new objects (see `object-styles.md`), for new drawings.
 - `drawing_scale::tests::presets_have_the_ratio_their_label_says`
 - `drawing_scale::tests::the_settings_find_their_preset_and_label`
 - `drawing_scale::tests::world_distances_go_through_the_scale`
+
+## Layout > Grids (`layout_grids.rs`)
+
+Grids made as guidelines on the page, in one undo step each. Applying a
+grid again replaces the one made last (its lines are taken away first;
+Layout > Grids > Clear the grid made last takes them off). At most 200
+lines per grid.
+
+- Base: **Square grid** (cell from the Document Setup grid, 10 mm to
+  start), **Isometric grid** (verticals and lines at 30 and 150 degrees,
+  20 mm apart), **Golden ratio grid** (0.382 and 0.618 of the width and
+  of the height).
+- Logo, of the selection: **Construction lines** (centres, edges, the
+  two diagonals of the box and a vertical and horizontal through every
+  node), **Lockup thirds** (the thirds in both directions), **Clearspace**
+  (lines the clearspace distance, 5 mm to start, outside each edge).
+- Magazine and poster: **Magazine and poster grid...** opens a window with
+  columns and rows (1 to 24), gutter and margin (mm). Apply draws the
+  column and row edges inside the margins; changing the numbers and
+  applying again moves the grid. Too narrow a page for the gutters gives no
+  lines.
+
+Tests: `layout_grids::tests`.

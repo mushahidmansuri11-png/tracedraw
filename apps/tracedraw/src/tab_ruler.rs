@@ -7,6 +7,12 @@
 //! long text keeps the drag smooth), and the whole drag is one undo step.
 //! The paragraph's left and right indents show as triangles along the
 //! strip's outer edge; dragging one sets the indent the same way (#1993).
+//! The first line's indent has a marker of its own above the left one, so
+//! a hanging or first-line indent is dragged on the ruler too (#3911).
+//! With the rulers shown and the frame upright, the strip is the page's
+//! own horizontal ruler over the frame's width, not a strip on the page
+//! (#1912); a turned or mirrored frame, or rulers hidden, keep the strip
+//! along the frame's top edge.
 //! See docs/behavior/text.md, Tab ruler.
 
 use crate::app::App;
@@ -54,6 +60,13 @@ pub struct TabRuler {
     /// and right edges).
     pub left_indent: f64,
     pub right_indent: f64,
+    /// The first line's indent, mm from the left indent (below 0 for a
+    /// hanging indent, #3911).
+    pub first_line_indent: f64,
+    /// The strip is the page's horizontal ruler over the frame's width
+    /// (#1912): `a` and `b` stand on the ruler's lower edge, `up` points
+    /// up and the strip is the ruler's whole height.
+    pub docked: bool,
 }
 
 /// Which indent of the paragraph a marker on the ruler sets.
@@ -61,6 +74,8 @@ pub struct TabRuler {
 pub enum IndentSide {
     Left,
     Right,
+    /// The first line's indent, counted from the left indent (#3911).
+    FirstLine,
 }
 
 /// An indent marker being dragged along the ruler (#1993).
@@ -139,6 +154,9 @@ impl TabRuler {
 
     /// The near and far sides of the strip from the edge.
     fn band(&self) -> (f32, f32) {
+        if self.docked {
+            return (0.0, Tokens::RULER);
+        }
         let near = self.handle + GAP;
         (near, near + HEIGHT)
     }
@@ -200,20 +218,30 @@ impl TabRuler {
         match side {
             IndentSide::Left => self.left_indent,
             IndentSide::Right => self.width_mm - self.right_indent,
+            IndentSide::FirstLine => self.left_indent + self.first_line_indent,
         }
     }
 
     /// The indent marker under screen point `p`: in the outer half of
     /// the strip (the stops' markers stand in the inner half), within
-    /// grabbing distance of the marker, the nearer one when both are.
+    /// grabbing distance of the marker, the nearer one when both are. The
+    /// first line's marker takes the outer quarter and the left one the
+    /// quarter below it, so the two can be told apart where they meet
+    /// (#3911); the right one takes both.
     pub fn indent_at(&self, p: Pos2) -> Option<IndentSide> {
         let (pos, out) = self.locate(p);
         let (near, far) = self.band();
-        if out < (near + far) / 2.0 || out > far + 3.0 {
+        let mid = (near + far) / 2.0;
+        if out < mid || out > far + 3.0 {
             return None;
         }
         let px = self.len() as f64 / self.width_mm.max(1e-6);
-        [IndentSide::Left, IndentSide::Right]
+        let left = if out >= (mid + far) / 2.0 {
+            IndentSide::FirstLine
+        } else {
+            IndentSide::Left
+        };
+        [left, IndentSide::Right]
             .into_iter()
             .map(|side| (side, ((self.indent_pos(side) - pos) * px).abs()))
             .filter(|(_, d)| *d <= GRAB as f64)
@@ -226,7 +254,15 @@ impl TabRuler {
     #[cfg(test)]
     pub fn on_indents(&self, along: f64) -> Pos2 {
         let (near, far) = self.band();
-        self.at(along, far - (far - near) / 4.0)
+        self.at(along, far - (far - near) * 3.0 / 8.0)
+    }
+
+    /// A point in the outer quarter of the strip, where the first line's
+    /// indent marker is, `along` mm from its left end.
+    #[cfg(test)]
+    pub fn on_first_line(&self, along: f64) -> Pos2 {
+        let (near, far) = self.band();
+        self.at(along, far - (far - near) / 8.0)
     }
 
     /// Whether screen point `p` is far enough from the strip for a
@@ -271,14 +307,37 @@ impl App {
         if (a - pts[0]).dot(up) < 0.0 {
             up = -up;
         }
+        // Upright (its top edge level and on top) with the rulers shown:
+        // the strip is the horizontal ruler over the frame (#1912).
+        let canvas = self.canvas_rect;
+        let docked = self.show_rulers
+            && canvas.width() > 0.0
+            && edge.x > 0.0
+            && edge.y.abs() <= 0.5
+            && up.y < 0.0;
+        let (a, b, up, depth) = if docked {
+            let bottom = pts.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+            (
+                Pos2::new(a.x, canvas.top()),
+                Pos2::new(b.x, canvas.top()),
+                Vec2::new(0.0, -1.0),
+                (bottom - canvas.top()).max(0.0),
+            )
+        } else {
+            (a, b, up, (pts[3] - pts[0]).length())
+        };
         let (stops, defaults) = match &self.tab_drag {
             Some(d) if d.shape == id => (d.stops.clone(), false),
             _ if para.tabs.is_empty() => (default_stops(frame.width), true),
             _ => (para.tabs.clone(), false),
         };
         let (mut left_indent, mut right_indent) = (para.left_indent, para.right_indent);
+        let mut first_line_indent = para.first_line_indent;
         match &self.indent_drag {
             Some(d) if d.shape == id && d.side == IndentSide::Left => left_indent = d.value,
+            Some(d) if d.shape == id && d.side == IndentSide::FirstLine => {
+                first_line_indent = d.value
+            }
             Some(d) if d.shape == id => right_indent = d.value,
             _ => {}
         }
@@ -287,14 +346,23 @@ impl App {
             a,
             b,
             up,
-            depth: (pts[3] - pts[0]).length(),
+            depth,
             width_mm: frame.width,
             stops,
             defaults,
             handle: self.handle_size(),
             left_indent,
             right_indent,
+            first_line_indent,
+            docked,
         })
+    }
+
+    /// Whether the tab ruler of the frame being edited is the page's
+    /// horizontal ruler (#1912): the rulers then take its clicks and
+    /// drags, not the drawing.
+    pub fn tab_ruler_docked(&self) -> bool {
+        self.tab_ruler().is_some_and(|r| r.docked)
     }
 
     /// Give the paragraphs at the caret of text `id` the indent `value`
@@ -303,6 +371,7 @@ impl App {
         self.edit_paragraph_style(id, |p| match side {
             IndentSide::Left => p.left_indent = value,
             IndentSide::Right => p.right_indent = value,
+            IndentSide::FirstLine => p.first_line_indent = value,
         });
     }
 
@@ -324,6 +393,11 @@ impl App {
         let value = match d.side {
             IndentSide::Left => pos.clamp(0.0, room(r.right_indent)),
             IndentSide::Right => (r.width_mm - pos).clamp(0.0, room(r.left_indent)),
+            // The first line starts between the frame's left edge and a
+            // millimetre short of the right indent.
+            IndentSide::FirstLine => {
+                pos.clamp(0.0, room(r.right_indent).max(r.left_indent)) - r.left_indent
+            }
         };
         d.value = (value * 10.0).round() / 10.0;
         let time = response.ctx.input(|i| i.time);
@@ -430,6 +504,7 @@ impl App {
                     value: match side {
                         IndentSide::Left => r.left_indent,
                         IndentSide::Right => r.right_indent,
+                        IndentSide::FirstLine => r.first_line_indent,
                     },
                     before: self.engine.last_step_id(),
                     shown: None,
@@ -503,13 +578,19 @@ impl App {
 /// every millimetre (every 5 when they would crowd), a longer one every
 /// 10, the stops as markers of their kind (the default grid lighter) and,
 /// while a stop is dragged, a line down the frame where it would go.
+/// A strip that is the page's ruler (#1912) shows here only the lines
+/// down the frame while a stop or an indent is dragged; the rest is
+/// drawn with the ruler ([`draw_in_ruler`]).
 pub fn draw(app: &App, painter: &Painter) {
     let Some(r) = app.tab_ruler() else {
         return;
     };
-    let (near, far) = (r.handle + GAP, r.handle + GAP + HEIGHT);
+    if r.docked {
+        drag_lines(app, painter, &r);
+        return;
+    }
+    let (near, far) = r.band();
     let fill = Tokens::ruler_bg();
-    let ink = Tokens::text();
     let dim = Tokens::ruler_tick();
     painter.add(egui::Shape::convex_polygon(
         vec![
@@ -539,6 +620,34 @@ pub fn draw(app: &App, painter: &Painter) {
         x += step;
         n += 1;
     }
+    markers(app, painter, &r);
+    drag_lines(app, painter, &r);
+}
+
+/// The tab ruler drawn in the page's horizontal ruler (#1912): the
+/// frame's width lighter, between two lines at its edges, with the stops
+/// and the indent markers over the ruler's own ticks and numbers.
+pub fn draw_in_ruler(app: &App, painter: &Painter) {
+    let Some(r) = app.tab_ruler().filter(|r| r.docked) else {
+        return;
+    };
+    let (near, far) = r.band();
+    let span = egui::Rect::from_two_pos(r.at(0.0, near), r.at(r.width_mm, far));
+    painter.rect_filled(span, 0.0, Tokens::SELECTION.gamma_multiply(0.14));
+    for x in [span.left(), span.right()] {
+        painter.vline(
+            x.round() + 0.5,
+            span.y_range(),
+            Stroke::new(1.0, Tokens::SELECTION.gamma_multiply(0.7)),
+        );
+    }
+    markers(app, painter, &r);
+}
+
+/// The stops and the indent markers of ruler `r`.
+fn markers(app: &App, painter: &Painter, r: &TabRuler) {
+    let ink = Tokens::text();
+    let dim = Tokens::ruler_tick();
     let dragging = app.tab_drag.as_ref().filter(|d| d.shape == r.shape);
     for (i, s) in r.stops.iter().enumerate() {
         let moving = dragging.is_some_and(|d| d.index == i);
@@ -551,38 +660,59 @@ pub fn draw(app: &App, painter: &Painter) {
         } else {
             ink
         };
-        marker(painter, &r, s, color);
-    }
-    // Where the dragged stop would go: a line down the frame.
-    if let Some(s) = dragging.and_then(|d| d.stops.get(d.index).filter(|_| !d.off)) {
-        let top = r.at(s.pos, near);
-        painter.line_segment(
-            [top, top - r.up * (near + r.depth)],
-            Stroke::new(1.0, Tokens::SELECTION.gamma_multiply(0.6)),
-        );
+        marker(painter, r, s, color);
     }
     // The indents: a triangle each along the outer edge, pointing at the
-    // frame; the one dragged with a line down the frame.
+    // frame.
     let moving = app
         .indent_drag
         .as_ref()
         .filter(|d| d.shape == r.shape)
         .map(|d| d.side);
-    for side in [IndentSide::Left, IndentSide::Right] {
-        let x = r.indent_pos(side);
-        let color = if moving == Some(side) {
+    let color = |side| {
+        if moving == Some(side) {
             Tokens::SELECTION
         } else {
             ink
-        };
-        indent_marker(painter, &r, x, color);
-        if moving == Some(side) {
-            let top = r.at(x, near);
-            painter.line_segment(
-                [top, top - r.up * (near + r.depth)],
-                Stroke::new(1.0, Tokens::SELECTION.gamma_multiply(0.6)),
-            );
         }
+    };
+    indent_marker(painter, r, r.indent_pos(IndentSide::Right), color(IndentSide::Right));
+    // The left side: the first line's triangle hanging from the outer
+    // edge over the left indent's, which points up at it (#3911).
+    let (near, far) = r.band();
+    let mid = (near + far) / 2.0;
+    let dir = r.dir();
+    let first = r.at(r.indent_pos(IndentSide::FirstLine), far);
+    let quarter = (far - mid) / 2.0;
+    painter.add(egui::Shape::convex_polygon(
+        vec![first - dir * 4.0, first + dir * 4.0, first - r.up * quarter],
+        color(IndentSide::FirstLine),
+        Stroke::NONE,
+    ));
+    let left = r.at(r.indent_pos(IndentSide::Left), mid);
+    painter.add(egui::Shape::convex_polygon(
+        vec![left - dir * 4.0, left + r.up * quarter, left + dir * 4.0],
+        color(IndentSide::Left),
+        Stroke::NONE,
+    ));
+}
+
+/// Where the dragged stop or indent would go: a line down the frame.
+fn drag_lines(app: &App, painter: &Painter, r: &TabRuler) {
+    let near = r.band().0;
+    let line = |x: f64| {
+        let top = r.at(x, near);
+        painter.line_segment(
+            [top, top - r.up * (near + r.depth)],
+            Stroke::new(1.0, Tokens::SELECTION.gamma_multiply(0.6)),
+        );
+    };
+    let dragging = app.tab_drag.as_ref().filter(|d| d.shape == r.shape);
+    if let Some(s) = dragging.and_then(|d| d.stops.get(d.index).filter(|_| !d.off)) {
+        line(s.pos);
+    }
+    if let Some(d) = app.indent_drag.as_ref().filter(|d| d.shape == r.shape) {
+        line(r.indent_pos(d.side));
     }
 }
 

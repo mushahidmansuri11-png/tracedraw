@@ -10,6 +10,7 @@
 //! width and colour, or none) of the objects it makes.
 
 use crate::app::App;
+use crate::ui::btn_icons::IconUi;
 use crate::i18n::tr;
 use crate::theme::Tokens;
 use crate::ui::field::NumField;
@@ -56,14 +57,7 @@ pub fn color_pick(
     painter.rect_stroke(
         swatch,
         0.0,
-        Stroke::new(
-            1.0,
-            if enabled {
-                Tokens::icon()
-            } else {
-                Tokens::border()
-            },
-        ),
+        Stroke::new(1.0, crate::ui::propbar::icon_color(enabled)),
         egui::StrokeKind::Inside,
     );
     let c = rect.right_center() - vec2(6.5, 0.0);
@@ -73,11 +67,7 @@ pub fn color_pick(
             c + vec2(3.0, -1.5),
             c + vec2(0.0, 2.0),
         ],
-        if enabled {
-            Tokens::icon()
-        } else {
-            Tokens::border()
-        },
+        crate::ui::propbar::icon_color(enabled),
         Stroke::NONE,
     ));
     let resp = resp.rich_tip(tip);
@@ -157,12 +147,19 @@ pub fn mesh_bar(app: &mut App, ui: &mut Ui) {
         .map(|(_, m)| (m.rows, m.cols))
         .unwrap_or((app.mesh_rows, app.mesh_cols));
     dim(ui, tr("toolbar.rows"));
-    let r1 = ui.add(NumField::new(&mut rows).range(1..=50));
+    let r1 = ui
+        .add(NumField::new(&mut rows).range(1..=50))
+        .rich_tip(tr("toolbar.rows"));
     dim(ui, tr("toolbar.columns"));
-    let r2 = ui.add(NumField::new(&mut cols).range(1..=50));
+    let r2 = ui
+        .add(NumField::new(&mut cols).range(1..=50))
+        .rich_tip(tr("toolbar.columns"));
     if r1.changed() || r2.changed() {
         app.set_mesh_grid(rows, cols);
     }
+    crate::ui::propbar::sep(ui);
+    // Rectangular or freehand marquee over the nodes (discussion #2730).
+    crate::ui::toolbar::node_selection_mode(app, ui);
     crate::ui::propbar::sep(ui);
     let mut smooth = mesh.as_ref().is_some_and(|(_, m)| m.smooth);
     if ui
@@ -170,6 +167,7 @@ pub fn mesh_bar(app: &mut App, ui: &mut Ui) {
             mesh.is_some(),
             egui::Checkbox::new(&mut smooth, tr("docker.smooth_colour")),
         )
+        .rich_tip(tr("docker.smooth_colour"))
         .changed()
     {
         app.set_mesh_smooth(smooth);
@@ -191,9 +189,56 @@ pub fn mesh_bar(app: &mut App, ui: &mut Ui) {
     if r.changed() {
         app.set_mesh_node_alpha(1.0 - transparency as f32 / 100.0);
     }
+    // The mesh eyedropper: the next click takes a colour from the page
+    // (an object, a picture or the mesh itself) for every chosen node
+    // (discussion #2387).
+    if node.is_none() {
+        app.mesh_eyedropper = false;
+    }
+    if crate::ui::propbar::tool_button(
+        ui,
+        crate::tools::Tool::ColorEyedropper,
+        &crate::ui::tips::pair("toolbar.mesh_eyedropper", "toolbar.mesh_eyedropper_desc"),
+        node.is_some(),
+        app.mesh_eyedropper,
+    )
+    .clicked()
+    {
+        app.mesh_eyedropper = !app.mesh_eyedropper;
+    }
+    crate::ui::propbar::sep(ui);
+    // Shuffle: a new random mesh from a colour set for every selected
+    // object, each click another mix.
+    let sets = crate::mesh_tool::MESH_PALETTES;
+    let name = |i: usize| match sets.get(i) {
+        Some((key, _)) => tr(key),
+        None => tr("toolbar.mesh_colors_document"),
+    };
+    crate::ui::keynav::ComboBox::from_id_salt("mesh_shuffle_colors")
+        .selected_text(name(app.mesh_palette))
+        .width(110.0)
+        .show_ui(ui, |ui| {
+            for i in 0..=sets.len() {
+                ui.selectable_value(&mut app.mesh_palette, i, name(i));
+            }
+        })
+        .response
+        .rich_tip(crate::ui::tips::keyed("toolbar.mesh_colors"));
+    if ui
+        .add_enabled(
+            !app.selection.is_empty(),
+            crate::ui::btn_icons::Ib::new("toolbar.mesh_shuffle"),
+        )
+        .rich_tip(crate::ui::tips::keyed("toolbar.mesh_shuffle"))
+        .rich_disabled_tip(crate::ui::tips::keyed("toolbar.mesh_shuffle"))
+        .clicked()
+    {
+        app.shuffle_mesh();
+    }
     crate::ui::propbar::sep(ui);
     if ui
-        .add_enabled(mesh.is_some(), egui::Button::new(tr("toolbar.clear_mesh")))
+        .add_enabled(mesh.is_some(), crate::ui::btn_icons::Ib::new("toolbar.clear_mesh"))
+        .rich_tip(tr("toolbar.clear_mesh"))
         .clicked()
     {
         app.clear_mesh();
@@ -286,6 +331,29 @@ pub fn smart_fill_bar(app: &mut App, ui: &mut Ui) {
         &tr("toolbar.outline_color"),
         omode == 1,
     );
+    crate::ui::propbar::sep(ui);
+    ui.checkbox(
+        &mut app.area_fill_outline_edges,
+        tr("toolbar.smart_outline_edges"),
+    )
+    .rich_tip(crate::ui::tips::keyed("toolbar.smart_outline_edges"));
+    ui.checkbox(&mut app.area_fill_live, tr("toolbar.smart_fill_live"))
+        .rich_tip(crate::ui::tips::keyed("toolbar.smart_fill_live"));
+    // The guidelines close off areas too (#3863), off by default.
+    ui.checkbox(&mut app.area_fill_guides, tr("toolbar.builder_guides"))
+        .rich_tip(crate::ui::tips::pair("toolbar.builder_guides", "toolbar.smart_fill_guides_desc"));
+    crate::ui::propbar::sep(ui);
+    // Every closed area of the selection at once, on a new layer (#4200).
+    if ui
+        .ibutton("toolbar.area_fill_all")
+        .rich_tip(crate::ui::tips::keyed("toolbar.area_fill_all"))
+        .clicked()
+    {
+        let n = app.area_fill_all();
+        if n > 0 {
+            app.status = tr("status.area_fill_all").replace("{n}", &n.to_string());
+        }
+    }
     crate::ui::propbar::sep(ui);
     dim(ui, tr("toolbar.smart_fill_hint"));
 }
@@ -441,6 +509,60 @@ mod tests {
         let s = made(&mut app);
         assert_eq!(s.fill, Fill::None);
         assert!(s.stroke.is_none());
+    }
+
+    /// Fill All Areas (#4200): a grid of two rectangles crossing a third
+    /// makes every closed area at once, on a new layer, in one undo step.
+    #[test]
+    fn fill_all_areas_fills_every_closed_area_on_a_new_layer() {
+        use tracedraw_core::geometry::Rect;
+        use tracedraw_core::ShapeKind;
+        let mut app = App::headless();
+        let rect = |app: &mut App, r: Rect| {
+            app.new_shape(ShapeKind::Rect {
+                rect: r,
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        // A frame with a bar across it, sticking out on both sides.
+        let a = rect(&mut app, Rect::new(0.0, 0.0, 100.0, 50.0));
+        let b = rect(&mut app, Rect::new(40.0, -10.0, 60.0, 60.0));
+        app.select(vec![a, b]);
+        let layers = |app: &App| app.doc().page(app.page).map(|p| p.layers.len()).unwrap_or(0);
+        let before = layers(&app);
+        let n = app.area_fill_all();
+        // Left, middle and right of the frame, and the bar's two ends.
+        assert_eq!(n, 5, "{:?}", app.selection);
+        assert_eq!(layers(&app), before + 1);
+        let total: f64 = app
+            .selection
+            .iter()
+            .filter_map(|id| app.doc().find_shape(*id))
+            .map(|s| {
+                tracedraw_core::shaping::filled_area(
+                    &s.local_path(),
+                    tracedraw_core::shaping::FillRule::NonZero,
+                )
+            })
+            .sum();
+        assert!((total - 5400.0).abs() < 1.0, "{total}");
+        app.undo();
+        assert_eq!(layers(&app), before);
+        // Nothing closed: nothing made.
+        app.select(vec![]);
+        let mut p = tracedraw_core::geometry::BezPath::new();
+        p.move_to((500.0, 500.0));
+        p.line_to((600.0, 500.0));
+        let line = app
+            .new_shape(ShapeKind::Path {
+                path: p,
+                closed: false,
+            })
+            .expect("line");
+        app.select(vec![line]);
+        assert_eq!(app.area_fill_all(), 0);
     }
 
     /// Smart Fill fills an area enclosed by a curve crossing itself, off

@@ -28,8 +28,8 @@
 
 use crate::parse::{
     ARG_CLIP_CONTENTS, ARG_COORDS, ARG_FILL, ARG_GUIDE_LINE, ARG_NAME, ARG_OPACITY, ARG_OUTLINE,
-    ARG_STYLE, ARG_STYLE_STRING, OBJ_ARTISTIC_TEXT, OBJ_BITMAP, OBJ_CURVE, OBJ_ELLIPSE, OBJ_GUIDE,
-    OBJ_PARAGRAPH_TEXT, OBJ_RECT,
+    ARG_STYLE, ARG_STYLE_STRING, ARG_SYMBOL, OBJ_ARTISTIC_TEXT, OBJ_BITMAP, OBJ_CURVE, OBJ_ELLIPSE,
+    OBJ_GUIDE, OBJ_PARAGRAPH_TEXT, OBJ_RECT,
 };
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -95,6 +95,8 @@ pub struct Previews {
     /// at [`SHADOW_DPI`] ([`crate::shadow_image`]), so a drawing written
     /// without previews keeps its shadows too.
     pub shadows: Vec<ShadowPicture>,
+    /// The final pixels of bitmaps painted with an editable fill.
+    pub painted_bitmaps: HashMap<tracedraw_core::ShapeId, SharedBytes>,
     /// Write paragraph text as paragraph text, its frame and the text
     /// flowing in it (#1226), where the files can hold it as TraceDraw
     /// draws it. Off by default: the other program's 27.2 release hangs
@@ -148,6 +150,7 @@ pub fn document_to_cdr_version_with(doc: &Document, version: u16, previews: &Pre
     let doc = on_pages.as_ref().unwrap_or(doc);
     let mut w = Writer::new(v, &doc.symbols, &doc.title);
     w.shadow_pictures = previews.shadows.iter().map(|p| (p.shape, p)).collect();
+    w.painted_bitmaps = Some(&previews.painted_bitmaps);
     w.faces = &previews.fonts;
     w.tech = fonts::face_tech(&previews.fonts);
     w.embed_fonts = previews.embed_fonts;
@@ -188,6 +191,14 @@ pub fn document_to_cdr_version_with(doc: &Document, version: u16, previews: &Pre
     if let Some(b) = crate::kept_effects::encode(&w.effects) {
         own.push((crate::kept_effects::MEMBER, b));
     }
+    // Object data, a clone's link to its master among it (#2879).
+    if let Some(b) = crate::kept_data::encode(doc, &w.static_ids) {
+        own.push((crate::kept_data::MEMBER, b));
+    }
+    // The palette, inks and styles, which have no record written yet.
+    if let Some(b) = crate::kept_document::encode(doc) {
+        own.push((crate::kept_document::MEMBER, b));
+    }
     let out = if v.redirects() {
         let (root, files) = pack_redirected(v, &tree);
         zip_v16(
@@ -220,6 +231,7 @@ pub fn document_to_cdr_version_with(doc: &Document, version: u16, previews: &Pre
 /// every page on that layer.
 fn on_master_desktop(l: &tracedraw_core::document::Layer) -> bool {
     l.scope == tracedraw_core::MasterScope::All
+        && l.page_range.is_none()
         && !l.in_front
         && !l.shapes.iter().any(Shape::holds_page_number)
 }
@@ -235,6 +247,10 @@ fn on_master_desktop(l: &tracedraw_core::document::Layer) -> bool {
 /// new ones. The master layers behind every page stay (see
 /// [`on_master_desktop`]).
 fn master_objects_on_pages(doc: &Document) -> Option<Document> {
+    if doc.master.iter().any(|l| l.page_range.is_some()) {
+        let indexes: Vec<_> = (0..doc.pages.len()).collect();
+        return Some(doc.with_master_layers_on_pages(&indexes));
+    }
     use tracedraw_core::id::IdSource;
     fn reid(s: &Shape, ids: &mut IdSource) -> Shape {
         let mut c = s.clone();
@@ -283,6 +299,7 @@ fn master_objects_on_pages(doc: &Document) -> Option<Document> {
             copy.id = ids.layer();
             copy.in_front = false;
             copy.scope = tracedraw_core::MasterScope::All;
+            copy.page_range = None;
             if !first {
                 copy.shapes = copy.shapes.iter().map(|s| reid(s, &mut ids)).collect();
             }
@@ -351,6 +368,23 @@ const CLIP_CONTAINER_FLAG: u8 = 0x10;
 /// The flags of a drawing's own layer (byte 3: a layer; byte 0 the kind,
 /// byte 2 set on a master layer).
 const PLAIN_LAYER_FLAGS: [u8; 4] = [0, 0, 0, 0x98];
+/// The flags of a drawing's own layer from version 16: bit 0 of byte 1
+/// hides it, 0x10 in byte 0 locks it and 0x08 keeps it from print and
+/// export, as files of version 27 hold them (`docs/cdr-format.md`,
+/// "Modern saved states", #2850).
+fn layer_state_flags(l: &tracedraw_core::document::Layer) -> [u8; 4] {
+    let mut f = PLAIN_LAYER_FLAGS;
+    if l.locked {
+        f[0] |= 0x10;
+    }
+    if !l.printable {
+        f[0] |= 0x08;
+    }
+    if !l.visible {
+        f[1] |= 1;
+    }
+    f
+}
 /// Layer kinds stored as the `loda` object type of a layer.
 const LAYER_PLAIN: u32 = 0;
 const LAYER_GRID: u32 = 0x0b;
@@ -1320,12 +1354,63 @@ fn container_xml(doc: &Document, previews: &Previews) -> String {
 }
 
 /// `META-INF/metadata.xml`: the format and the version that wrote the
-/// file (`CoreVersion`, in hundreds) and the title.
+/// file (`CoreVersion`, in hundreds), the title and the document
+/// information (#3411) under the standard XMP properties: author
+/// (`dc:creator`), subject (`dc:description`), keywords (`dc:subject`),
+/// copyright (`dc:rights`), notes (`exif:UserComment`) and rating
+/// (`xmp:Rating`); empty fields are left out.
 fn metadata_xml(v: Ver, doc: &Document) -> String {
+    let md = &doc.metadata;
+    let alt = |tag: &str, value: &str| {
+        format!(
+            "            <{tag}>\n                <rdf:Alt>\n                    <rdf:li xml:lang=\"x-default\">{}</rdf:li>\n                </rdf:Alt>\n            </{tag}>\n",
+            xml_escape(value)
+        )
+    };
+    let list = |tag: &str, kind: &str, values: Vec<&str>| {
+        let mut x = format!("            <{tag}>\n                <rdf:{kind}>\n");
+        for v in values {
+            x.push_str(&format!(
+                "                    <rdf:li>{}</rdf:li>\n",
+                xml_escape(v)
+            ));
+        }
+        x.push_str(&format!("                </rdf:{kind}>\n            </{tag}>\n"));
+        x
+    };
+    let mut info = String::new();
+    let author = md.author.trim();
+    if !author.is_empty() {
+        info.push_str(&list("dc:creator", "Seq", vec![author]));
+    }
+    if !md.subject.trim().is_empty() {
+        info.push_str(&alt("dc:description", md.subject.trim()));
+    }
+    let keywords: Vec<&str> = md
+        .keywords
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .collect();
+    if !keywords.is_empty() {
+        info.push_str(&list("dc:subject", "Bag", keywords));
+    }
+    if !md.copyright.trim().is_empty() {
+        info.push_str(&alt("dc:rights", md.copyright.trim()));
+    }
+    if !md.notes.trim().is_empty() {
+        info.push_str(&alt("exif:UserComment", md.notes.trim()));
+    }
+    if md.rating > 0 {
+        info.push_str(&format!(
+            "            <xmp:Rating>{}</xmp:Rating>\n",
+            md.rating.min(5)
+        ));
+    }
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n    <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n        <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:cdr=\"{METADATA_NS}\">\n            <dc:format>{PACKAGE_MEDIA_TYPE}</dc:format>\n            <cdr:CoreVersion>{}</cdr:CoreVersion>\n            <dc:title>\n                <rdf:Alt>\n                    <rdf:li xml:lang=\"x-default\">{}</rdf:li>\n                </rdf:Alt>\n            </dc:title>\n        </rdf:Description>\n    </rdf:RDF>\n</x:xmpmeta>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n    <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n        <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" xmlns:cdr=\"{METADATA_NS}\">\n            <dc:format>{PACKAGE_MEDIA_TYPE}</dc:format>\n            <cdr:CoreVersion>{}</cdr:CoreVersion>\n{}{info}        </rdf:Description>\n    </rdf:RDF>\n</x:xmpmeta>\n",
         u32::from(v.0) * 100,
-        xml_escape(&doc.title)
+        alt("dc:title", &doc.title)
     )
 }
 
@@ -1398,10 +1483,19 @@ const DOC_PALETTE_XML: &str = "<?xml version=\"1.0\"?>\r\n<palette guid=\"3f8e2a
 
 /// `color/color.xml` naming the document's CMYK profile, when it carries
 /// one (stored under `color/profiles/cmyk/`), before the colour model, as
-/// files with profiles have it.
+/// files with profiles have it. The colour model is the document's
+/// primary colour mode: an RGB document was written as a CMYK one, and
+/// a reader showed what it could not read as an object's own colour (the
+/// contents of a clip frame under the colour eyedropper) in CMYK (#3425).
 fn color_xml(doc: &Document) -> String {
+    let xml = match doc.metadata.primary_color_mode {
+        tracedraw_core::document::PrimaryColorMode::Rgb => {
+            COLOR_XML.replacen("<ColorModel>Cmyk<", "<ColorModel>Rgb<", 1)
+        }
+        tracedraw_core::document::PrimaryColorMode::Cmyk => COLOR_XML.to_string(),
+    };
     match &doc.cmyk_profile {
-        Some(p) => COLOR_XML.replacen(
+        Some(p) => xml.replacen(
             "<ColorContext>",
             &format!(
                 "<ColorContext><ColorProfile id=\"Cmyk\">{}</ColorProfile>",
@@ -1409,7 +1503,7 @@ fn color_xml(doc: &Document) -> String {
             ),
             1,
         ),
-        None => COLOR_XML.to_string(),
+        None => xml,
     }
 }
 
@@ -1703,11 +1797,18 @@ fn pref() -> Vec<u8> {
 fn fountain_type(kind: FountainKind) -> u8 {
     match kind {
         FountainKind::Linear => 1,
-        FountainKind::Radial => 2,
+        // Colour points are written as a radial gradient (`to_plain`).
+        FountainKind::Radial | FountainKind::Points => 2,
         FountainKind::Conical => 3,
         // A shaped gradient is written as a square one (`Fountain::to_plain`).
         FountainKind::Square | FountainKind::Shaped => 4,
     }
+}
+
+/// [`fild`] for the reader's tests: a fill record of version `v`.
+#[cfg(test)]
+pub(crate) fn fild_of_version(v: u16, id: u32, fill: &Fill) -> Vec<u8> {
+    fild(Ver(v), id, fill)
 }
 
 /// `fild`: a fill record. See `docs/cdr-format.md` for both layouts.
@@ -1954,13 +2055,150 @@ fn outl(v: Ver, id: u32, s: Option<&Stroke>) -> Vec<u8> {
 /// 9 program stops after the matrix: 56 and 80 bytes, what TraceDraw
 /// wrote until 2026-10-29).
 fn trfd(v: Ver, m: Affine) -> Vec<u8> {
-    let c = m.as_coeffs();
-    let mut rec = Buf::default();
+    trfd_of(&[trfd_matrix(v, m)])
+}
+
+/// A `trfd` of the entries `entries` in order (each from [`trfd_matrix`]
+/// or [`trfd_envelope`]): the length, the entry count, the start of the
+/// offsets table (16), 0xffff, the entries' offsets and the end.
+fn trfd_of(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut start = 16 + 4 * (entries.len() as u32 + 1);
+    let mut offsets = Vec::with_capacity(entries.len());
+    for e in entries {
+        offsets.push(start);
+        start += e.len() as u32;
+    }
+    let mut b = Buf::default();
+    b.u32(start).u32(entries.len() as u32).u32(16).u32(0xffff);
+    for o in offsets {
+        b.u32(o);
+    }
+    b.u32(start);
+    for e in entries {
+        b.bytes(e);
+    }
+    b.done()
+}
+
+/// The tag a `trfd` entry of `v` starts with, for a body of `len` bytes
+/// (the type and what follows it, without the 8 trailing zeros).
+fn trfd_tag(v: Ver, rec: &mut Buf, len: u32) {
     if v.0 >= 18 {
-        rec.u32(TRFD_SINCE_18).u32(56);
+        rec.u32(TRFD_SINCE_18).u32(len);
     } else if v.tagged() {
         rec.u32(SINCE_13).u32(0);
     }
+}
+
+/// An envelope written as files hold one on an object (#2432): the
+/// object's own record stays as it is, its `trfd` holds the envelope
+/// after the matrix that places it and an `envd` after the `trfd` holds
+/// the frame. In page space here; [`trfd_envelope`] and [`envd`] take it
+/// to the file's.
+#[derive(Debug, Clone)]
+struct NativeEnvelope {
+    /// The box the envelope maps from (the box of the letters).
+    rect: Rect,
+    frame: tracedraw_core::envelope::Frame,
+}
+
+/// The `envd` outline of `frame` (already in file space, `m` applied):
+/// the nodes run clockwise from the bottom-left corner up the left side,
+/// every segment a cubic (node, two handles), the last node back on the
+/// first; with the point index of each corner (bottom-left, top-left,
+/// top-right, bottom-right).
+fn envelope_outline(frame: &tracedraw_core::envelope::Frame) -> (Vec<Point>, Vec<u8>, [u32; 4]) {
+    let k = frame.nodes.len();
+    let [bl, br, tr, tl] = frame.corners;
+    // The frame runs the other way round, from its bottom-left corner
+    // `bl`: file node i is frame node bl - i, and the segment from it
+    // runs back along the frame's segment from node bl - i - 1.
+    let at = |i: usize| (bl + k - i % k) % k;
+    let mut pts = vec![frame.nodes[at(0)]];
+    let mut types = vec![0x0c];
+    for i in 0..k {
+        let [h1, h2] = frame.handles[at(i + 1)];
+        pts.extend([h2, h1, frame.nodes[at(i + 1)]]);
+        types.extend([
+            0xd0,
+            0xd0,
+            if i + 1 == k {
+                0x88
+            } else if frame.is_corner(at(i + 1)) {
+                0x84
+            } else {
+                0x94
+            },
+        ]);
+    }
+    let point = |c: usize| ((bl + k - c) % k * 3) as u32;
+    (pts, types, [point(bl), point(tl), point(tr), point(br)])
+}
+
+/// The `trfd` entry (type 1) of envelope number `serial` (from 1) in the
+/// file, `rect` and the outline's corners from [`envelope_outline`] in
+/// file space: as the version 27 files of #1668 hold them, 8 bytes that
+/// differ from file to file (written from the outline here) and 6 zero
+/// bytes, the box (left, top, right, bottom), the corners' point
+/// indexes, the number, 0, the point count and three numbers that rise
+/// through the file.
+fn trfd_envelope(v: Ver, serial: u32, rect: Rect, corners: [u32; 4], points: &[Point]) -> Vec<u8> {
+    let mut rec = Buf::default();
+    trfd_tag(v, &mut rec, 72);
+    rec.u16(1);
+    let mut h: u32 = 0x811c_9dc5;
+    for p in points {
+        for b in units(p.x)
+            .to_le_bytes()
+            .into_iter()
+            .chain(units(p.y).to_le_bytes())
+        {
+            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
+    }
+    rec.u32(h).u16((h >> 7) as u16).u16(2).zeros(6);
+    rec.i32(units(rect.x0))
+        .i32(units(rect.y1))
+        .i32(units(rect.x1))
+        .i32(units(rect.y0));
+    for c in corners {
+        rec.u32(c);
+    }
+    let id = 4 + 3 * serial;
+    rec.u32(serial)
+        .u32(0)
+        .u32(points.len() as u32)
+        .u32(id)
+        .u32(id + 1)
+        .u32(id + 2);
+    rec.zeros(8);
+    rec.done()
+}
+
+/// The `envd` record of an outline from [`envelope_outline`] in file
+/// space: a header like a `loda`'s (its length, 2 arguments, the offsets
+/// table at 60, the types table at 72) with the point count at byte 16,
+/// the node types (argument type 30), then the points (type 40).
+fn envd(points: &[Point], types: &[u8]) -> Vec<u8> {
+    let n = points.len() as u32;
+    let types_at = 80u32;
+    let points_at = types_at + n;
+    let end = points_at + 8 * n;
+    let mut b = Buf::default();
+    b.u32(end).u32(2).u32(60).u32(72).u32(n).zeros(40);
+    b.u32(types_at).u32(points_at).u32(end).u32(30).u32(40);
+    b.bytes(types);
+    for p in points {
+        b.i32(units(p.x)).i32(units(p.y));
+    }
+    b.done()
+}
+
+/// A `trfd` matrix entry (type 8).
+fn trfd_matrix(v: Ver, m: Affine) -> Vec<u8> {
+    let c = m.as_coeffs();
+    let mut rec = Buf::default();
+    trfd_tag(v, &mut rec, 56);
     rec.u16(8).zeros(6);
     for x in [
         c[0],
@@ -1973,18 +2211,7 @@ fn trfd(v: Ver, m: Affine) -> Vec<u8> {
         rec.f64(if x.is_finite() { x } else { 0.0 });
     }
     rec.zeros(if v.tagged() { 8 } else { 104 });
-    let rec = rec.done();
-    let start = 24u32;
-    let end = start + rec.len() as u32;
-    let mut b = Buf::default();
-    b.u32(end)
-        .u32(1)
-        .u32(16)
-        .u32(0xffff)
-        .u32(start)
-        .u32(end)
-        .bytes(&rec);
-    b.done()
+    rec.done()
 }
 
 /// `txtj`: the line breaking tables that follow every `txsm` from version
@@ -2761,7 +2988,7 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     let name = |t: &mut Buf, s: &str| {
         let s = if v.redirects() { "" } else { s };
         if v.unicode() {
-            t.u32(s.chars().count() as u32).bytes(&utf16(s));
+            t.u32(s.encode_utf16().count() as u32).bytes(&utf16(s));
         } else {
             let b = cp1252(s).unwrap_or_else(|| s.bytes().filter(|c| c.is_ascii()).collect());
             t.u32(b.len() as u32 + 1).bytes(&b).u8(0);
@@ -2797,6 +3024,114 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     t.done()
 }
 
+/// The ink bytes (C, M, Y, K for each pixel, rows from the top) a CMYK
+/// picture is written with: the inks it was read with when they still
+/// fit its pixels (`Shape::picture_inks`, #1659), else its pixels taken to
+/// CMYK through the colour engine (the drawing's profiles, or the press
+/// model), as Convert Colors took them (#3699).
+fn cmyk_inks(s: &Shape, png: &[u8]) -> Option<Vec<u8>> {
+    use tracedraw_core::picture_inks::PictureInk;
+    let pm = tiny_skia::Pixmap::decode_png(png).ok()?;
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    let n = w * h;
+    let kept = s
+        .picture_inks
+        .as_ref()
+        .filter(|i| i.fits(png) && i.inks == (0..4).map(PictureInk::Process).collect::<Vec<_>>());
+    // The planes are one grey picture, the four one under the other.
+    if let Some(planes) = kept.and_then(|i| tiny_skia::Pixmap::decode_png(&i.png).ok()) {
+        if planes.width() as usize == w && planes.height() as usize == h * 4 {
+            let g = planes.pixels();
+            let mut out = vec![0u8; n * 4];
+            for (at, px) in out.chunks_exact_mut(4).enumerate() {
+                for (ch, v) in px.iter_mut().enumerate() {
+                    *v = g.get(ch * n + at).map(|p| p.red()).unwrap_or(0);
+                }
+            }
+            return Some(out);
+        }
+    }
+    let grid = cmyk_grid();
+    let mut out = Vec::with_capacity(n * 4);
+    for p in pm.pixels() {
+        let p = p.demultiply();
+        out.extend_from_slice(&grid.ink([p.red(), p.green(), p.blue()]));
+    }
+    Some(out)
+}
+
+/// Grid points per channel of [`CmykGrid`].
+const CMYK_GRID: usize = 17;
+
+/// RGB to CMYK through the colour engine, sampled on a grid of
+/// `CMYK_GRID` points per channel and read by trilinear interpolation, so
+/// a large photo takes milliseconds.
+struct CmykGrid(Vec<[f32; 4]>);
+
+fn cmyk_grid() -> CmykGrid {
+    let n = CMYK_GRID;
+    let step = 255.0 / (n - 1) as f32;
+    let mut g = Vec::with_capacity(n * n * n);
+    for r in 0..n {
+        for gr in 0..n {
+            for b in 0..n {
+                let c = Color::rgb8(
+                    (r as f32 * step).round() as u8,
+                    (gr as f32 * step).round() as u8,
+                    (b as f32 * step).round() as u8,
+                )
+                .convert_to("CMYK");
+                g.push(match c {
+                    Color::Cmyk { c, m, y, k } => [c, m, y, k],
+                    _ => [0.0, 0.0, 0.0, 1.0],
+                });
+            }
+        }
+    }
+    CmykGrid(g)
+}
+
+impl CmykGrid {
+    /// The ink bytes of an RGB pixel, 0 for no ink and 255 for full.
+    fn ink(&self, rgb: [u8; 3]) -> [u8; 4] {
+        let n = CMYK_GRID;
+        let step = 255.0 / (n - 1) as f32;
+        let pos = |v: u8| {
+            let x = v as f32 / step;
+            let i = (x.floor() as usize).min(n - 2);
+            (i, x - i as f32)
+        };
+        let (ri, rf) = pos(rgb[0]);
+        let (gi, gf) = pos(rgb[1]);
+        let (bi, bf) = pos(rgb[2]);
+        let at = |r: usize, g: usize, b: usize| {
+            self.0.get((r * n + g) * n + b).copied().unwrap_or([0.0; 4])
+        };
+        let mut out = [0u8; 4];
+        for (ch, o) in out.iter_mut().enumerate() {
+            let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let c = |r, g, b| at(r, g, b)[ch];
+            let x00 = lerp(c(ri, gi, bi), c(ri + 1, gi, bi), rf);
+            let x10 = lerp(c(ri, gi + 1, bi), c(ri + 1, gi + 1, bi), rf);
+            let x01 = lerp(c(ri, gi, bi + 1), c(ri + 1, gi, bi + 1), rf);
+            let x11 = lerp(c(ri, gi + 1, bi + 1), c(ri + 1, gi + 1, bi + 1), rf);
+            let v = lerp(lerp(x00, x10, gf), lerp(x01, x11, gf), bf);
+            *o = (v * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    }
+}
+
+/// A picture written as a `bmp ` record: its bytes, the box size in mm
+/// (as bits) it was written at, and the record's id and pixel size.
+struct WrittenImage {
+    png: SharedBytes,
+    size_mm: (u64, u64),
+    /// Written as a CMYK image (colour model 3).
+    cmyk: bool,
+    record: (u32, u32, u32),
+}
+
 /// `bmp `: a 24-bit image: id, a file-like header ("UI" block size, the
 /// "RI" block with its size and pixel offset), colour model 1, size,
 /// bits, row stride, pixel bytes, resolution, then rows bottom-up in
@@ -2806,13 +3141,30 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
 /// 8 bits, stride, bytes, 64 at 62) and one byte per pixel, 255 opaque,
 /// rows bottom-up padded to 4 bytes.
 /// Returns the record and the image's width and height in pixels.
+#[cfg(test)]
 pub(crate) fn bmp_record(id: u32, png: &[u8], size_mm: (f64, f64)) -> Option<(Vec<u8>, u32, u32)> {
+    bmp_record_with(id, png, size_mm, None)
+}
+
+/// [`bmp_record`], or with `inks` (C, M, Y and K bytes for each pixel,
+/// rows from the top, 0 for no ink) a CMYK image: colour model 3, 32
+/// bits, the four ink bytes of each pixel in that order, as the reading
+/// table has the CMYK images of files (#3699). The transparency block is
+/// the same.
+pub(crate) fn bmp_record_with(
+    id: u32,
+    png: &[u8],
+    size_mm: (f64, f64),
+    inks: Option<&[u8]>,
+) -> Option<(Vec<u8>, u32, u32)> {
     let pm = tiny_skia::Pixmap::decode_png(png).ok()?;
     let (w, h) = (pm.width(), pm.height());
     if w == 0 || h == 0 {
         return None;
     }
-    let stride = (w as usize * 24).div_ceil(32) * 4;
+    let inks = inks.filter(|i| i.len() == w as usize * h as usize * 4);
+    let (model, bpp) = if inks.is_some() { (3, 32) } else { (1, 24) };
+    let stride = (w as usize * bpp as usize).div_ceil(32) * 4;
     let mut pixels = vec![0u8; stride * h as usize];
     let src = pm.pixels();
     let mask_stride = (w as usize).div_ceil(4) * 4;
@@ -2835,8 +3187,21 @@ pub(crate) fn bmp_record(id: u32, png: &[u8], size_mm: (f64, f64)) -> Option<(Ve
             if let Some(m) = mask.get_mut(mask_at + x) {
                 *m = p.alpha();
             }
-            if let Some(px) = pixels.get_mut(at + x * 3..at + x * 3 + 3) {
-                px.copy_from_slice(&[p.blue(), p.green(), p.red()]);
+            match inks {
+                Some(ink) => {
+                    let from = (row * w as usize + x) * 4;
+                    if let (Some(px), Some(i)) = (
+                        pixels.get_mut(at + x * 4..at + x * 4 + 4),
+                        ink.get(from..from + 4),
+                    ) {
+                        px.copy_from_slice(i);
+                    }
+                }
+                None => {
+                    if let Some(px) = pixels.get_mut(at + x * 3..at + x * 3 + 3) {
+                        px.copy_from_slice(&[p.blue(), p.green(), p.red()]);
+                    }
+                }
             }
         }
     }
@@ -2868,12 +3233,12 @@ pub(crate) fn bmp_record(id: u32, png: &[u8], size_mm: (f64, f64)) -> Option<(Ve
         .u32((image_len - 40) as u32)
         .u32(0)
         .u32((image_len - pixels.len() - 40) as u32);
-    b.u32(1)
+    b.u32(model)
         .u32(1)
         .u32(w)
         .u32(h)
         .u32(1)
-        .u32(24)
+        .u32(bpp)
         .u32(stride as u32)
         .u32(pixels.len() as u32);
     b.u32(0)
@@ -3011,10 +3376,16 @@ fn curve_coords_typed(
             PathEl::LineTo(p) => {
                 // A line of no length (a file of an earlier version read
                 // back: a curve to the start, then the closing line) is
-                // left out.
-                let q = (units(p.x), units(p.y));
+                // left out. A subpath that is only such a line (the
+                // extension lines of a dimension, as files have them)
+                // keeps a line of one unit instead: left out, the object
+                // was lost on saving.
+                let mut q = (units(p.x), units(p.y));
                 if pts.len() > last_start && pts.last() == Some(&q) {
-                    continue;
+                    if pts.len() > last_start + 1 {
+                        continue;
+                    }
+                    q.0 = q.0.saturating_add(1);
                 }
                 pts.push(q);
                 types.push(0x40 | node_bits(i));
@@ -3169,12 +3540,29 @@ fn graded_transparency_json(g: (&tracedraw_core::Fountain, u8)) -> Option<String
         _ => 1,
     };
     let scale = 1.0 - 2.0 * f.edge_pad.clamp(0.0, 0.49);
+    let (mut sx, mut sy, mut offset) = (scale, scale, f.offset);
+    // A radial run's scales are its radius in half sizes of the object
+    // (#2735): our own run reaches the box's corners, half its diagonal
+    // (exact for a square box), unless its nodes place it.
+    if f.kind == FountainKind::Radial {
+        match f.handles {
+            Some(h) => {
+                sx = (h.end - h.start).hypot();
+                sy = (h.skew - h.start).hypot();
+                offset = h.start;
+            }
+            None => {
+                sx = scale * std::f64::consts::SQRT_2;
+                sy = sx;
+            }
+        }
+    }
     let nil = "00000000-0000-0000-0000-000000000000";
     Some(format!(
-        r#"{{"mode":"0","fill":{{"type":"2","fountainType":"{kind}","angle":"{}","xCenterOffset":"{}","yCenterOffset":"{}","xScale":"{scale}","yScale":"{scale}","primaryColor":"GRAY255,USER,{},100,{nil}","secondaryColor":"GRAY255,USER,{},100,{nil}","primaryAlpha":"255","secondaryAlpha":"255","spreadMethod":"0","numSteps":"0","mergeMode":"0"}},"appliesTo":"{}","startTransparency":"0","endTransparency":"1"}}"#,
+        r#"{{"mode":"0","fill":{{"type":"2","fountainType":"{kind}","angle":"{}","xCenterOffset":"{}","yCenterOffset":"{}","xScale":"{sx}","yScale":"{sy}","primaryColor":"GRAY255,USER,{},100,{nil}","secondaryColor":"GRAY255,USER,{},100,{nil}","primaryAlpha":"255","secondaryAlpha":"255","spreadMethod":"0","numSteps":"0","mergeMode":"0"}},"appliesTo":"{}","startTransparency":"0","endTransparency":"1"}}"#,
         f.angle,
-        f.offset.x * 100.0,
-        f.offset.y * 100.0,
+        offset.x * 100.0,
+        offset.y * 100.0,
         grey(&first.color),
         grey(&last.color),
         target.min(2),
@@ -3306,7 +3694,7 @@ fn run_style_json(v: Ver, sp: &TextSpan, fill: Option<&Fill>, tech: &fonts::Face
     format!(
         r#"{{"character":{{{}"angle":"0","outline":{},"RTL":{},"latin":{},"h_shift":"0","v_shift":"0","farEast":{}}}}}"#,
         fill,
-        character_outline_json(v),
+        character_outline_json(v, sp.outline.as_ref()),
         font_json(v, Some(sp), 178, tech),
         font_json(v, Some(sp), 0, tech),
         font_json(v, Some(sp), 128, tech)
@@ -3321,15 +3709,45 @@ const BLACK_SPEC: &str = "CMYK,USER,0,0,0,100,100,00000000-0000-0000-0000-000000
 /// every text of the files of versions 19 and 22 to 27 the program's
 /// recent releases save holds it (#1698; its 2019 release leaves it out
 /// up to 21).
-fn character_outline_json(v: Ver) -> String {
+///
+/// A run with an outline of its own (`outline`, #4055) writes its
+/// width, colour, joins, ends, mitre limit and whether it is drawn
+/// behind the fill; one without writes width 0, which leaves the
+/// object's outline on its characters.
+fn character_outline_json(v: Ver, outline: Option<&Stroke>) -> String {
+    use tracedraw_core::{LineCap, LineJoin};
     let screen = "0,0,45000000,60,0";
     let variable = if v.0 >= 19 {
         r#""variableAttributes":"0|0","#
     } else {
         ""
     };
+    let own = outline.filter(|s| s.width.is_finite() && s.width > 0.0);
+    let flag = |on: bool| if on { "1" } else { "0" };
+    // Where the outline lies on the letters (#4356).
+    let place = own.map_or(0, |s| crate::text::outline_position_code(s.position));
+    let (color, width, behind, scale, caps, join, mitre) = match own {
+        Some(s) => (
+            colour_spec(s.color),
+            units(s.width).max(1),
+            flag(s.behind_fill),
+            flag(s.scale_with_object),
+            match s.cap {
+                LineCap::Butt => 0,
+                LineCap::Round => 1,
+                LineCap::Square => 2,
+            },
+            match s.join {
+                LineJoin::Miter => 0,
+                LineJoin::Round => 1,
+                LineJoin::Bevel => 2,
+            },
+            Stroke::miter_angle_from_ratio(s.miter_ratio()).to_string(),
+        ),
+        None => (BLACK_SPEC.to_string(), 0, "0", "0", 0, 0, "5".to_string()),
+    };
     format!(
-        r#"{{"overprint":"0","angle":"0","aspect":"100","dashDotSpec":"0","behindFill":"0","miterLimit":"5","justification":"0","dashAdjust":"0","rightArrow":"|0","screenSpec":"{screen}","overlapArrow":"0","shareArrow":"0","dotLength":"0","scaleWithObject":"0","matrix":"1,0,0,0,1,0","color":"{BLACK_SPEC}","leftArrow":"|0","projectMatrix":"1,0,0,0,1,0","leftArrowAttributes":"0|0|0|0|0|0|0","endCaps":"0","rightArrowAttributes":"0|0|0|0|0|0|0","joinType":"0",{variable}"width":"0"}}"#
+        r#"{{"overprint":"0","angle":"0","aspect":"100","dashDotSpec":"0","behindFill":"{behind}","miterLimit":"{mitre}","justification":"{place}","dashAdjust":"0","rightArrow":"|0","screenSpec":"{screen}","overlapArrow":"0","shareArrow":"0","dotLength":"0","scaleWithObject":"{scale}","matrix":"1,0,0,0,1,0","color":"{color}","leftArrow":"|0","projectMatrix":"1,0,0,0,1,0","leftArrowAttributes":"0|0|0|0|0|0|0","endCaps":"{caps}","rightArrowAttributes":"0|0|0|0|0|0|0","joinType":"{join}",{variable}"width":"{width}"}}"#
     )
 }
 
@@ -3508,7 +3926,7 @@ fn full_text_style(
         ),
         tabs = tabs,
         fill = fill_json(&colour),
-        outline = character_outline_json(v),
+        outline = character_outline_json(v, sp.and_then(|s| s.outline.as_ref())),
         rtl = font_json(v, sp, 178, tech),
         latin = font_json(v, sp, 0, tech),
         far = font_json(v, sp, 128, tech),
@@ -3608,7 +4026,9 @@ fn frame_record_7(n: u16, f: Size) -> Vec<u8> {
 
 /// The settings of a paragraph frame (version 16+ `txsm` frame record):
 /// the columns, each one's width and the gap after it (the last one's 0,
-/// one column as wide as the frame in the files seen), equal columns,
+/// one column as wide as the frame in the files seen; columns apart by a
+/// bar, `"556846,127000|556846,0"`, as a version 27 file of two columns
+/// lists them, #3506), equal columns,
 /// left to right, the text from the top (`v_justify` 0, the one value
 /// seen; `writes_frame` lets other vertical placings go out as lines).
 fn frame_json(f: Size, para: &tracedraw_core::ParagraphStyle) -> String {
@@ -3623,7 +4043,7 @@ fn frame_json(f: Size, para: &tracedraw_core::ParagraphStyle) -> String {
         .collect();
     format!(
         r#"{{"frame":{{"columns":"{}","equalWidthColumns":"1","rtlColumns":"0","v_justify":"0"}}}}"#,
-        columns.join(",")
+        columns.join("|")
     )
 }
 
@@ -3690,6 +4110,10 @@ struct Writer<'a> {
     /// Bitmap pattern fills already written, matched by their picture's
     /// content (the pointer first, then the bytes) and size.
     bitmap_fills: Vec<(SharedBytes, u32, u32, u64, u32)>,
+    /// Images already written as `bmp ` records, matched the same way
+    /// (picture, then the box size in mm as bits): the id and pixel size.
+    /// The same picture placed many times is stored once (#2923).
+    bitmap_images: Vec<WrittenImage>,
     /// Static ids (`usdn`), object ids (argument 100), next fill, outline
     /// and bitmap ids.
     next_usdn: u32,
@@ -3723,7 +4147,12 @@ struct Writer<'a> {
     /// How deep inside [`Self::drawn_as`] the writer is: what an object
     /// with effects is drawn as is kept by that object's entry.
     drawing_effects: usize,
+    /// The envelope the next text [`Self::place`] writes holds as the
+    /// files' own (#2432), and how many such envelopes were written.
+    native_envelope: Option<NativeEnvelope>,
+    envelopes: u32,
     shadow_pictures: HashMap<tracedraw_core::ShapeId, &'a ShadowPicture>,
+    painted_bitmaps: Option<&'a HashMap<tracedraw_core::ShapeId, SharedBytes>>,
     /// Clip containers (#1222): the groups of the document's `LIST clpt`
     /// holding the contents of the clip frames written; the number the
     /// container being written names (taken by [`Self::place`]); how
@@ -3732,6 +4161,14 @@ struct Writer<'a> {
     clip_groups: Vec<Node>,
     clip_container: Option<u32>,
     clip_depth: usize,
+    /// Live symbols (version 14 on, #3250): the definitions written, the
+    /// groups of the document's `LIST sytr`; each symbol's number (its
+    /// group's `spnd`) and the box its definition covers, by its index in
+    /// the document's symbols; the symbols being written (one that draws
+    /// itself goes out drawn).
+    symbol_groups: Vec<Node>,
+    symbol_numbers: HashMap<usize, (u32, Rect)>,
+    symbols_writing: Vec<usize>,
     /// The faces the text uses, with their font files (see
     /// [`Previews::fonts`]), and what [`fonts::split_family`] said for
     /// each family named with a weight.
@@ -3772,7 +4209,7 @@ struct Writer<'a> {
 /// a real version 9 file, two version 13 files of other releases and the
 /// version 7 to 13 saves of the program that reads them all list the same
 /// layers in the same order on both).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LayerSlot {
     name: String,
     nth: usize,
@@ -3796,9 +4233,11 @@ fn slots_of(page: &tracedraw_core::document::Page) -> Vec<LayerSlot> {
         .collect()
 }
 
-/// The slots of every page of the document in one order: the first page's
-/// front to back, then those later pages add.
+/// The slots of every page in a shared front-to-back order. The order
+/// respects each page's own layers, including layers present on only
+/// some pages. Unconstrained slots retain their first-seen order.
 fn layer_slots(doc: &Document) -> Vec<LayerSlot> {
+    use std::collections::HashSet;
     let mut slots: Vec<LayerSlot> = Vec::new();
     for page in &doc.pages {
         for slot in slots_of(page) {
@@ -3807,7 +4246,35 @@ fn layer_slots(doc: &Document) -> Vec<LayerSlot> {
             }
         }
     }
-    slots
+    let mut pending: Vec<(LayerSlot, HashSet<LayerSlot>)> = slots
+        .iter()
+        .cloned()
+        .map(|slot| (slot, HashSet::new()))
+        .collect();
+    for page in &doc.pages {
+        let page_slots = slots_of(page);
+        for pair in page_slots.windows(2) {
+            let [before, after] = pair else {
+                continue;
+            };
+            if let Some((_, earlier)) = pending.iter_mut().find(|(slot, _)| slot == after) {
+                earlier.insert(before.clone());
+            }
+        }
+    }
+    let mut ordered = Vec::with_capacity(slots.len());
+    while !pending.is_empty() {
+        let Some(next) = pending.iter().position(|(_, earlier)| earlier.is_empty()) else {
+            log::warn!("legacy layer orders conflict. Keeping the first-page order");
+            return slots;
+        };
+        let (slot, _) = pending.remove(next);
+        for (_, earlier) in &mut pending {
+            earlier.remove(&slot);
+        }
+        ordered.push(slot);
+    }
+    ordered
 }
 
 /// The master page's layers, in the order of `Writer::master_guids`.
@@ -3869,16 +4336,21 @@ impl<'a> Writer<'a> {
             static_ids: HashMap::new(),
             effects: Vec::new(),
             shadow_pictures: HashMap::new(),
+            painted_bitmaps: None,
             blends: Vec::new(),
             clip_groups: Vec::new(),
             clip_container: None,
             clip_depth: 0,
+            symbol_groups: Vec::new(),
+            symbol_numbers: HashMap::new(),
+            symbols_writing: Vec::new(),
             next_object: 1,
             graded: std::collections::HashMap::new(),
             next_fill: 1,
             next_outline: 1,
             next_bitmap: 1,
             bitmap_fills: Vec::new(),
+            bitmap_images: Vec::new(),
             next_spnd: 1,
             text_formats: Vec::new(),
             guid_seed: seed,
@@ -3891,6 +4363,8 @@ impl<'a> Writer<'a> {
             split_families: HashMap::new(),
             drawn_styles: HashMap::new(),
             drawing_effects: 0,
+            native_envelope: None,
+            envelopes: 0,
             tech: fonts::FaceTech::new(),
             run_faces: Vec::new(),
             layer_slots: Vec::new(),
@@ -4041,13 +4515,41 @@ impl<'a> Writer<'a> {
         id
     }
 
-    /// A new `bmp ` record for `png`: its id and the image's size in
-    /// pixels.
-    fn bitmap_id(&mut self, png: &[u8], size_mm: (f64, f64)) -> Option<(u32, u32, u32)> {
+    /// The `bmp ` record for `png`: its id and the image's size in
+    /// pixels. A picture already written at the same box size reuses its
+    /// record, as files of the program that reads them share one image
+    /// among its copies; writing it once per object made a 17 MB file
+    /// with repeated pictures hundreds of MB (#2923).
+    ///
+    /// A CMYK picture (`Shape::cmyk_bitmap`) is written as a CMYK image
+    /// with its inks (`cmyk_inks`), so it opens as CMYK; it went out as
+    /// RGB pixels and opened as RGB (#3699).
+    fn bitmap_id(
+        &mut self,
+        s: &Shape,
+        png: &SharedBytes,
+        size_mm: (f64, f64),
+    ) -> Option<(u32, u32, u32)> {
+        let key = (size_mm.0.to_bits(), size_mm.1.to_bits());
+        let cmyk = s.cmyk_bitmap;
+        if let Some(found) = self
+            .bitmap_images
+            .iter()
+            .find(|b| b.size_mm == key && b.cmyk == cmyk && b.png == *png)
+        {
+            return Some(found.record);
+        }
         let id = self.next_bitmap;
-        let (rec, w, h) = bmp_record(id, png, size_mm)?;
+        let inks = if cmyk { cmyk_inks(s, png) } else { None };
+        let (rec, w, h) = bmp_record_with(id, png, size_mm, inks.as_deref())?;
         self.next_bitmap += 1;
         self.bitmaps.push(rec);
+        self.bitmap_images.push(WrittenImage {
+            png: png.clone(),
+            size_mm: key,
+            cmyk,
+            record: (id, w, h),
+        });
         Some((id, w, h))
     }
 
@@ -4084,7 +4586,11 @@ impl<'a> Writer<'a> {
             .find(|l| on_master_desktop(l) && !l.shapes.is_empty())
             .map(|l| l.name.clone());
         // Pages first: they fill the tables.
-        self.layer_slots = layer_slots(doc);
+        self.layer_slots = if self.v.zip() {
+            Vec::new()
+        } else {
+            layer_slots(doc)
+        };
         let mut pages = Vec::new();
         let mut content: Option<Rect> = None;
         for (index, page) in doc.pages.iter().enumerate() {
@@ -4223,6 +4729,21 @@ impl<'a> Writer<'a> {
         // a version 27 file has them.
         if !self.clip_groups.is_empty() {
             docl.push(list(b"clpt", std::mem::take(&mut self.clip_groups)));
+        }
+        // The symbols' definitions and the table naming each symbol's
+        // group (#3250): entries of a zero, the symbol's number and its
+        // group's `spnd` (the same number here), as the reader takes them.
+        if !self.symbol_groups.is_empty() {
+            docl.push(list(b"sytr", std::mem::take(&mut self.symbol_groups)));
+            let mut numbers: Vec<u32> = self.symbol_numbers.values().map(|(n, _)| *n).collect();
+            numbers.sort_unstable();
+            let mut table = Vec::with_capacity(numbers.len() * 12);
+            for n in numbers {
+                table.extend_from_slice(&0u32.to_le_bytes());
+                table.extend_from_slice(&n.to_le_bytes());
+                table.extend_from_slice(&n.to_le_bytes());
+            }
+            docl.push(chunk(b"sblk", table));
         }
         if !v.zip() {
             // RIFF files (before version 14) end the document tables
@@ -4529,8 +5050,22 @@ impl<'a> Writer<'a> {
         if v.zip() {
             // Front to back, as files list them.
             for layer in page.layers.iter().rev() {
-                let objects = self.layer_objects(layer, centre, &mut content);
-                layers.push(self.layer(PLAIN_LAYER_FLAGS, LAYER_PLAIN, &layer.name, objects));
+                // From version 16 a layer's state is a flag, as the
+                // files' own layers carry it (#2850): a hidden layer
+                // keeps its objects. Before, it goes out empty.
+                let (flags, objects) = if v.style_strings() {
+                    let objects = self.objects(&layer.shapes, centre, 0);
+                    if let (true, Some(b)) = (layer.visible, objects.bounds) {
+                        content = Some(content.map_or(b, |c| c.union(b)));
+                    }
+                    (layer_state_flags(layer), objects.nodes)
+                } else {
+                    (
+                        PLAIN_LAYER_FLAGS,
+                        self.layer_objects(layer, centre, &mut content),
+                    )
+                };
+                layers.push(self.layer(flags, LAYER_PLAIN, &layer.name, objects));
             }
         } else {
             let slots = std::mem::take(&mut self.layer_slots);
@@ -4721,6 +5256,15 @@ impl<'a> Writer<'a> {
         // The frame's effects would make it several objects; the first
         // would take the container's arguments.
         f.effects.clear();
+        // The clip frame's transparency is the container's: a frame is
+        // drawn at the clip frame's opacity, its own ignored, so the
+        // container takes that (and a graded transparency kept for it).
+        // The frame's own was written, so a transparent picture in a
+        // frame was saved opaque (#2513).
+        f.opacity = s.opacity;
+        if let Some(g) = self.graded.get(&s.id).cloned() {
+            self.graded.insert(f.id, g);
+        }
         if f.name.is_none() {
             f.name = s.name.clone();
         }
@@ -4751,10 +5295,29 @@ impl<'a> Writer<'a> {
         body.extend(inner.nodes);
         self.clip_groups.push(list(b"grp ", body));
         self.clip_container = Some(number);
+        let usdn_before = self.next_usdn;
+        let kept_before = self.effects.len();
         let placed = self.object(&f, centre, depth);
         if self.clip_container.take().is_some() {
             // The frame became no object: the group would name nothing.
             self.clip_groups.pop();
+        } else if self.v.zip()
+            && self.drawing_effects == 0
+            && self.clip_depth == 0
+            && placed.nodes.len() == 1
+            && self.next_usdn > usdn_before
+            && crate::kept_effects::clip_contents_kept(contents)
+        {
+            // The contents carry no static id, so the package's member
+            // keeps the clip frame whole by the frame's (#3804); it holds
+            // what the frame itself kept.
+            self.effects.truncate(kept_before);
+            self.effects.push(crate::kept_effects::Written {
+                objects: vec![self.next_usdn - 1],
+                main: 0,
+                bounds: s.bounds(),
+                source: s.clone(),
+            });
         }
         placed
     }
@@ -4947,6 +5510,85 @@ impl<'a> Writer<'a> {
         Placed { nodes, bounds }
     }
 
+    /// The number of symbol `index` (#3250), its definition written
+    /// into the document's `LIST sytr` the first time: a group numbered
+    /// by its `spnd`, the symbol's name in argument 19201 (a UTF-16 name
+    /// at byte 548, as the reader takes it), the definition's objects at
+    /// their own place. `None` when the symbol is missing, draws nothing
+    /// or draws itself; the instance then goes out drawn.
+    fn symbol_number(&mut self, index: usize, centre: Point, depth: usize) -> Option<(u32, Rect)> {
+        if let Some(found) = self.symbol_numbers.get(&index) {
+            return Some(*found);
+        }
+        if self.symbols_writing.contains(&index) {
+            return None;
+        }
+        let symbol = self.symbols.get(index)?;
+        let (shape, name) = (symbol.shape.clone(), symbol.name.clone());
+        self.symbols_writing.push(index);
+        let inner = self.objects(std::slice::from_ref(&shape), centre, depth + 1);
+        self.symbols_writing.pop();
+        let b = inner.bounds?;
+        let number = self.next_spnd;
+        self.next_spnd += 1;
+        let mut record = vec![0u8; 548];
+        for u in name.encode_utf16().take(255).chain([0]) {
+            record.extend_from_slice(&u.to_le_bytes());
+        }
+        // 1580 bytes, as the definitions of the version 15 file seen.
+        record.resize(record.len().max(1580), 0);
+        let mut body = vec![chunk(b"spnd", number.to_le_bytes().to_vec())];
+        body.extend(self.head([0, 0, 0, 0x10], b, 0.0, centre));
+        body.push(list(
+            b"lgob",
+            vec![chunk(
+                b"loda",
+                loda(0, vec![(ARG_PROPS, vec![0; 4]), (ARG_SYMBOL, record)]),
+            )],
+        ));
+        body.extend(inner.nodes);
+        self.symbol_groups.push(list(b"grp ", body));
+        self.symbol_numbers.insert(index, (number, b));
+        Some((number, b))
+    }
+
+    /// A live symbol instance (version 14 on, #3250): a `LIST symb`
+    /// naming its symbol's number, its `trfd` placing the definition as
+    /// the instance's transform does (about the page centre, the file's
+    /// origin), its name as a group's.
+    fn symbol_instance(
+        &mut self,
+        s: &Shape,
+        index: usize,
+        centre: Point,
+        depth: usize,
+    ) -> Option<Placed> {
+        let (number, def_box) = self.symbol_number(index, centre, depth)?;
+        let to_file = Affine::translate(-centre.to_vec2());
+        let own = to_file * s.transform * to_file.inverse();
+        let b = s.transform.transform_rect_bbox(def_box);
+        let id = self.next_object;
+        self.next_object += 1;
+        let mut args = vec![(ARG_ID, id.to_le_bytes().to_vec()), (ARG_PROPS, vec![0; 4])];
+        if let Some(n) = s.name.as_deref().filter(|n| !n.is_empty()) {
+            args.push((ARG_NAME, name_bytes(self.v, n)));
+        }
+        let mut body = vec![chunk(b"spnd", number.to_le_bytes().to_vec())];
+        // The flags of the instances of the version 15 file seen.
+        body.extend(self.head([0, 0, 8, 0x20], b, 0.0, centre));
+        body.push(list(
+            b"lgob",
+            vec![
+                chunk(b"loda", loda(0, args)),
+                list(b"trfl", vec![chunk(b"trfd", trfd(self.v, own))]),
+            ],
+        ));
+        Some(Placed {
+            nodes: vec![list(b"symb", body)],
+            bounds: Some(b),
+        })
+    }
+
     /// A group list of `children`, named `name` (argument 1000 of its
     /// `loda`, as files name groups).
     fn group(
@@ -5000,14 +5642,15 @@ impl<'a> Writer<'a> {
     /// A bitmap object: image rectangle, image id and crop path (the whole
     /// rectangle, or `crop` in the bitmap's local space).
     ///
-    /// From version 14 the record is laid out as the files of every
-    /// version seen (14, 18, 19 and 27) hold their bitmaps: the image's box starts
-    /// at the origin and spans its size, the object's transform placing it
-    /// on the page; so the shape's own `rect` offset moves into the
-    /// transform here and the crop path moves with it (#1226, #1268). No
-    /// file of versions 7 to 13 with a bitmap was at hand to check, so
-    /// those versions keep the box where the picture lies on the page,
-    /// the shape's transform and the number 0.
+    /// The record is laid out as the files of every version seen (14,
+    /// 18, 19 and 27) hold their bitmaps: the image's box starts at the
+    /// origin and spans its size, the object's transform placing it on
+    /// the page; so the shape's own `rect` offset moves into the
+    /// transform here and the crop path moves with it (#1226, #1268).
+    /// Versions 7 to 13 kept the box where the picture lay on the page
+    /// and the number 0 until #3696 and #3698: a version 13 file so
+    /// written opened without its cropped or converted pictures, while
+    /// the same drawing saved as version 15 showed them.
     fn bitmap_object(&mut self, s: &Shape, centre: Point, crop: Option<&BezPath>) -> Placed {
         let ShapeKind::Bitmap { rect, png, .. } = &s.kind else {
             return Placed {
@@ -5015,13 +5658,16 @@ impl<'a> Writer<'a> {
                 bounds: None,
             };
         };
+        let painted = self.painted_bitmaps.filter(|_| s.bitmap_alpha_fill);
+        let png = painted.and_then(|fills| fills.get(&s.id)).unwrap_or(png);
         // The image's resolution gives it the size of the object's box,
         // which the object's transform places and scales, as every bitmap
         // of the files seen holds it; the picture's pixel size is the
         // image's own (#1222). The resolution was taken from the size on
         // the page, so a scaled picture's box and image disagreed, and the
         // pixel size from the shape, which need not match its picture.
-        let Some((image, width_px, height_px)) = self.bitmap_id(png, (rect.width(), rect.height()))
+        let Some((image, width_px, height_px)) =
+            self.bitmap_id(s, png, (rect.width(), rect.height()))
         else {
             return Placed {
                 nodes: Vec::new(),
@@ -5035,16 +5681,11 @@ impl<'a> Writer<'a> {
             Some(p) => (s.transform * p.clone()).bounding_box(),
             None => (s.transform * rect.to_path(0.01)).bounding_box(),
         };
-        let from_origin = v.0 >= 14;
-        let (shift, local, number) = if from_origin {
-            (
-                Affine::translate((rect.x0, rect.y0)),
-                Rect::new(0.0, 0.0, rect.width(), rect.height()),
-                image,
-            )
-        } else {
-            (Affine::IDENTITY, *rect, 0)
-        };
+        let (shift, local, number) = (
+            Affine::translate((rect.x0, rect.y0)),
+            Rect::new(0.0, 0.0, rect.width(), rect.height()),
+            image,
+        );
         let transform = s.transform * shift;
         // As files of versions 7 to 27 hold it: the top-left and the
         // bottom-right corner, the image's own box the same way, 2 and
@@ -5052,9 +5693,10 @@ impl<'a> Writer<'a> {
         // number among the drawing's bitmap objects' images (1, 2, ...,
         // in order of first use: files never hold 0 there), the image id,
         // then 0, 0, -1, 0, 0. The program that wrote the samples shows
-        // no image when the pixel size is left at zero. Every image is
-        // written once per object here, so the number is the image id
-        // (from version 14; before it 0, as written before #1226).
+        // no image when the pixel size is left at zero. Images get their
+        // ids in order of first use and copies share them (#2923), so the
+        // number is the image id, in every version (versions 7 to 13
+        // wrote 0 until #3696).
         let corners = |c: &mut Buf| {
             c.i32(units(local.x0))
                 .i32(units(local.y1))
@@ -5064,8 +5706,10 @@ impl<'a> Writer<'a> {
         let mut c = Buf::default();
         corners(&mut c);
         corners(&mut c);
+        // A CMYK image has 32 bits per pixel (#3699).
+        let bits = if s.cmyk_bitmap { 32 } else { 24 };
         c.u16(2)
-            .u16(24)
+            .u16(bits)
             .u32(width_px)
             .u32(height_px)
             .u32(number)
@@ -5235,6 +5879,11 @@ impl<'a> Writer<'a> {
         // keep it.
         let mut body = Vec::new();
         let mut flags = [0, 2, 0, 8];
+        // A locked object stays locked in the program that reads the
+        // file, as its own locked objects are flagged (#2347).
+        if s.locked {
+            flags[0] |= crate::parse::OBJECT_LOCKED;
+        }
         if container.is_some() {
             flags[2] = CLIP_CONTAINER_FLAG;
         }
@@ -5247,12 +5896,30 @@ impl<'a> Writer<'a> {
         }
         body.extend(self.head(flags, page_box, outline, centre));
         let recenter = Affine::translate(-centre.to_vec2());
+        let mut trfl = vec![chunk(b"trfd", trfd(v, recenter * transform))];
+        // A text's envelope written as the files' own (#2432): after the
+        // matrix, with its outline in an `envd` after the `trfd`.
+        if let Some(e) = text.as_ref().and_then(|_| self.native_envelope.take()) {
+            self.envelopes += 1;
+            let (points, types, corners) = envelope_outline(&e.frame.transformed(recenter));
+            let rect = recenter.transform_rect_bbox(e.rect);
+            trfl = vec![
+                chunk(
+                    b"trfd",
+                    trfd_of(&[
+                        trfd_matrix(v, recenter * transform),
+                        trfd_envelope(v, self.envelopes, rect, corners, &points),
+                    ]),
+                ),
+                chunk(b"envd", envd(&points, &types)),
+            ];
+        }
         body.push(list(
             b"lgob",
             vec![
                 chunk(b"loda", loda(kind, args)),
                 chunk(b"ftil", ftil()),
-                list(b"trfl", vec![chunk(b"trfd", trfd(v, recenter * transform))]),
+                list(b"trfl", trfl),
             ],
         ));
         if let Some((t, _, _)) = text {
@@ -5368,6 +6035,52 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// The envelope artistic text `s` keeps as the files' own (#2432):
+    /// from version 16, for text under one envelope and nothing else,
+    /// mapped as putty without keeping lines straight (as files' envelopes
+    /// on text read back), placed by a matrix that only moves and scales
+    /// it. Other text goes out as the curves its effects draw.
+    fn native_text_envelope(&self, s: &Shape) -> Option<NativeEnvelope> {
+        use tracedraw_core::{envelope::Mapping, live::Effect};
+        if self.v.0 < 16 || s.shadow.is_some() || !s.visible {
+            return None;
+        }
+        let [e @ Effect::Envelope {
+            keep_lines: false,
+            mapping: Mapping::Putty,
+            reference: None,
+            ..
+        }] = s.effects.as_slice()
+        else {
+            return None;
+        };
+        let ShapeKind::Text {
+            frame: None,
+            on_path: None,
+            para,
+            ..
+        } = &s.kind
+        else {
+            return None;
+        };
+        if para.vertical {
+            return None;
+        }
+        let [a, b, c, d, _, _] = s.transform.as_coeffs();
+        if b.abs() > 1e-9 || c.abs() > 1e-9 || a.abs() < 1e-9 || d.abs() < 1e-9 {
+            return None;
+        }
+        let frame = e.envelope_frame()?;
+        let rect = s.local_path().bounding_box();
+        if !(rect.width() > 0.0 && rect.height() > 0.0) {
+            return None;
+        }
+        Some(NativeEnvelope {
+            rect: s.transform.transform_rect_bbox(rect),
+            frame: frame.transformed(s.transform),
+        })
+    }
+
     fn object(&mut self, s: &Shape, centre: Point, depth: usize) -> Placed {
         let none = || Placed {
             nodes: Vec::new(),
@@ -5386,6 +6099,58 @@ impl<'a> Writer<'a> {
         if !s.visible && !keeps_hidden {
             return none();
         }
+        // Bitmap filters keep their source and settings in our member,
+        // with a picture other readers can show without a filter engine.
+        if let Some(picture) = s.drawn_as() {
+            return self.drawn_as(s, vec![picture], 0, None, centre, depth);
+        }
+        if let Some(fx) = &s.raster_fx {
+            if fx.effects.iter().any(|e| e.visible) && fx.png.is_empty() {
+                log::warn!("bitmap effect picture unavailable; .cdr keeps the source without its filter picture");
+            }
+            let mut plain = s.clone();
+            plain.raster_fx = None;
+            return self.drawn_as(s, vec![plain], 0, None, centre, depth);
+        }
+        // An object holding what these files cannot hold yet (a pattern,
+        // texture, PostScript or mesh fill, fountain options, an outline
+        // fill, arrowheads, overprint) goes out with stand-ins: the fill
+        // as one colour or the nearest plain fountain, the arrowheads as
+        // curves above the line in the outline's colour, which `outl`
+        // has no place for. From version 14 the package's own member
+        // keeps the object, so it opens here as it was saved.
+        if self.drawing_effects == 0 && s.effects.is_empty() && crate::kept_effects::not_held(s) {
+            let shadow = s.shadow.as_ref().and_then(|_| self.shadow_picture(s));
+            let mut plain = s.clone();
+            plain.shadow = None;
+            let mut heads = Vec::new();
+            if let Some(st) = plain.stroke.as_mut() {
+                if crate::kept_effects::has_arrowheads(st) {
+                    for head in tracedraw_core::arrowhead_paths(&s.page_path(), st) {
+                        let mut h = Shape::new(
+                            // No object of the drawing: the line keeps its
+                            // static id.
+                            tracedraw_core::ShapeId(u64::MAX),
+                            ShapeKind::Path {
+                                path: head,
+                                closed: true,
+                            },
+                        );
+                        h.fill = Fill::Solid(st.color);
+                        h.stroke = None;
+                        h.visible = s.visible;
+                        h.locked = s.locked;
+                        h.overprint_fill = s.overprint_outline;
+                        heads.push(h);
+                    }
+                    st.start_arrow = tracedraw_core::Arrowhead::None;
+                    st.end_arrow = tracedraw_core::Arrowhead::None;
+                }
+            }
+            let mut all = vec![plain];
+            all.extend(heads);
+            return self.drawn_as(s, all, 0, shadow, centre, depth);
+        }
         // An object with live effects goes out as what they draw, and its
         // drop shadow as a picture of it beneath it (the caller's, or one
         // drawn here). From version 14 the package's own member keeps the
@@ -5397,6 +6162,32 @@ impl<'a> Writer<'a> {
             let mut plain = s.clone();
             plain.shadow = None;
             return self.drawn_as(s, vec![plain], 0, shadow, centre, depth);
+        }
+        // Artistic text under an envelope alone goes out as text holding
+        // the envelope as the files' own, so it stays text there (#2432);
+        // the package's member keeps the object, so it opens here with
+        // its envelope as it was.
+        if let Some(e) = self.native_text_envelope(s) {
+            let mut plain = s.clone();
+            plain.effects.clear();
+            let usdn_before = self.next_usdn;
+            let kept_before = self.effects.len();
+            self.native_envelope = Some(e);
+            let placed = self.object(&plain, centre, depth);
+            self.native_envelope = None;
+            if self.v.zip() && self.drawing_effects == 0 && self.next_usdn > usdn_before {
+                // It replaces the entry upright text written for a slant
+                // takes (#1733): the object holds both.
+                let usdn = self.next_usdn - 1;
+                self.effects.truncate(kept_before);
+                self.effects.push(crate::kept_effects::Written {
+                    objects: vec![usdn],
+                    main: 0,
+                    bounds: s.bounds(),
+                    source: s.clone(),
+                });
+            }
+            return placed;
         }
         if !s.effects.is_empty() {
             let ev = tracedraw_core::live::evaluate(s);
@@ -5520,6 +6311,20 @@ impl<'a> Writer<'a> {
                     .collect();
                 return self.group(&kids, s.name.as_deref(), centre, depth);
             }
+            ShapeKind::SymbolInstance { index } if v.zip() && s.effects.is_empty() => {
+                if let Some(placed) = self.symbol_instance(s, *index, centre, depth) {
+                    return placed;
+                }
+                let kids: Vec<Shape> = s
+                    .expand(self.symbols)
+                    .into_iter()
+                    .map(|mut c| {
+                        c.absorb(s.transform);
+                        c
+                    })
+                    .collect();
+                return self.group(&kids, s.name.as_deref(), centre, depth);
+            }
             ShapeKind::Table(_) | ShapeKind::SymbolInstance { .. } => {
                 let kids: Vec<Shape> = s
                     .expand(self.symbols)
@@ -5544,6 +6349,8 @@ impl<'a> Writer<'a> {
                 let clip = bm.transform.inverse() * frame.page_path();
                 let mut b = bm.clone();
                 b.transform = s.transform * bm.transform;
+                // The clip frame's transparency covers the picture (#2513).
+                b.absorb_opacity(s.opacity);
                 return self.bitmap_object(&b, centre, Some(&clip));
             }
             ShapeKind::ClipFrame { frame, contents } => {
@@ -5552,6 +6359,10 @@ impl<'a> Writer<'a> {
                 // unclipped.
                 let mut f = (**frame).clone();
                 f.absorb(s.transform);
+                // The clip frame's transparency is on each of them, as a
+                // group's is (#2513); the frame's own is not drawn.
+                f.opacity = 1.0;
+                f.absorb_opacity(s.opacity);
                 let mut kids = Vec::new();
                 if !matches!(f.fill, Fill::None) {
                     let mut under = f.clone();
@@ -5561,6 +6372,7 @@ impl<'a> Writer<'a> {
                 for c in contents {
                     let mut c = c.clone();
                     c.absorb(s.transform);
+                    c.absorb_opacity(s.opacity);
                     kids.push(c);
                 }
                 if f.stroke.is_some() {
@@ -5592,7 +6404,9 @@ impl<'a> Writer<'a> {
                 }
                 self.place(s, OBJ_RECT, c.done(), &s.fill, t, page_box, None, centre)
             }
-            ShapeKind::Ellipse { rect, arc } => {
+            // A ring (a pie with a thickness) goes out as the curve it
+            // draws; the file's ellipses have no inner edge.
+            ShapeKind::Ellipse { rect, arc } if arc.is_none_or(|a| !(a.pie && a.inner > 0.0)) => {
                 let t = s.transform * Affine::translate((rect.x0, rect.y0));
                 let (a1, a2, pie) = match arc {
                     Some(a) => (
@@ -5783,22 +6597,49 @@ impl<'a> Writer<'a> {
             }
             _ => {
                 let coords = match &s.kind {
-                    // Before version 16 no file seen holds a fill rule: a
-                    // curve that fills nonzero (#1919) goes out as the
+                    // A curve that fills nonzero (#1919) goes out as the
                     // outline of the area it covers, which fills the same
-                    // under the even-odd rule those versions draw with.
+                    // under the even-odd rule: before version 16 no file
+                    // seen holds a fill rule, and from 16 the program that
+                    // reads the files still filled such curves even-odd,
+                    // with holes where their parts overlap, although
+                    // their style strings hold `winding` "1" (#2733). The
+                    // winding stays in the style string, so TraceDraw
+                    // reads the curve back as nonzero.
+                    // A curve the merge leaves as it is (no contours
+                    // overlapping one turning the same way) keeps its
+                    // chosen node types, as any other curve.
                     ShapeKind::Path { path, .. }
-                        if v.0 < 16
-                            && s.fill_rule == tracedraw_core::shaping::FillRule::NonZero
+                        if s.fill_rule == tracedraw_core::shaping::FillRule::NonZero
                             && !matches!(s.fill, Fill::None) =>
                     {
-                        curve_coords(&tracedraw_core::shaping::nonzero_as_even_odd(path))
+                        let merged = tracedraw_core::shaping::nonzero_as_even_odd(path);
+                        if merged == *path {
+                            curve_coords_typed(path, &s.node_types)
+                        } else {
+                            curve_coords(&merged)
+                        }
                     }
                     ShapeKind::Path { path, .. } => curve_coords_typed(path, &s.node_types),
+                    // The outline of a text fitted to a path, or bent,
+                    // fills nonzero as the text does (#2733): written as
+                    // the area it covers, in every version.
+                    ShapeKind::Text { .. } => curve_coords(
+                        &tracedraw_core::shaping::nonzero_as_even_odd(&s.local_path()),
+                    ),
                     _ => curve_coords(&s.local_path()),
                 };
                 let Some(mut coords) = coords else {
                     return none();
+                };
+                let nonzero_text;
+                let s = if matches!(s.kind, ShapeKind::Text { .. }) {
+                    let mut t = s.clone();
+                    t.fill_rule = tracedraw_core::shaping::FillRule::NonZero;
+                    nonzero_text = t;
+                    &nonzero_text
+                } else {
+                    s
                 };
                 // The node marks of every version's files. (Version 13 and
                 // 14 files written with them once closed the program that
@@ -5913,7 +6754,7 @@ impl<'a> Writer<'a> {
         let mut records: Vec<(usize, Option<String>)> = vec![(1, None)];
         let mut record_of_run = Vec::with_capacity(runs.len());
         for sp in runs {
-            let letters = sp.text.chars().count();
+            let letters = sp.text.encode_utf16().count();
             let own = json(sp);
             let k = if letters == 0 || Some(&own) == base.as_ref() {
                 0
@@ -5966,6 +6807,23 @@ impl<'a> Writer<'a> {
     ) -> Vec<u8> {
         let v = self.v;
         let n = v.0;
+        // Before 12 the letters are Windows-1252, which has no line
+        // separator: a line break inside a paragraph (U+2028) goes out as
+        // a paragraph break, the nearest the format holds, instead of a
+        // "?" that also turned every other letter beyond ASCII into one.
+        let broken: Vec<TextSpan>;
+        let spans = if !v.unicode() && spans.iter().any(|s| s.text.contains('\u{2028}')) {
+            broken = spans
+                .iter()
+                .map(|s| TextSpan {
+                    text: s.text.replace('\u{2028}', "\n"),
+                    ..s.clone()
+                })
+                .collect();
+            &broken[..]
+        } else {
+            spans
+        };
         // As files of versions 7 to 15 hold artistic text: -1, -1, 0, -1,
         // 8, a number growing with the version (2 in 7, 4 in 8 (both
         // variants), 4 in 9, 5 in 10 and 11, 6 in 12, 8 in 13, 9 in 14, 11
@@ -6048,24 +6906,30 @@ impl<'a> Writer<'a> {
             // own look first, each counting the letters that wear it and
             // the first the paragraph's end too; every letter names its
             // record. The files of versions 7 to 13 saved by the program
-            // that reads them are so ("Runs: bold red and italic" as
-            // records of 17 and 8 letters, the red letters numbered 1), and
-            // its 14 and 15 saves too, but the files of 14 and 15 written
-            // with one record per run open there and stay as they were.
-            // Overrides of the font and the style flags are written in no
-            // version: no file of 7 to 15 shows them, so a run whose weight
-            // or slant differs from the paragraph's takes the paragraph's.
+            // that reads them are so, and its 14 and 15 saves too, but the
+            // files of 14 and 15 written with one record per run open
+            // there and stay as they were. A run whose weight or slant
+            // differs from the paragraph's carries its style flags (flag
+            // 0x02, the face code as the text styles hold it): "Runs: bold
+            // red and italic" saved by that program in version 7 is a
+            // record of 12 letters with no override, one of 6 with the
+            // italic code (0x80) and one of 8 with the bold code (0x1000)
+            // and the red fill (#1139). Overrides of the font are written
+            // in no version: no file of 7 to 15 shows them.
             let by_look = n < 14;
             let last_run = runs.len().saturating_sub(1);
-            // (size, fill, letters) of each record, and each run's record.
-            let mut records: Vec<(i32, u32, usize)> = Vec::new();
+            // (size, fill, style flags, letters) of each record, and each
+            // run's record.
+            let mut records: Vec<(i32, u32, u32, usize)> = Vec::new();
             let mut record_of_run: Vec<usize> = Vec::with_capacity(runs.len());
             if by_look {
-                records.push((base.size, base.fill, 1));
+                records.push((base.size, base.fill, base.flags, 1));
             }
             for (ri, sp) in runs.iter().enumerate() {
                 let look = format_of(self, sp);
-                let same = |r: &(i32, u32, usize)| (r.0, r.1) == (look.size, look.fill);
+                let same = |r: &(i32, u32, u32, usize)| {
+                    (r.0, r.1, r.2) == (look.size, look.fill, look.flags)
+                };
                 // The last run counts the paragraph's end too, as files
                 // count it.
                 let end = usize::from(!by_look && ri == last_run);
@@ -6075,18 +6939,21 @@ impl<'a> Writer<'a> {
                     // the 128th record take the first one's look.
                     None if records.len() > MAX_RUN_STYLES => 0,
                     None => {
-                        records.push((look.size, look.fill, 0));
+                        records.push((look.size, look.fill, look.flags, 0));
                         records.len() - 1
                     }
                 };
                 if let Some(r) = records.get_mut(index) {
-                    r.2 += sp.text.chars().count() + end;
+                    r.3 += sp.text.encode_utf16().count() + end;
                 }
                 record_of_run.push(index);
             }
             t.u32(records.len() as u32);
-            for (size, fill_id, letters) in &records {
+            for (size, fill_id, style, letters) in &records {
                 let mut flags = 0u8;
+                if *style != base.flags {
+                    flags |= 0x02;
+                }
                 if *size != base.size {
                     flags |= 0x04;
                 }
@@ -6096,6 +6963,15 @@ impl<'a> Writer<'a> {
                 t.u16((*letters).min(65535) as u16).u8(flags);
                 if n >= 8 {
                     t.u8(0);
+                }
+                if flags & 0x02 != 0 {
+                    t.u32(*style);
+                    // The face it names has its font record, as the file
+                    // above lists Arial's italic and bold faces.
+                    let face = (base.font, *style & 0x3_ffff);
+                    if !self.run_faces.contains(&face) {
+                        self.run_faces.push(face);
+                    }
                 }
                 if flags & 0x04 != 0 {
                     t.i32(*size);
@@ -6114,9 +6990,12 @@ impl<'a> Writer<'a> {
             for (ri, sp) in runs.iter().enumerate() {
                 text.push_str(&sp.text);
                 let number = record_of_run.get(ri).copied().unwrap_or(0).min(127) as u8;
-                record_of_letter.extend(std::iter::repeat_n(number, sp.text.chars().count()));
+                record_of_letter
+                    .extend(std::iter::repeat_n(number, sp.text.encode_utf16().count()));
             }
-            let chars = text.chars().count();
+            // A letter is a UTF-16 unit: a letter beyond U+FFFF (an emoji,
+            // a mathematical letter) is two, a surrogate pair.
+            let chars = text.encode_utf16().count();
             if v.unicode() {
                 // From version 12 a letter of U+0000 to U+00FF is one byte
                 // (its code point) unless bit 0 of the first byte of its
@@ -6127,7 +7006,12 @@ impl<'a> Writer<'a> {
                 // dashes, the euro) go out marked too (#2124).
                 let mut descriptions = Buf::default();
                 let mut bytes = Vec::new();
-                for (i, c) in text.chars().enumerate() {
+                let units = text.chars().flat_map(|c| {
+                    let mut pair = [0u16; 2];
+                    let n = c.encode_utf16(&mut pair).len();
+                    (0..n).map(move |k| (c, pair[k]))
+                });
+                for (i, (c, unit)) in units.enumerate() {
                     let number = record_of_letter.get(i).copied().unwrap_or(0);
                     match text_byte(c) {
                         Some(b) => {
@@ -6135,11 +7019,6 @@ impl<'a> Writer<'a> {
                             bytes.push(b);
                         }
                         None => {
-                            let unit = if (c as u32) <= 0xffff {
-                                c as u16
-                            } else {
-                                b'?' as u16
-                            };
                             descriptions.u8(1).u8(0).u8(number << 1).zeros(5);
                             bytes.extend_from_slice(&unit.to_le_bytes());
                         }
@@ -6317,7 +7196,7 @@ impl<'a> Writer<'a> {
             let mut index = Vec::new();
             for (sp, k) in runs.iter().zip(&looks.record_of_run) {
                 text.push_str(&sp.text);
-                index.extend(std::iter::repeat_n(*k, sp.text.chars().count()));
+                index.extend(std::iter::repeat_n(*k, sp.text.encode_utf16().count()));
             }
             t.u32(index.len() as u32);
             // The letters are one byte each from version 16 (files saved
@@ -6329,9 +7208,15 @@ impl<'a> Writer<'a> {
             // dashes and euro Windows-1252 puts in 0x80 to 0x9f, #2124):
             // bit 0 of its record's flags marks it as a UTF-16 unit of two
             // bytes, as from version 12 (#368). A letter beyond the 16-bit
-            // range goes out as "?".
+            // range is two letters, a surrogate pair of marked units; it
+            // went out as "?" (an emoji, a mathematical letter).
             let mut bytes = Vec::new();
-            for (c, k) in text.chars().zip(&index) {
+            let units = text.chars().flat_map(|c| {
+                let mut pair = [0u16; 2];
+                let n = c.encode_utf16(&mut pair).len();
+                (0..n).map(move |k| (c, pair[k]))
+            });
+            for ((c, unit), k) in units.zip(&index) {
                 let one = if v.0 >= 16 { text_byte(c) } else { None };
                 let wide = one.is_none();
                 t.u16(u16::from(wide && v.0 >= 16))
@@ -6339,14 +7224,7 @@ impl<'a> Writer<'a> {
                     .zeros(5);
                 match one {
                     Some(b) => bytes.push(b),
-                    None => {
-                        let unit = if (c as u32) <= 0xffff {
-                            c as u16
-                        } else {
-                            u16::from(b'?')
-                        };
-                        bytes.extend_from_slice(&unit.to_le_bytes());
-                    }
+                    None => bytes.extend_from_slice(&unit.to_le_bytes()),
                 }
             }
             t.u32(bytes.len() as u32).bytes(&bytes).u8(0);

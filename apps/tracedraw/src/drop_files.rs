@@ -49,11 +49,48 @@ impl App {
     /// Files dropped on the window this frame; where they were let go
     /// decides for all of them.
     pub fn take_dropped_files(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.raw.dropped_files.is_empty()) {
+        let now = ctx.input(|i| i.time);
+        let hovered: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .hovered_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        let lost = self
+            .file_drag
+            .step(&hovered, !dropped.is_empty(), drag_held(), now);
+        if self.file_drag.waiting() {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(LOST_DROP_WAIT + 0.05));
+        }
+        if !lost.is_empty() {
+            self.drop_lost(ctx, &lost);
+        }
+        if dropped.is_empty() || self.file_drag.late_drop(&dropped, now) {
             return;
         }
         let on = self.drop_on(drop_pointer(ctx));
         crate::files::take_dropped(ctx, self, move |app, path| app.drop_file(&path, on));
+    }
+
+    /// Files let go over the window whose drop never reached the program
+    /// (#2686): what a drop at the cursor would do, done. Let go outside
+    /// the window, they were taken away and nothing happens.
+    fn drop_lost(&mut self, ctx: &egui::Context, files: &[PathBuf]) {
+        let Some(p) = drop_pointer(ctx).filter(|p| ctx.content_rect().contains(*p)) else {
+            return;
+        };
+        let on = self.drop_on(Some(p));
+        for path in files {
+            self.drop_file(path, on);
+        }
     }
 
     /// A drawing is open and shown (not the Welcome Screen); without one
@@ -98,8 +135,17 @@ impl App {
         }
     }
 
-    /// Open or import one dropped file.
+    /// Open or import one dropped file. A .zip holding drawings or
+    /// pictures (a .cdr a messaging app sent as `name.cdr.zip`) has them
+    /// unpacked and each dropped in its turn (#3853).
     pub fn drop_file(&mut self, path: &Path, on: DropOn) {
+        let inside = unpack_drawings(path);
+        if !inside.is_empty() {
+            for p in &inside {
+                self.drop_file(p, on);
+            }
+            return;
+        }
         match self.dropped_kind(path, on) {
             Dropped::Import => {
                 let at = self.view_center();
@@ -160,10 +206,10 @@ impl App {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button(crate::i18n::tr("hint.drop_ask_import")).clicked() {
+                    if ui.add(crate::ui::btn_icons::Ib::new("hint.drop_ask_import")).clicked() {
                         (answer, answered) = (Some(true), true);
                     }
-                    if ui.button(crate::i18n::tr("hint.drop_ask_open")).clicked() {
+                    if ui.add(crate::ui::btn_icons::Ib::new("hint.drop_ask_open")).clicked() {
                         (answer, answered) = (Some(false), true);
                     }
                     if ui.button(crate::i18n::tr("dialog.cancel")).clicked() {
@@ -200,9 +246,24 @@ impl App {
     /// would go (the drawing window, or the whole window) and what a drop
     /// there would do.
     pub fn draw_drop_hint(&self, ctx: &egui::Context) {
-        let hovered: Vec<Option<PathBuf>> =
-            ctx.input(|i| i.raw.hovered_files.iter().map(|f| f.path.clone()).collect());
-        if hovered.is_empty() {
+        let listed: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .hovered_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        // Without the files of a lost drop still listed (#2940).
+        let stale = listed.len() - self.file_drag.fresh(&listed).len();
+        let hovered: Vec<Option<PathBuf>> = ctx.input(|i| {
+            i.raw
+                .hovered_files
+                .iter()
+                .skip(stale)
+                .map(|f| f.path.clone())
+                .collect()
+        });
+        if hovered.is_empty() || !drag_held() || !self.file_drag.showing() {
             return;
         }
         let on = self.drop_on(drop_pointer(ctx));
@@ -243,6 +304,192 @@ impl App {
     }
 }
 
+/// How long, seconds, the buttons are up over files still listed as
+/// hovered before their drop counts as lost (#2686).
+pub const LOST_DROP_WAIT: f64 = 0.5;
+
+/// A file drag over the window (#2686). On Windows the drop, or the drag
+/// leaving, can fail to reach the program: the files then stayed listed
+/// as hovered, nothing was imported, and the drop frame came back over
+/// the window at every later click or drag, as if TraceDraw were still
+/// waiting for the drop. A file drag is made with a mouse button held, so
+/// once every button has been up for [`LOST_DROP_WAIT`] with the same
+/// files still hovered, the drag is over: the files count as let go
+/// where the cursor is (inside the window; outside it nothing happens),
+/// and the frame stays away until another drag. A drop that comes in
+/// after all is not taken twice. Elsewhere the buttons count as held
+/// while files hover (the windowing layer's leave and drop are trusted),
+/// so nothing changes there.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileDrag {
+    /// The files of the drag going on.
+    files: Vec<PathBuf>,
+    /// When every button was found up during it, seconds.
+    released: Option<f64>,
+    /// The drag is over: its drop came, or counts as lost.
+    over: bool,
+    /// The files last let go for a lost drop, and when.
+    lost: Option<(Vec<PathBuf>, f64)>,
+    /// The files listed as hovered when a drop was lost: the windowing
+    /// layer keeps listing them, ahead of a later drag's own, until a drop
+    /// or a leave does reach the program. They belong to a drag that is
+    /// over and are not let go again (#2940).
+    stale: Vec<PathBuf>,
+}
+
+impl FileDrag {
+    /// One frame: the files hovered (with their paths), whether files were
+    /// dropped, whether a mouse button is held, the time. Gives the files
+    /// whose drop is lost, once.
+    pub fn step(
+        &mut self,
+        hovered: &[PathBuf],
+        dropped: bool,
+        held: bool,
+        now: f64,
+    ) -> Vec<PathBuf> {
+        if dropped || hovered.is_empty() {
+            self.files.clear();
+            self.released = None;
+            self.over = false;
+            self.stale.clear();
+            return Vec::new();
+        }
+        if !hovered.starts_with(&self.stale) {
+            self.stale.clear();
+        }
+        if hovered != self.files.as_slice() {
+            self.files = hovered.to_vec();
+            self.released = None;
+            self.over = false;
+        }
+        if self.over {
+            return Vec::new();
+        }
+        if held {
+            self.released = None;
+            return Vec::new();
+        }
+        let at = *self.released.get_or_insert(now);
+        if now - at < LOST_DROP_WAIT {
+            return Vec::new();
+        }
+        self.over = true;
+        let files = self.fresh(hovered).to_vec();
+        self.stale = hovered.to_vec();
+        if files.is_empty() {
+            return files;
+        }
+        self.lost = Some((files.clone(), now));
+        files
+    }
+
+    /// The files of `hovered` that belong to the drag going on: without
+    /// those of an earlier lost drop still listed ahead of them. Before,
+    /// they counted again, and a file dropped, then deleted, came back
+    /// with every later drop until TraceDraw was restarted (#2940).
+    pub fn fresh<'a>(&self, hovered: &'a [PathBuf]) -> &'a [PathBuf] {
+        hovered.strip_prefix(self.stale.as_slice()).unwrap_or(hovered)
+    }
+
+    /// The drop frame shows: a drag goes on with a button held.
+    pub fn showing(&self) -> bool {
+        !self.over && self.released.is_none()
+    }
+
+    /// The buttons are up and the drop is awaited a moment longer.
+    pub fn waiting(&self) -> bool {
+        !self.over && self.released.is_some()
+    }
+
+    /// `dropped` are the files of a lost drop, coming in late: not taken
+    /// again.
+    pub fn late_drop(&mut self, dropped: &[PathBuf], now: f64) -> bool {
+        match &self.lost {
+            Some((files, at)) if files.as_slice() == dropped && now - at < 10.0 => {
+                self.lost = None;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The drawings (files TraceDraw opens) a .zip at `path` holds, unpacked into a
+/// folder of their own under the temporary folder; none when `path` is
+/// not a readable .zip or holds none (folders and other files are left).
+pub fn unpack_drawings(path: &Path) -> Vec<PathBuf> {
+    let is_zip = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip {
+        return Vec::new();
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::BufReader::new(file)) else {
+        return Vec::new();
+    };
+    let wanted = |name: &str| {
+        let p = Path::new(name);
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        !name.starts_with("__MACOSX")
+            && !p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("._"))
+            && OPEN_EXTENSIONS.contains(&ext.as_str())
+            // Texts and tables beside a drawing are notes, not drawings.
+            && !matches!(
+                ext.as_str(),
+                "txt" | "rtf" | "docx" | "xlsx" | "csv" | "tsv" | "zip"
+            )
+    };
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "tracedraw-zip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut out = Vec::new();
+    for i in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(i) else {
+            continue;
+        };
+        let Ok(entry_name) = entry.name().map(|n| n.to_string()) else {
+            continue;
+        };
+        if !entry.is_file() || !wanted(&entry_name) {
+            continue;
+        }
+        // Only the file's own name: no folder of the archive is made, and
+        // no name can climb out of the folder.
+        let Some(name) = entry
+            .enclosed_name()
+            .and_then(|p| p.file_name().map(|n| n.to_owned()))
+        else {
+            continue;
+        };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Vec::new();
+        }
+        let to = dir.join(name);
+        let Ok(mut f) = std::fs::File::create(&to) else {
+            continue;
+        };
+        if std::io::copy(&mut entry, &mut f).is_ok() {
+            out.push(to);
+        }
+    }
+    out
+}
+
 /// The pointer over the window, in points, while files are dragged over
 /// it or let go. On Windows the system drag sends the window no pointer
 /// moves, so the cursor is asked for; on Linux (X11) and macOS the
@@ -266,6 +513,30 @@ fn drop_pointer(ctx: &egui::Context) -> Option<egui::Pos2> {
         }
     }
     ctx.input(|i| i.pointer.hover_pos())
+}
+
+/// Whether the drag that brought the hovered files is still going on.
+/// On Windows the files a drag left without a drop could stay listed as
+/// hovered, and the drop frame then covered the window until TraceDraw
+/// was closed (#2350). A file drag is made with a mouse button held, so
+/// with none held it is over and the frame goes. Elsewhere the windowing
+/// layer's leave is trusted.
+fn drag_held() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        };
+        // SAFETY: GetAsyncKeyState only reads the key's state; the high
+        // bit (a negative value) says the key is down now.
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+            .into_iter()
+            .any(|k| unsafe { GetAsyncKeyState(i32::from(k)) } < 0)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -605,5 +876,135 @@ mod tests {
         assert!(app.status.contains("notes.zip"), "{}", app.status);
         // Files held over the window keep it painting the hint.
         assert!(ctx.has_requested_repaint());
+    }
+
+    /// #3853: a drawing sent zipped (`sample.svg.zip`) and dropped opens
+    /// as the drawing inside; the archive's other files are left.
+    #[test]
+    fn a_zipped_drawing_dropped_opens_as_the_drawing_inside() {
+        let (ctx, mut app) = setup();
+        let dir = dir("zipped");
+        let svg = std::fs::read(svg(&dir)).expect("svg");
+        let path = dir.join("sample.svg.zip");
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        zip.start_file("notes.txt", o).expect("txt");
+        std::io::Write::write_all(&mut zip, b"hello").expect("write");
+        zip.start_file("art/sample.svg", o).expect("svg");
+        std::io::Write::write_all(&mut zip, &svg).expect("write");
+        std::fs::write(&path, zip.finish().expect("zip").into_inner()).expect("zip file");
+        let inside = super::unpack_drawings(&path);
+        assert_eq!(inside.len(), 1, "{inside:?}");
+        assert_eq!(
+            inside[0].file_name().and_then(|n| n.to_str()),
+            Some("sample.svg")
+        );
+        app.show_welcome = true;
+        let docs = app.docs.len();
+        frame(&ctx, &mut app, vec![path], false);
+        assert_eq!(app.docs.len(), docs + 1, "{}", app.status);
+        assert!(shape_count(&app) > 0);
+    }
+
+    /// #2686: on Windows a drop (or the drag leaving) could fail to reach
+    /// the program; the files stayed listed as hovered and the drop frame
+    /// came back at every later click. Once the buttons have been up a
+    /// moment with the same files hovered, the drag is over: its files
+    /// count as let go, once, and the frame stays away; a drop coming in
+    /// late is not taken again.
+    #[test]
+    fn a_file_drag_whose_drop_is_lost_ends_once_the_buttons_are_up() {
+        let a = vec![PathBuf::from("a.svg")];
+        let mut d = FileDrag::default();
+        // Dragged over with the button held: the frame shows.
+        assert!(d.step(&a, false, true, 0.0).is_empty());
+        assert!(d.showing() && !d.waiting());
+        // Let go: the frame goes at once, the drop is awaited a moment.
+        assert!(d.step(&a, false, false, 1.0).is_empty());
+        assert!(!d.showing() && d.waiting());
+        assert!(d
+            .step(&a, false, false, 1.0 + LOST_DROP_WAIT / 2.0)
+            .is_empty());
+        // No drop came: the files count as let go, once.
+        assert_eq!(d.step(&a, false, false, 1.0 + LOST_DROP_WAIT), a);
+        assert!(d.step(&a, false, false, 3.0).is_empty());
+        // A later click or drag with the stale files listed shows no frame.
+        assert!(d.step(&a, false, true, 4.0).is_empty());
+        assert!(!d.showing() && !d.waiting());
+        // The real drop coming in late is not taken twice.
+        assert!(d.late_drop(&a, 4.5));
+        assert!(!d.late_drop(&a, 4.6));
+        // A drop that does come in time ends the drag as before.
+        let mut d = FileDrag::default();
+        d.step(&a, false, true, 0.0);
+        d.step(&a, false, false, 0.1);
+        assert!(d.step(&a, true, false, 0.2).is_empty());
+        assert!(d.step(&[], false, false, 5.0).is_empty());
+        // A button pressed again before the wait is out keeps it a drag.
+        let mut d = FileDrag::default();
+        d.step(&a, false, false, 0.0);
+        d.step(&a, false, true, 0.3);
+        assert!(d.step(&a, false, false, 0.6).is_empty());
+        assert!(d.waiting());
+        // Other files: a new drag.
+        let b = vec![PathBuf::from("b.png")];
+        assert!(d.step(&b, false, true, 0.7).is_empty());
+        assert!(d.showing());
+    }
+
+    /// #2940: after a lost drop its files stay listed as hovered, ahead of
+    /// the next drag's own, until a drop or a leave reaches the program.
+    /// They are not let go again: a file dropped and then deleted came
+    /// back with every later drop until TraceDraw was restarted.
+    #[test]
+    fn a_lost_drops_files_still_listed_do_not_come_back_with_the_next() {
+        let a = PathBuf::from("a.svg");
+        let b = PathBuf::from("b.png");
+        let mut d = FileDrag::default();
+        d.step(&[a.clone()], false, true, 0.0);
+        d.step(&[a.clone()], false, false, 0.1);
+        assert_eq!(d.step(&[a.clone()], false, false, 1.0), [a.clone()]);
+        // Still listed alone: no frame, nothing let go.
+        assert!(d.step(&[a.clone()], false, true, 2.0).is_empty());
+        assert!(!d.showing());
+        // The next drag lists its file after the old one.
+        let both = vec![a.clone(), b.clone()];
+        assert!(d.step(&both, false, true, 3.0).is_empty());
+        assert!(d.showing());
+        assert_eq!(d.fresh(&both), [b.clone()]);
+        d.step(&both, false, false, 3.1);
+        assert_eq!(d.step(&both, false, false, 4.0), [b.clone()]);
+        // A third drag, of the first file again, lets that go.
+        let again = vec![a.clone(), b.clone(), a.clone()];
+        d.step(&again, false, true, 5.0);
+        assert!(d.showing());
+        d.step(&again, false, false, 5.1);
+        assert_eq!(d.step(&again, false, false, 6.0), [a.clone()]);
+        // A drop that reaches the program ends it all.
+        assert!(d.step(&again, true, false, 7.0).is_empty());
+        assert_eq!(d.fresh(&again), again.as_slice());
+    }
+
+    /// #2686: the files of a lost drop let go over the drawing window are
+    /// imported there; let go outside the window nothing happens.
+    #[test]
+    fn a_lost_drop_over_the_drawing_imports_and_outside_does_nothing() {
+        let (ctx, mut app) = setup();
+        let dir = dir("lost");
+        let file = svg(&dir);
+        let inside = app.canvas_rect.center();
+        frame_at(&ctx, &mut app, Vec::new(), false, Some(inside));
+        let before = shape_count(&app);
+        app.drop_lost(&ctx, std::slice::from_ref(&file));
+        assert_eq!(shape_count(&app), before + 1, "imported into the drawing");
+        frame_at(
+            &ctx,
+            &mut app,
+            Vec::new(),
+            false,
+            Some(egui::pos2(-50.0, -50.0)),
+        );
+        app.drop_lost(&ctx, std::slice::from_ref(&file));
+        assert_eq!(shape_count(&app), before + 1, "nothing outside the window");
     }
 }

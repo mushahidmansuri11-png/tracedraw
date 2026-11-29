@@ -72,12 +72,22 @@ Um arco é uma curva aberta: o preenchimento só aparece enquanto
 [[options.fill_open_curves]] estiver ativado nas opções do documento. Uma
 fatia é fechada e mantém o preenchimento.
 
+O campo **Anel** de uma fatia (raio interno, de 0 a 99 %) abre um furo no
+meio: a fatia vira uma faixa entre o contorno e uma elipse menor, um arco
+grosso que mantém o preenchimento e o contorno. Com os ângulos inicial e
+final iguais, é um anel inteiro. Os nós de ângulo da ferramenta Forma mantêm
+o anel ao se moverem.
+
 ## Elipse de 3 pontos {#three-point-ellipse}
 
 A ferramenta [[tool.three_point_ellipse]] desenha uma elipse inclinada:
 
 1. Arraste para desenhar a linha central da elipse, em qualquer ângulo.
 2. Mova o ponteiro para definir a altura e clique.
+
+Para um círculo em volta de um ponto, pressione no ponto e arraste com
+<kbd>Ctrl</kbd> pressionado: a linha arrastada é o raio, e o círculo é
+desenhado ao soltar, sem clique para a altura.
 
 ## O painel Cantos {#corners}
 

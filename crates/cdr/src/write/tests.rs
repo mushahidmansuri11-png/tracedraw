@@ -4,6 +4,8 @@ use tracedraw_core::{
     geometry::Size,
 };
 
+mod page_range_tests;
+
 fn doc_with(shapes: Vec<Shape>) -> Document {
     let mut doc = Document::new("w", Size::new(200.0, 100.0));
     doc.pages[0].layers[0].name = "Ink".into();
@@ -798,6 +800,7 @@ fn complex_stars_are_written_as_curves() {
             sharpness: 0.0,
             complex: Some(1),
             twist: 0.0,
+            bend: 0.0,
         },
     );
     star.fill = Fill::Solid(Color::BLACK);
@@ -823,6 +826,7 @@ fn inverted_stars_are_written_as_the_curves_they_draw() {
             sharpness: -0.6,
             complex: None,
             twist: 0.0,
+            bend: 0.0,
         },
     );
     star.fill = Fill::Solid(Color::BLACK);
@@ -948,6 +952,37 @@ fn runs_lines_and_alignment_round_trip() {
             panic!("{v}: {:?}", read[1].kind);
         };
         assert_eq!(*align, TextAlign::Right, "{v}");
+    }
+}
+
+/// A line break inside a paragraph (Shift+Enter, U+2028) reads back as
+/// a line break from version 12: it came back as a paragraph break, so
+/// the line after it took the first-line indent, the space before and a
+/// bullet of its own (d#2238). Before 12 (Windows-1252 letters) it goes
+/// out as a paragraph break, and the other letters keep their accents.
+#[test]
+fn a_line_break_inside_a_paragraph_round_trips() {
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    doc.pages[0].layers[0].shapes = vec![text_shape(
+        &mut ids,
+        vec![TextSpan::new("oné\u{2028}two\nthree", "Arial", 12.0)],
+        TextAlign::Left,
+    )];
+    doc.set_ids(ids);
+    for v in versions() {
+        let (back, rep) =
+            crate::open_bytes(&document_to_cdr_version(&doc, v), "back").expect("reads back");
+        let ShapeKind::Text { spans, .. } = &back.pages[0].layers[0].shapes[0].kind else {
+            panic!("{v}: {:?}", rep.warnings);
+        };
+        let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+        let want = if v >= 12 {
+            "oné\u{2028}two\nthree"
+        } else {
+            "oné\ntwo\nthree"
+        };
+        assert_eq!(text, want, "{v}: {spans:?}");
     }
 }
 
@@ -1883,6 +1918,48 @@ fn chosen_node_types_round_trip_in_the_continuity_bits() {
     assert!(back.pages[0].layers[0].shapes[0].node_types.is_empty());
 }
 
+/// A filled curve that fills nonzero but whose contours do not overlap
+/// keeps its chosen node types and its nodes in every version: since
+/// 0.48 every nonzero curve went out through the overlap merge (#2733),
+/// which writes plain nodes, so its smooth and symmetrical nodes came
+/// back as cusps.
+#[test]
+fn a_nonzero_curve_without_overlaps_keeps_its_node_types() {
+    use tracedraw_core::nodes::NodeType;
+    use tracedraw_core::shaping::FillRule;
+    let mut p = BezPath::new();
+    p.move_to((0.0, 0.0));
+    p.curve_to((10.0, 10.0), (20.0, 10.0), (30.0, 0.0));
+    p.curve_to((40.0, -10.0), (50.0, -10.0), (60.0, 0.0));
+    p.line_to((60.0, -30.0));
+    p.line_to((0.0, -30.0));
+    p.close_path();
+    let mut doc = Document::new("w", Size::new(200.0, 100.0));
+    let mut ids = doc.ids().clone();
+    let mut c = Shape::new(
+        ids.shape(),
+        ShapeKind::Path {
+            path: p.clone(),
+            closed: true,
+        },
+    );
+    c.fill = Fill::Solid(Color::BLACK);
+    c.fill_rule = FillRule::NonZero;
+    c.node_types = [(1, NodeType::Smooth)].into();
+    doc.pages[0].layers[0].shapes = vec![c];
+    doc.set_ids(ids);
+    for v in versions() {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        let ShapeKind::Path { path, .. } = &s.kind else {
+            panic!("{v}: {:?} {:?}", s.kind, rep.warnings);
+        };
+        assert_eq!(path.elements().len(), p.elements().len(), "{v}: {path:?}");
+        assert_eq!(s.node_types, [(1, NodeType::Smooth)].into(), "{v}");
+    }
+}
+
 #[test]
 fn version_16_and_later_files_are_a_complete_package() {
     use std::io::Read;
@@ -2263,6 +2340,67 @@ fn a_drawings_cmyk_profile_is_stored_and_named() {
     assert_eq!(back.cmyk_profile.map(|p| p.data.len()), Some(data.len()));
 }
 
+/// #3425: an RGB document is saved as one (`ColorModel` Rgb in
+/// `color/color.xml`), a CMYK one as CMYK, and the mode comes back; the
+/// RGB colour of an object inside a clip frame stays RGB.
+#[test]
+fn an_rgb_drawing_is_saved_as_an_rgb_document() {
+    use std::io::Read;
+    use tracedraw_core::document::PrimaryColorMode;
+    let mut doc = Document::new("w", Size::new(200.0, 100.0));
+    let mut ids = doc.ids().clone();
+    let mut inside = Shape::new(
+        ids.shape(),
+        ShapeKind::Rect {
+            rect: Rect::new(10.0, 10.0, 90.0, 60.0),
+            radius: 0.0,
+            corners: None,
+        },
+    );
+    inside.fill = Fill::Solid(Color::rgb8(30, 160, 90));
+    inside.stroke = None;
+    let mut frame = Shape::new(
+        ids.shape(),
+        ShapeKind::Ellipse {
+            rect: Rect::new(20.0, 20.0, 70.0, 50.0),
+            arc: None,
+        },
+    );
+    frame.fill = Fill::None;
+    let pc = Shape::new(
+        ids.shape(),
+        ShapeKind::ClipFrame {
+            frame: Box::new(frame),
+            contents: vec![inside],
+        },
+    );
+    doc.pages[0].layers[0].shapes = vec![pc];
+    doc.set_ids(ids);
+    for (mode, model) in [
+        (PrimaryColorMode::Rgb, "<ColorModel>Rgb</ColorModel>"),
+        (PrimaryColorMode::Cmyk, "<ColorModel>Cmyk</ColorModel>"),
+    ] {
+        doc.metadata.primary_color_mode = mode;
+        for v in [17u16, 24] {
+            let bytes = document_to_cdr_version(&doc, v);
+            let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+            let mut color = String::new();
+            z.by_name("color/color.xml")
+                .expect("colour settings")
+                .read_to_string(&mut color)
+                .expect("text");
+            assert!(color.contains(model), "{v}: {color}");
+            let (back, _) = crate::open_bytes(&bytes, "back").expect("reads");
+            assert_eq!(back.metadata.primary_color_mode, mode, "{v}");
+            let ShapeKind::ClipFrame { contents, .. } = &back.pages[0].layers[0].shapes[0].kind
+            else {
+                panic!("{v}: {:?}", back.pages[0].layers[0].shapes[0].kind);
+            };
+            assert_eq!(contents[0].fill, Fill::Solid(Color::rgb8(30, 160, 90)), "{v}");
+        }
+    }
+}
+
 #[test]
 fn txtj_holds_the_three_line_breaking_tables() {
     let t = txtj();
@@ -2362,6 +2500,49 @@ fn curve_nodes_carry_the_marks_of_version_16_files() {
     let mut coords = c.done();
     mark_nodes(&mut coords);
     assert_eq!(&coords[4 + 8 * 4..], &[0x04, 0xc0, 0xc0, 0x94]);
+}
+
+#[test]
+fn a_line_of_no_length_alone_is_kept() {
+    // A dimension's extension lines can be lines of no length: saving
+    // to .cdr left the whole object out (306 of them lost in one file).
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut p = BezPath::new();
+    p.move_to((30.0, 40.0));
+    p.line_to((30.0, 40.0));
+    let mut dot = Shape::new(
+        ids.shape(),
+        ShapeKind::Path {
+            path: p,
+            closed: false,
+        },
+    );
+    dot.stroke = Some(Stroke::new(Color::BLACK, 0.2));
+    let mut q = BezPath::new();
+    q.move_to((10.0, 10.0));
+    q.line_to((50.0, 10.0));
+    let mut line = Shape::new(
+        ids.shape(),
+        ShapeKind::Path {
+            path: q,
+            closed: false,
+        },
+    );
+    line.stroke = Some(Stroke::new(Color::BLACK, 0.2));
+    doc.pages[0].layers[0].shapes = vec![dot, line];
+    doc.set_ids(ids);
+    for v in versions() {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let shapes = &back.pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 2, "{v}: {:?}", rep.warnings);
+        let b = shapes[0].bounds();
+        assert!(
+            (b.x0 - 30.0).abs() < 0.01 && (b.y0 - 40.0).abs() < 0.01 && b.width() < 0.01,
+            "{v}: {b:?}"
+        );
+    }
 }
 
 #[test]
@@ -2520,7 +2701,9 @@ fn gradient_options_are_written_as_the_closest_plain_gradient() {
     doc.set_ids(ids);
     for v in [7u16, 13, 17] {
         let bytes = document_to_cdr_version(&doc, v);
-        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        // What other programs see: the package's own member gives
+        // TraceDraw the object back.
+        let back = open_as_drawn(&bytes);
         let fills: Vec<Fountain> = back.pages[0].layers[0]
             .shapes
             .iter()
@@ -3152,7 +3335,9 @@ fn fills_not_written_yet_go_out_as_their_mean_colour() {
         let doc = doc_with(vec![r]);
         for v in versions() {
             let bytes = document_to_cdr_version(&doc, v);
-            let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+            // What other programs see: the package's own member gives
+            // TraceDraw the object back.
+            let back = open_as_drawn(&bytes);
             let got = back.pages[0].layers[0].shapes[0]
                 .fill
                 .preview_color()
@@ -3214,7 +3399,9 @@ fn a_mesh_fill_goes_out_as_its_mean_colour_and_is_counted() {
     assert_eq!(mesh_fills_kept_as_one_colour(&doc_with(Vec::new())), 0);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
-        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        // What other programs see: the package's own member gives
+        // TraceDraw the object back.
+        let back = open_as_drawn(&bytes);
         let got = back.pages[0].layers[0].shapes[0]
             .fill
             .preview_color()
@@ -3246,6 +3433,66 @@ fn a_page_background_colour_round_trips_from_version_21() {
         } else {
             assert_eq!(bg, None, "{v}");
         }
+    }
+}
+
+/// From version 16 a hidden layer goes out with its objects and its
+/// state as flags, so do a locked layer and one kept from print, as
+/// files of version 27 hold them (#2850); before, a hidden layer goes
+/// out empty and the other states plain.
+#[test]
+fn layer_state_and_hidden_layer_objects_are_kept_from_version_16() {
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let shape = |ids: &mut tracedraw_core::id::IdSource, x: f64| {
+        let mut r = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(x, 10.0, x + 20.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        r.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+        r
+    };
+    doc.pages[0].layers[0].shapes = vec![shape(&mut ids, 10.0)];
+    let mut hidden = Layer::new(ids.layer(), "Hidden");
+    hidden.visible = false;
+    hidden.shapes = vec![shape(&mut ids, 40.0), shape(&mut ids, 70.0)];
+    let mut locked = Layer::new(ids.layer(), "Locked");
+    locked.locked = true;
+    locked.shapes = vec![shape(&mut ids, 100.0)];
+    let mut no_print = Layer::new(ids.layer(), "No print");
+    no_print.printable = false;
+    no_print.shapes = vec![shape(&mut ids, 130.0)];
+    doc.pages[0].layers.extend([hidden, locked, no_print]);
+    doc.set_ids(ids);
+    for v in versions() {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+        assert_eq!(rep.skipped_objects, 0, "{v}: {:?}", rep.warnings);
+        let layer = |name: &str| {
+            back.pages[0]
+                .layers
+                .iter()
+                .find(|l| l.name == name)
+                .unwrap_or_else(|| panic!("{v}: no layer {name}"))
+                .clone()
+        };
+        let (h, l, p) = (layer("Hidden"), layer("Locked"), layer("No print"));
+        assert_eq!(layer("Ink").shapes.len(), 1, "{v}");
+        if v < 16 {
+            assert!(h.shapes.is_empty(), "{v}");
+            continue;
+        }
+        assert!(!h.visible, "{v}");
+        assert_eq!(h.shapes.len(), 2, "{v}");
+        assert!(h.shapes.iter().all(|s| s.visible), "{v}");
+        assert!(l.locked && l.visible && l.printable, "{v}");
+        assert_eq!(l.shapes.len(), 1, "{v}");
+        assert!(!p.printable && p.visible && !p.locked, "{v}");
+        assert_eq!(p.shapes.len(), 1, "{v}");
     }
 }
 
@@ -3348,13 +3595,12 @@ fn bitmap_objects_carry_their_pixel_size() {
         );
         assert_eq!([i(32), i(36), i(40)], [24 << 16 | 2, 3, 2], "{v}");
         // The image's number among the bitmap objects' images (never 0 in
-        // files) and its id; then 0, 0, -1, 0, 0.
-        // Before version 14 the number stays 0 (no file of those
-        // versions with a bitmap was seen).
-        let number = if v >= 14 { 1 } else { 0 };
+        // files) and its id; then 0, 0, -1, 0, 0. In every version: a
+        // version 13 file with the number 0 opened without its pictures
+        // (#3696, #3698).
         assert_eq!(
             [i(44), i(48), i(52), i(56), i(60)],
-            [number, 1, 0, 0, -1],
+            [1, 1, 0, 0, -1],
             "{v}"
         );
         // The crop outline: the box as five points with a node byte each,
@@ -3527,14 +3773,10 @@ fn bitmap_boxes_start_at_the_origin_and_their_transform_places_them() {
     clipped.fill = Fill::None;
     clipped.stroke = None;
     for v in versions() {
-        // Before version 14 the box stays where the shape's rectangle is
-        // (no file of those versions with a bitmap was seen).
-        let (ox, oy) = if v >= 14 {
-            (0, 0)
-        } else {
-            (1_000_000, 500_000)
-        };
-        let want_box = [ox, oy + 200_000, ox + 400_000, oy];
+        // In every version: a version 13 file with the box where the
+        // shape's rectangle is opened without its cropped and converted
+        // pictures (#3696, #3698).
+        let want_box = [0, 200_000, 400_000, 0];
         let plain = document_to_cdr_version(&doc_with(vec![bm.clone()]), v);
         let b = bitmap_coords(&plain);
         let i = |at: usize| i32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"));
@@ -3574,7 +3816,7 @@ fn bitmap_boxes_start_at_the_origin_and_their_transform_places_them() {
         for k in 0..n {
             let (x, y) = (i(count_at + 4 + k * 8), i(count_at + 8 + k * 8));
             assert!(
-                (ox - 1..=ox + 400_001).contains(&x) && (oy - 1..=oy + 200_001).contains(&y),
+                (-1..=400_001).contains(&x) && (-1..=200_001).contains(&y),
                 "{v}: point {k} at ({x}, {y}) outside the image box"
             );
         }
@@ -5444,6 +5686,90 @@ fn single_run_colours_round_trip() {
     }
 }
 
+/// A text whose letters have an outline of their own (orange, 0.5 mm)
+/// and one whose second run has one keep them through a version 16+
+/// save (#4055: the outline was written with width 0 and lost); a run
+/// without one leaves the object's outline on its letters.
+#[test]
+fn character_outlines_round_trip() {
+    use tracedraw_core::{LineJoin, Stroke};
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let orange = Color::cmyk_pct(0.0, 60.0, 100.0, 0.0);
+    let mut rim = Stroke::new(orange, 0.5);
+    rim.join = LineJoin::Round;
+    let mut whole = TextSpan::new("Gh bdorln", "Arial", 40.0);
+    whole.outline = Some(rim.clone());
+    let plain = TextSpan::new("Plain ", "Arial", 24.0);
+    let mut rimmed = TextSpan::new("rimmed", "Arial", 24.0);
+    rimmed.outline = Some(rim.clone());
+    doc.pages[0].layers[0].shapes = vec![
+        text_shape(&mut ids, vec![whole], TextAlign::Left),
+        text_shape(&mut ids, vec![plain, rimmed], TextAlign::Left),
+    ];
+    doc.set_ids(ids);
+    let outline_at = |s: &Shape, i: usize| {
+        let ShapeKind::Text { spans, .. } = &s.kind else {
+            panic!("{:?}", s.kind);
+        };
+        let mut at = 0;
+        for sp in spans {
+            let n = sp.text.chars().count();
+            if i < at + n {
+                return sp.outline.clone();
+            }
+            at += n;
+        }
+        panic!("letter {i} past {spans:?}");
+    };
+    for v in versions().into_iter().filter(|v| *v >= 16) {
+        let (back, rep) =
+            crate::open_bytes(&document_to_cdr_version(&doc, v), "back").expect("reads back");
+        let read = &back.pages[0].layers[0].shapes;
+        assert_eq!(read.len(), 2, "{v}: {:?}", rep.warnings);
+        for (s, i) in [(&read[0], 0), (&read[0], 8), (&read[1], 8)] {
+            let got = outline_at(s, i).unwrap_or_else(|| panic!("{v}: letter {i} has no outline {:?}", s.kind));
+            assert!((got.width - 0.5).abs() < 1e-3, "{v}: {got:?}");
+            assert_eq!(got.color.to_rgb8(), orange.to_rgb8(), "{v}");
+            assert_eq!(got.join, LineJoin::Round, "{v}");
+        }
+        assert_eq!(outline_at(&read[1], 0), None, "{v}: the plain run");
+    }
+}
+
+/// A character outline centred, inside or outside the letters keeps its
+/// place through a version 16+ save (#4356: every place was written as
+/// centred, and read as centred); the style string's `justification`
+/// is 0, 1 or 2, and a code not known reads centred.
+#[test]
+fn character_outline_places_round_trip() {
+    use tracedraw_core::{OutlinePosition, Stroke};
+    for place in OutlinePosition::ALL {
+        let mut doc = doc_with(Vec::new());
+        let mut ids = doc.ids().clone();
+        let mut rim = Stroke::new(Color::rgb8(255, 0, 0), 1.2);
+        rim.position = place;
+        let mut span = TextSpan::new("Outlined", "Arial", 40.0);
+        span.outline = Some(rim.clone());
+        doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, vec![span], TextAlign::Left)];
+        doc.set_ids(ids);
+        let code = crate::text::outline_position_code(place);
+        let json = character_outline_json(Ver(24), Some(&rim));
+        assert!(json.contains(&format!(r#""justification":"{code}""#)), "{json}");
+        for v in versions().into_iter().filter(|v| *v >= 16) {
+            let (back, _) =
+                crate::open_bytes(&document_to_cdr_version(&doc, v), "back").expect("reads back");
+            let ShapeKind::Text { spans, .. } = &back.pages[0].layers[0].shapes[0].kind else {
+                panic!("{v}: a text");
+            };
+            let got = spans[0].outline.as_ref().expect("the outline");
+            assert_eq!(got.position, place, "{v}");
+        }
+    }
+    assert_eq!(crate::text::outline_position(Some(7.0)), OutlinePosition::Center);
+    assert_eq!(crate::text::outline_position(None), OutlinePosition::Center);
+}
+
 /// A text of two colours in one line (two runs, each with a colour of
 /// its own) names its font in each run's style the way the paragraph's
 /// default style does, every member included (character set, technology,
@@ -5496,7 +5822,7 @@ fn runs_of_their_own_colour_name_their_font_as_the_paragraph_does() {
     let run = |v: u16, colour: &str| {
         format!(
             r#"{{"character":{{"fill":{{"type":"1","overprint":"0","secondaryColor":"CMYK,USER,0,0,0,0,100,00000000-0000-0000-0000-000000000000","primaryColor":"{colour}","screenSpec":"0,0,45000000,60,0"}},"angle":"0","outline":{},"RTL":{},"latin":{},"h_shift":"0","v_shift":"0","farEast":{}}}}}"#,
-            character_outline_json(Ver(v)),
+            character_outline_json(Ver(v), None),
             font(v, 178),
             font(v, 0),
             font(v, 128)
@@ -6487,13 +6813,19 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// does (#98, #1139), and the interoperability drawing has named groups.
 /// Without the names the stream is what #1139 pinned (0x7e7f333076ad70a3
 /// for 14, 0x88ab5fb328ef43e3 for 15).
+///
+/// And again: the bold and the italic run of the drawing's text carry
+/// their style flags (flag 0x02 of their records), as the runs of a file
+/// that program saves do, and no longer lose their weight and slant
+/// there (#1139). Before: 0x6f15b56f9563faf2 for 14, 0x0128bfeccf21449c
+/// for 15.
 #[test]
 fn versions_14_and_15_are_written_as_before() {
     use std::io::Read as _;
     let doc = interop_document();
     for (v, want) in [
-        (14u16, 0x6f15_b56f_9563_faf2u64),
-        (15, 0x0128_bfec_cf21_449c),
+        (14u16, 0x4580_a816_71c9_8638u64),
+        (15, 0xad05_770f_3873_d5db),
     ] {
         let bytes = document_to_cdr_version(&doc, v);
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
@@ -6730,6 +7062,9 @@ fn txsm_first_paragraph(d: &[u8], v: u16) -> (Vec<(u16, u8)>, Vec<u8>) {
     for _ in 0..n {
         let (count, flags) = (u16_at(at), d[at + 2]);
         at += 3 + usize::from(v >= 8);
+        if flags & 0x02 != 0 {
+            at += 4;
+        }
         if flags & 0x04 != 0 {
             at += 4;
         }
@@ -6745,14 +7080,17 @@ fn txsm_first_paragraph(d: &[u8], v: u16) -> (Vec<(u16, u8)>, Vec<u8>) {
     (records, numbers)
 }
 
-/// Before version 14 a paragraph's records list its distinct looks (size
-/// and fill), the paragraph's own first with the paragraph end counted,
-/// and every letter numbers its record in its description (the 4-byte
-/// descriptions of versions 7 to 11 too), as the files of those versions
-/// saved by the program that reads them have it: "Runs: bold red and
-/// italic" is two records, 17 (18 here, with the end) and 8 letters, the
-/// red ones numbered 1. Versions 14 and 15 keep one record per run, which
-/// opens there.
+/// Before version 14 a paragraph's records list its distinct looks (size,
+/// fill and style flags), the paragraph's own first with the paragraph end
+/// counted, and every letter numbers its record in its description (the
+/// 4-byte descriptions of versions 7 to 11 too), as the files of those
+/// versions saved by the program that reads them have it: "Runs: bold red
+/// and italic" saved there in version 7 is three records, 12 letters with
+/// the end, 6 italic (flag 0x02, code 0x80) and 8 bold (0x02, code 0x1000)
+/// and red (0x40) (#1139; the bold and italic records were left out and
+/// the runs lost their weight and slant). Versions 14 and 15 keep one
+/// record per run, which opens there, the bold and italic runs with their
+/// style flags.
 #[test]
 fn text_records_before_14_list_the_looks_and_number_the_letters() {
     let mut ids = tracedraw_core::id::IdSource::default();
@@ -6783,14 +7121,15 @@ fn text_records_before_14_list_the_looks_and_number_the_letters() {
         let (records, numbers) = txsm_first_paragraph(&rec.expect("a text record"), v);
         let repeat = |n: u8, k: usize| std::iter::repeat_n(n, k);
         if v < 14 {
-            assert_eq!(records, [(18, 0x00), (8, 0x40)], "{v}");
+            assert_eq!(records, [(12, 0x00), (8, 0x42), (6, 0x02)], "{v}");
             let want: Vec<u8> = repeat(0, 6)
                 .chain(repeat(1, 8))
-                .chain(repeat(0, 11))
+                .chain(repeat(0, 5))
+                .chain(repeat(2, 6))
                 .collect();
             assert_eq!(numbers, want, "{v}");
         } else {
-            assert_eq!(records, [(6, 0x00), (8, 0x40), (5, 0x00), (7, 0x00)], "{v}");
+            assert_eq!(records, [(6, 0x00), (8, 0x42), (5, 0x00), (7, 0x02)], "{v}");
             let want: Vec<u8> = repeat(0, 6)
                 .chain(repeat(1, 8))
                 .chain(repeat(2, 5))
@@ -6810,6 +7149,18 @@ fn text_records_before_14_list_the_looks_and_number_the_letters() {
             .find(|s| s.fill == Some(Fill::Solid(Color::rgb8(204, 0, 0))))
             .unwrap_or_else(|| panic!("{v}: no red run in {spans:?}"));
         assert_eq!(red.text, "bold red", "{v}");
+        assert!(red.bold && !red.italic, "{v}: {spans:?}");
+        let italic = spans
+            .iter()
+            .find(|s| s.text == "italic")
+            .unwrap_or_else(|| panic!("{v}: no italic run in {spans:?}"));
+        assert!(italic.italic && !italic.bold, "{v}: {spans:?}");
+        for plain in spans
+            .iter()
+            .filter(|s| s.text.trim() == "Runs:" || s.text.trim() == "and")
+        {
+            assert!(!plain.bold && !plain.italic, "{v}: {spans:?}");
+        }
     }
 }
 
@@ -6936,8 +7287,10 @@ fn a_contour_opens_live_again() {
         offset: 2.0,
         outside: true,
         to_center: false,
+        both: false,
         fill_to: Color::rgb8(0, 0, 255),
         outline_to: None,
+        fill_end_to: None,
         color_blend: 0,
         corners: None,
         accel_objects: 0.0,
@@ -7695,7 +8048,7 @@ fn paragraph_columns_round_trip_from_version_16() {
                 ..ParagraphStyle::default()
             }
         ),
-        r#"{"frame":{"columns":"330000,40000,330000,0","equalWidthColumns":"1","rtlColumns":"0","v_justify":"0"}}"#
+        r#"{"frame":{"columns":"330000,40000|330000,0","equalWidthColumns":"1","rtlColumns":"0","v_justify":"0"}}"#
     );
 }
 
@@ -8859,6 +9212,97 @@ fn a_nonzero_curve_keeps_its_overlaps_filled_through_a_save() {
     }
 }
 
+/// Text fitted to a path goes out as the outline of its letters, and
+/// that outline fills with the nonzero rule as the text does (#2733):
+/// read back from version 16 on it fills nonzero; written as even-odd,
+/// the program that opened the file showed holes where letters overlap.
+#[test]
+fn text_fitted_to_a_path_goes_out_filling_nonzero() {
+    use tracedraw_core::shaping::FillRule;
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut t = text_shape(
+        &mut ids,
+        vec![TextSpan::new("Overlap", "Arial", 24.0)],
+        TextAlign::Left,
+    );
+    let mut arc = BezPath::new();
+    arc.move_to((0.0, 0.0));
+    arc.curve_to((20.0, 30.0), (60.0, 30.0), (80.0, 0.0));
+    if let ShapeKind::Text { on_path, .. } = &mut t.kind {
+        *on_path = Some(tracedraw_core::document::TextOnPath {
+            path: arc,
+            ..Default::default()
+        });
+    }
+    assert!(!t.local_path().elements().is_empty(), "letters drawn");
+    doc.pages[0].layers[0].shapes = vec![t];
+    doc.set_ids(ids);
+    for v in versions().filter(|v| *v >= 16) {
+        let (back, rep) =
+            crate::open_bytes(&document_to_cdr_version(&doc, v), "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        assert!(
+            matches!(s.kind, ShapeKind::Path { .. }),
+            "{v}: {:?}",
+            rep.warnings
+        );
+        assert_eq!(s.fill_rule, FillRule::NonZero, "{v}");
+    }
+}
+
+/// A curve that fills nonzero goes out, in every version, as the outline
+/// of the area it covers (#2733): from version 16 the program that read
+/// the files still filled such curves even-odd, with holes where their
+/// parts overlap, although the style string held `winding` "1". The
+/// winding is kept, so the curve reads back nonzero; two overlapping
+/// squares come back as one outline of their union.
+#[test]
+fn a_nonzero_curve_goes_out_as_the_area_it_fills() {
+    use tracedraw_core::shaping::FillRule;
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut p = BezPath::new();
+    for x in [0.0, 20.0] {
+        p.move_to((x, 0.0));
+        p.line_to((x + 40.0, 0.0));
+        p.line_to((x + 40.0, 40.0));
+        p.line_to((x, 40.0));
+        p.close_path();
+    }
+    let mut c = Shape::new(
+        ids.shape(),
+        ShapeKind::Path {
+            path: p,
+            closed: true,
+        },
+    );
+    c.fill = Fill::Solid(Color::BLACK);
+    c.fill_rule = FillRule::NonZero;
+    c.transform = Affine::translate((50.0, 30.0));
+    doc.pages[0].layers[0].shapes = vec![c];
+    doc.set_ids(ids);
+    for v in versions() {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        let ShapeKind::Path { path, .. } = &s.kind else {
+            panic!("{v}: {:?} {:?}", s.kind, rep.warnings);
+        };
+        let starts = path
+            .elements()
+            .iter()
+            .filter(|e| matches!(e, PathEl::MoveTo(_)))
+            .count();
+        assert_eq!(starts, 1, "{v}: one outline of the union");
+        let area = (s.transform * path.clone()).area().abs();
+        assert!((area - 2400.0).abs() < 24.0, "{v}: area {area}");
+        if v >= 16 {
+            assert_eq!(s.fill_rule, FillRule::NonZero, "{v}");
+        }
+    }
+}
+
 /// From version 16 the `font` records are the faces the text uses, and
 /// the style table names the first of them: the file of #1733 that
 /// program saved for bold "Khand" text has one Khand record, the bold
@@ -9059,4 +9503,1307 @@ fn vertical_text_round_trips_through_the_at_face() {
         spans.iter().all(|s| s.font_family == "Verdana"),
         "{spans:?}"
     );
+}
+
+/// Every face a saved file names is a face it describes and embeds:
+/// each `font` record has a font table entry of the same number and
+/// flags, each run style's font, weight and slant is one of the records,
+/// and each embedded member's face block names its table entry's family
+/// and face. The five reports of embedded fonts asked for by the program
+/// that reads the files (#1009, #1055, #1455, #1467, #1484) were each a
+/// name of one of these kinds left without its match (a plain record for
+/// a face neither used nor embedded, an italic record for an upright
+/// file, a weight the font table did not list). Checked for each mix of
+/// bold, italic and underline, with the family's regular and bold files
+/// installed and with its bold file alone, as the reporter had Khand.
+#[test]
+fn every_face_a_saved_file_names_is_described_and_embedded() {
+    use std::io::Read;
+    const REGULAR: &[u8] =
+        include_bytes!("../../../../apps/tracedraw/assets/fonts/Selawik-Regular.ttf");
+    const BOLD: &[u8] = include_bytes!("../../../../apps/tracedraw/assets/fonts/Selawik-Bold.ttf");
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("u32"));
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().expect("u16"));
+    for bold_only in [false, true] {
+        for (bold, italic, underline) in (0..8).map(|k| (k & 1 != 0, k & 2 != 0, k & 4 != 0)) {
+            let case = format!("bold only {bold_only}, b{bold} i{italic} u{underline}");
+            let mut ids = tracedraw_core::id::IdSource::default();
+            let mut span = TextSpan::new("Text", "Selawik", 20.0);
+            span.bold = bold;
+            span.italic = italic;
+            if underline {
+                span.underline = tracedraw_core::document::LineStyle::SingleThin;
+            }
+            let doc = doc_with(vec![text_shape(&mut ids, vec![span], TextAlign::Left)]);
+            // The file that draws the face, as the app finds it: the bold
+            // file for every style when it is the only one installed.
+            let file = if bold || bold_only { BOLD } else { REGULAR };
+            let previews = Previews {
+                fonts: vec![FontFace {
+                    family: "Selawik".into(),
+                    bold,
+                    italic,
+                    data: Some(std::sync::Arc::new(file.to_vec())),
+                }],
+                embed_fonts: true,
+                ..Default::default()
+            };
+            let bytes = document_to_cdr_version_with(&doc, NEWEST_VERSION, &previews);
+            let (_, tree, riff) = chunk_ids(&bytes);
+            let mut records = Vec::new();
+            tree.root.walk(&mut |ch, _| {
+                if ch.id_str() == "font" {
+                    let d = tree.data(&riff, ch);
+                    records.push((u16_at(d, 0), u32_at(d, 4)));
+                }
+            });
+            let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+            let mut read = |name: &str| {
+                let mut out = Vec::new();
+                z.by_name(name)
+                    .expect(name)
+                    .read_to_end(&mut out)
+                    .expect("read");
+                out
+            };
+            // The font table: number, flags, family and embedded flag.
+            let table = read("font/fontTable.dat");
+            let mut entries = Vec::new();
+            let mut at = 12;
+            for _ in 0..u32_at(&table, 8) {
+                let size = u32_at(&table, at + 4) as usize;
+                let e = &table[at + 8..at + 8 + size];
+                let len = u32_at(e, 18) as usize;
+                let family = String::from_utf16_lossy(
+                    &(0..len.saturating_sub(1))
+                        .map(|k| u16_at(e, 22 + 2 * k))
+                        .collect::<Vec<_>>(),
+                );
+                let mut q = 22 + 2 * len + 1;
+                q += 4 + 2 * u32_at(e, q) as usize;
+                entries.push((u16_at(e, 0), u32_at(e, 4), family, u32_at(e, q) == 1));
+                at += 8 + size;
+            }
+            for (id, flags) in &records {
+                assert!(
+                    entries.iter().any(|(n, f, _, _)| n == id && f == flags),
+                    "{case}: record {id} {flags:#x} has no table entry: {entries:?}"
+                );
+            }
+            // Each embedded member names its entry's family and face.
+            let embedded: Vec<_> = entries.iter().filter(|e| e.3).collect();
+            assert_eq!(embedded.len(), 1, "{case}: {entries:?}");
+            let member = read("embed/embedding0");
+            let family = String::from_utf16_lossy(
+                &(0..32)
+                    .map(|k| u16_at(&member, 2067 + 2 * k))
+                    .take_while(|&c| c != 0)
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(family, embedded[0].2, "{case}");
+            assert_eq!(u32_at(&member, 2163), embedded[0].1 & 0x3ffff, "{case}");
+            // The face block is the face the file holds.
+            let own = if file == BOLD { 0x1000 } else { 0x40 };
+            assert_eq!(u32_at(&member, 2163), own, "{case}");
+            // Every run style names one of the records.
+            let page = String::from_utf8_lossy(&read("content/data/page1.dat")).into_owned();
+            let mut styles = 0;
+            for part in page.split("\"latin\":{").skip(1) {
+                let body = &part[..part.find('}').unwrap_or(part.len())];
+                let member = |key: &str| {
+                    let k = format!("\"{key}\":\"");
+                    body.find(&k).map(|i| {
+                        let rest = &body[i + k.len()..];
+                        rest[..rest.find('"').unwrap_or(0)].to_string()
+                    })
+                };
+                let weight: u32 = member("weight")
+                    .and_then(|w| w.parse().ok())
+                    .expect("weight");
+                let slant = member("italic").as_deref() == Some("1");
+                let lines = member("underline").as_deref().is_some_and(|u| u != "0");
+                let code =
+                    if slant { weight << 1 } else { weight } | if lines { 0x40000 } else { 0 };
+                assert!(
+                    records.iter().any(|(_, f)| *f == code),
+                    "{case}: a run names {code:#x}, records {records:x?}"
+                );
+                styles += 1;
+            }
+            assert!(styles > 0, "{case}: no run style in {page}");
+        }
+    }
+}
+
+/// A locked object is written with bit 0x10 of byte 0 of its `flgs`, as
+/// a version 21 file flags its locked text ([0x10, 2, 0, 8], the object
+/// beside it [0, 2, 0, 8]), and reads back locked; the others stay free
+/// (#2347).
+#[test]
+fn locked_objects_stay_locked() {
+    let mut doc = Document::new("w", Size::new(200.0, 100.0));
+    let mut ids = doc.ids().clone();
+    let rect = |ids: &mut tracedraw_core::id::IdSource, x: f64| {
+        Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(x, 20.0, x + 30.0, 50.0),
+                radius: 0.0,
+                corners: None,
+            },
+        )
+    };
+    let mut locked = rect(&mut ids, 10.0);
+    locked.locked = true;
+    locked.name = Some("locked".into());
+    let mut free = rect(&mut ids, 60.0);
+    free.name = Some("free".into());
+    doc.set_ids(ids);
+    doc.pages[0].layers[0].shapes = vec![locked, free];
+    for v in [7u16, 9, 13, 15, 16, 19, 21, 27] {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (_, tree, riff) = chunk_ids(&bytes);
+        let mut flags = Vec::new();
+        tree.root.walk(&mut |c, _| {
+            if c.list_type_str().as_deref().map(str::trim) == Some("obj") {
+                if let Some(f) = c.find(b"flgs") {
+                    flags.push(tree.data(&riff, f).to_vec());
+                }
+            }
+        });
+        flags.sort();
+        assert_eq!(flags, [vec![0, 2, 0, 8], vec![0x10, 2, 0, 8]], "{v}");
+        let back = open_as_drawn(&bytes);
+        let shapes = &back.pages[0]
+            .layers
+            .iter()
+            .find(|l| !l.shapes.is_empty())
+            .expect("layer")
+            .shapes;
+        let by_name = |n: &str| {
+            shapes
+                .iter()
+                .find(|s| s.name.as_deref() == Some(n))
+                .unwrap_or_else(|| panic!("{v}: no {n}"))
+        };
+        assert!(by_name("locked").locked, "{v}");
+        assert!(!by_name("free").locked, "{v}");
+    }
+}
+
+/// Artistic text under an envelope stays text in the files of version 16
+/// and later (#2432): the text record is written as it is, its `trfd`
+/// holds the envelope after the matrix that places it and an `envd`
+/// after the `trfd` holds the frame, as files keep an envelope. It was
+/// written as the curves the envelope draws, which other programs show
+/// as one curve. Other readers bend the text by the frame; TraceDraw
+/// opens the text with its envelope as it was, from the package's own
+/// member; before version 16 it is still written as curves.
+#[test]
+fn enveloped_artistic_text_is_written_as_enveloped_text() {
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut t = text_shape(
+        &mut ids,
+        vec![TextSpan::new("Envelope", "Arial", 24.0)],
+        TextAlign::Left,
+    );
+    t.transform = Affine::new([1.5, 0.0, 0.0, 1.5, 30.0, 120.0]);
+    let local = t.local_path().bounding_box();
+    let mut frame = tracedraw_core::envelope::Frame::around(local);
+    // The middle of the bottom side pulled down, the top's pushed up.
+    frame.nodes[1].y -= 6.0;
+    frame.nodes[5].y += 6.0;
+    let envelope = tracedraw_core::live::Effect::from_envelope(
+        &frame,
+        false,
+        tracedraw_core::envelope::Mapping::Putty,
+    );
+    t.effects = vec![envelope.clone()];
+    doc.pages[0].layers[0].shapes = vec![t.clone()];
+    doc.set_ids(ids);
+    let bent = t.bounds();
+    let page_frame = frame.transformed(t.transform);
+    for v in versions() {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+        assert_eq!(rep.skipped_objects, 0, "{v}: {:?}", rep.warnings);
+        let read = &back.pages[0].layers[0].shapes;
+        assert_eq!(read.len(), 1, "{v}: {read:?}");
+        let (ids, _, _) = chunk_ids(&bytes);
+        let envds = ids.iter().filter(|i| i.trim() == "envd").count();
+        if v < 16 {
+            assert_eq!(envds, 0, "{v}");
+            continue;
+        }
+        assert_eq!(envds, 1, "{v}");
+        // TraceDraw: the text with its envelope, as it was.
+        assert!(
+            matches!(read[0].kind, ShapeKind::Text { .. }),
+            "{v}: {:?}",
+            read[0].kind
+        );
+        // (The member's numbers come back to within a rounding.)
+        let [e] = read[0].effects.as_slice() else {
+            panic!("{v}: {:?}", read[0].effects);
+        };
+        let kept = e.envelope_frame().expect("a frame");
+        assert_eq!(kept.corners, frame.corners, "{v}");
+        for (g, w) in kept
+            .nodes
+            .iter()
+            .chain(kept.handles.iter().flatten())
+            .zip(frame.nodes.iter().chain(frame.handles.iter().flatten()))
+        {
+            assert!((*g - *w).hypot() < 1e-9, "{v}: {g:?} {w:?}");
+        }
+        assert_eq!(read[0].transform, t.transform, "{v}");
+        assert!(
+            near(read[0].bounds(), bent, 0.05),
+            "{v}: {:?} {bent:?}",
+            read[0].bounds()
+        );
+        // Another reader: still text, bent by the file's envelope into
+        // the same frame on the page.
+        let plain = open_as_drawn(&bytes);
+        let shown = &plain.pages[0].layers[0].shapes;
+        assert_eq!(shown.len(), 1, "{v}");
+        assert!(
+            matches!(shown[0].kind, ShapeKind::Text { .. }),
+            "{v}: {:?}",
+            shown[0].kind
+        );
+        let [e] = shown[0].effects.as_slice() else {
+            panic!("{v}: {:?}", shown[0].effects);
+        };
+        let got = e
+            .envelope_frame()
+            .expect("a frame")
+            .transformed(shown[0].transform);
+        assert_eq!(got.nodes.len(), page_frame.nodes.len(), "{v}");
+        let mut got_nodes = got.nodes.clone();
+        let mut want_nodes = page_frame.nodes.clone();
+        let key = |p: &Point| ((p.x * 100.0).round() as i64, (p.y * 100.0).round() as i64);
+        got_nodes.sort_by_key(key);
+        want_nodes.sort_by_key(key);
+        for (g, w) in got_nodes.iter().zip(&want_nodes) {
+            assert!((*g - *w).hypot() < 0.01, "{v}: {g:?} {w:?}");
+        }
+        assert!(
+            near(shown[0].bounds(), bent, 0.1),
+            "{v}: {:?} {bent:?}",
+            shown[0].bounds()
+        );
+    }
+}
+
+/// A picture in a frame given a transparency keeps it when saved: the
+/// clip frame's opacity, and its graded transparency from version 16,
+/// go to the container, whose transparency covers the picture. The
+/// frame shape's own was written, so the picture was saved opaque
+/// (#2513).
+#[test]
+fn a_picture_in_a_frame_keeps_its_transparency() {
+    let png = {
+        let mut pm = tiny_skia::Pixmap::new(4, 4).expect("pixmap");
+        pm.fill(tiny_skia::Color::from_rgba8(10, 20, 30, 255));
+        pm.encode_png().expect("png")
+    };
+    let framed = |graded: bool| {
+        let mut doc = doc_with(Vec::new());
+        let mut ids = doc.ids().clone();
+        let mut bm = Shape::new(
+            ids.shape(),
+            ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 100.0, 50.0),
+                width_px: 4,
+                height_px: 4,
+                png: png.clone().into(),
+                fx: None,
+            },
+        );
+        bm.fill = Fill::None;
+        bm.stroke = None;
+        let mut frame = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 90.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        frame.fill = Fill::None;
+        frame.stroke = None;
+        let mut pc = Shape::new(
+            ids.shape(),
+            ShapeKind::ClipFrame {
+                frame: Box::new(frame),
+                contents: vec![bm],
+            },
+        );
+        pc.fill = Fill::None;
+        pc.stroke = None;
+        if graded {
+            let mask = Fill::linear(
+                tracedraw_core::Color::rgb8(255, 255, 255),
+                tracedraw_core::Color::rgb8(0, 0, 0),
+                0.0,
+            );
+            pc.effects.push(tracedraw_core::live::Effect::Transparency {
+                mask,
+                merge: tracedraw_core::live::MergeMode::Normal,
+                target: 2,
+            });
+        } else {
+            pc.opacity = 0.3;
+        }
+        doc.pages[0].layers[0].shapes = vec![pc];
+        doc.set_ids(ids);
+        doc
+    };
+    let uniform = framed(false);
+    // Versions 13 to 15 write no transparency for any object (their
+    // tagged record is not known).
+    for v in versions().into_iter().filter(|v| !(13..=15).contains(v)) {
+        let bytes = document_to_cdr_version(&uniform, v);
+        let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        // On the clip frame, or on its frame where the reader leaves a
+        // container's transparency.
+        let got = match &s.kind {
+            ShapeKind::ClipFrame { frame, .. } if s.opacity > 0.999 => frame.opacity,
+            _ => s.opacity,
+        };
+        assert!((got - 0.3).abs() < 0.01, "{v}: {got} {:?}", rep.warnings);
+    }
+    // Graded (version 16+): the frame's style string holds it (version
+    // 16 packs its data, so the later ones are looked at).
+    let graded = framed(true);
+    for v in [20u16, 24, 26] {
+        use std::io::Read as _;
+        let bytes = document_to_cdr_version(&graded, v);
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+        let mut found = false;
+        for i in 0..z.len() {
+            let mut f = z.by_index(i).expect("entry");
+            let mut d = Vec::new();
+            f.read_to_end(&mut d).expect("member");
+            let t = String::from_utf8_lossy(&d);
+            found |= t.contains(r#""transparency":{"mode":"0","fill":{"type":"2""#);
+        }
+        assert!(found, "{v}");
+    }
+}
+
+#[test]
+fn radial_transparency_keeps_its_reach_through_a_file() {
+    // #2735: a radial transparency's scales are its radius in half sizes
+    // of the object, so the run reaches the same place when read back:
+    // our own run (to the box's corners) and one whose nodes place it.
+    use tracedraw_core::style::FountainHandles;
+    let b = Rect::new(10.0, 20.0, 50.0, 60.0);
+    let mut placed = tracedraw_core::Fountain::two(
+        tracedraw_core::FountainKind::Radial,
+        Color::WHITE,
+        Color::BLACK,
+        0.0,
+    );
+    let own = placed.clone();
+    placed.handles = Some(FountainHandles {
+        start: Point::new(0.0, 0.0),
+        end: Point::new(1.0, 0.0),
+        skew: Point::new(0.0, 1.0),
+    });
+    for mask in [own, placed] {
+        let mut doc = Document::new("w", Size::new(200.0, 100.0));
+        let mut ids = doc.ids().clone();
+        let mut r = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: b,
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        r.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+        r.effects.push(tracedraw_core::live::Effect::Transparency {
+            mask: Fill::Fountain(mask.clone()),
+            merge: tracedraw_core::live::MergeMode::Normal,
+            target: 2,
+        });
+        doc.pages[0].layers[0].shapes = vec![r];
+        doc.set_ids(ids);
+        let bytes = document_to_cdr_version(&doc, 21);
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        let f = s
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                tracedraw_core::live::Effect::Transparency {
+                    mask: Fill::Fountain(f),
+                    ..
+                } => Some(f.clone()),
+                _ => None,
+            })
+            .expect("mask");
+        use tracedraw_core::geometry::Shape as _;
+        let pb = (s.transform * s.local_path()).bounding_box();
+        // Where the run ends along the middle row, before and after.
+        let reach = |f: &tracedraw_core::Fountain, b: Rect| {
+            let h = f.handles.unwrap_or_else(|| f.default_handles(b));
+            let s = tracedraw_core::Fountain::rel_to_page(b, h.start);
+            let e = tracedraw_core::Fountain::rel_to_page(b, h.end);
+            (e - s).hypot()
+        };
+        let (want, got) = (reach(&mask, b), reach(&f, pb));
+        assert!((want - got).abs() < 0.01, "{want} vs {got}");
+    }
+}
+
+/// Each entry of a version 16+ package with `from` replaced by `to` (of
+/// the same length, so no chunk changes size), packed again without
+/// TraceDraw's own entries.
+fn package_with_bytes_replaced(bytes: &[u8], from: &[u8], to: &[u8]) -> (Vec<u8>, usize) {
+    use std::io::{Read, Write};
+    assert_eq!(from.len(), to.len());
+    let mut zin = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a package");
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut hits = 0;
+    for i in 0..zin.len() {
+        let mut e = zin.by_index(i).expect("entry");
+        let name = e.name().expect("name").to_string();
+        // What TraceDraw keeps for itself is left out, as another
+        // program's file would not have it.
+        if name.starts_with("tracedraw/") {
+            continue;
+        }
+        let mut data = Vec::new();
+        e.read_to_end(&mut data).expect("read");
+        let mut at = 0;
+        while let Some(p) = data[at..].windows(from.len()).position(|w| w == from) {
+            data[at + p..at + p + to.len()].copy_from_slice(to);
+            at += p + to.len();
+            hits += 1;
+        }
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        out.start_file(name, opts).expect("start");
+        out.write_all(&data).expect("write");
+    }
+    (out.finish().expect("finish").into_inner(), hits)
+}
+
+#[test]
+fn a_reversed_radial_transparency_reads_reversed() {
+    // #2736: a radial transparency reversed with Reverse Fill drew as the
+    // plain one, while the same one reversed by swapping its nodes'
+    // transparency drew as intended. A file whose transparency section
+    // runs its amounts from 1 down to 0 reads as the reversed one.
+    let circle = |mask: Fill| {
+        let mut doc = Document::new("w", Size::new(200.0, 100.0));
+        let mut ids = doc.ids().clone();
+        let mut s = Shape::new(
+            ids.shape(),
+            ShapeKind::Ellipse {
+                rect: Rect::new(10.0, 10.0, 50.0, 50.0),
+                arc: None,
+            },
+        );
+        s.fill = Fill::Solid(Color::BLACK);
+        s.effects.push(tracedraw_core::live::Effect::Transparency {
+            mask,
+            merge: tracedraw_core::live::MergeMode::Normal,
+            target: 2,
+        });
+        doc.pages[0].layers[0].shapes = vec![s];
+        doc.set_ids(ids);
+        doc
+    };
+    let radial = |a: Color, b: Color| {
+        Fill::Fountain(tracedraw_core::Fountain::two(
+            tracedraw_core::FountainKind::Radial,
+            a,
+            b,
+            0.0,
+        ))
+    };
+    let mask_of = |bytes: &[u8]| {
+        let (back, _) = crate::open_bytes(bytes, "back").expect("reads back");
+        back.pages[0].layers[0].shapes[0]
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                tracedraw_core::live::Effect::Transparency {
+                    mask: Fill::Fountain(f),
+                    ..
+                } => Some(f.stops.iter().map(|s| s.color).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .expect("mask")
+    };
+    // Opaque in the middle, see-through at the rim, and the other way.
+    let save = |a: Color, b: Color| {
+        let bytes = document_to_cdr_version(&circle(radial(a, b)), 21);
+        package_with_bytes_replaced(&bytes, b"-", b"-").0
+    };
+    let plain = save(Color::WHITE, Color::BLACK);
+    let swapped = save(Color::BLACK, Color::WHITE);
+    let (reversed, hits) = package_with_bytes_replaced(
+        &plain,
+        br#""startTransparency":"0","endTransparency":"1""#,
+        br#""startTransparency":"1","endTransparency":"0""#,
+    );
+    assert_eq!(hits, 1);
+    assert_ne!(mask_of(&plain), mask_of(&swapped));
+    assert_eq!(mask_of(&reversed), mask_of(&swapped));
+}
+
+/// The same picture placed several times is stored once and every copy
+/// opens again with it (#2923: a 17 MB file with repeated pictures saved
+/// as hundreds of MB, one image record per object). A copy at another
+/// box size keeps its own record.
+#[test]
+fn repeated_pictures_are_stored_once() {
+    let png: SharedBytes = {
+        let mut pm = tiny_skia::Pixmap::new(4, 3).expect("pixmap");
+        pm.fill(tiny_skia::Color::from_rgba8(200, 40, 90, 255));
+        pm.encode_png().expect("png").into()
+    };
+    let mut ids = tracedraw_core::id::IdSource::default();
+    let mut picture = |rect: Rect, png: SharedBytes, at: f64| {
+        let mut s = Shape::new(
+            ids.shape(),
+            ShapeKind::Bitmap {
+                rect,
+                width_px: 4,
+                height_px: 3,
+                png,
+                fx: None,
+            },
+        );
+        s.fill = Fill::None;
+        s.stroke = None;
+        s.transform = Affine::translate((at, 0.0));
+        s
+    };
+    let box_a = Rect::new(0.0, 0.0, 40.0, 30.0);
+    let shapes = vec![
+        picture(box_a, png.clone(), 0.0),
+        picture(box_a, png.clone(), 50.0),
+        // The same bytes held apart (as two opened copies would be).
+        picture(box_a, png.to_vec().into(), 100.0),
+        picture(Rect::new(0.0, 0.0, 20.0, 15.0), png.clone(), 150.0),
+    ];
+    let doc = doc_with(shapes);
+    for v in versions() {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (_, tree, riff) = chunk_ids(&bytes);
+        let mut records = 0;
+        tree.root.walk(&mut |c, _| {
+            if c.is(b"bmp ") && !tree.data(&riff, c).is_empty() {
+                records += 1;
+            }
+        });
+        assert_eq!(records, 2, "{v}: one record per distinct picture and size");
+        let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let shapes: Vec<&Shape> = back
+            .pages
+            .iter()
+            .flat_map(|p| p.layers.iter())
+            .flat_map(|l| l.shapes.iter())
+            .collect();
+        let pictures: Vec<&Shape> = shapes
+            .iter()
+            .copied()
+            .filter(|s| matches!(s.kind, ShapeKind::Bitmap { .. }))
+            .collect();
+        assert_eq!(pictures.len(), 4, "{v}: {:?}", rep.warnings);
+        let mut lefts: Vec<f64> = pictures.iter().map(|s| s.bounds().x0).collect();
+        lefts.sort_by(f64::total_cmp);
+        for (got, want) in lefts.iter().zip([0.0, 50.0, 100.0, 150.0]) {
+            assert!((got - want).abs() < 0.05, "{v}: {lefts:?}");
+        }
+        for s in pictures {
+            let ShapeKind::Bitmap { png: p, .. } = &s.kind else {
+                unreachable!()
+            };
+            let pm = tiny_skia::Pixmap::decode_png(p).expect("decodes");
+            assert_eq!((pm.width(), pm.height()), (4, 3), "{v}");
+        }
+    }
+}
+
+/// Object data opens again from a package (#2879): a clone keeps its
+/// link to its master, naming the master's id in the drawing read, and
+/// data fields come back; inside a group too. A RIFF file has no place
+/// for them.
+#[test]
+fn object_data_and_clone_links_open_again() {
+    let rect = |id: u64, x: f64| {
+        let mut s = Shape::new(
+            tracedraw_core::ShapeId(id),
+            ShapeKind::Rect {
+                rect: Rect::new(x, 10.0, x + 20.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        s.fill = Fill::Solid(Color::rgb8(200, 30, 30));
+        s
+    };
+    let master = rect(101, 10.0);
+    let mut clone = rect(102, 50.0);
+    clone.data = vec![
+        ("Price".into(), "5".into()),
+        ("clone.master".into(), "101".into()),
+        ("clone.state".into(), "fill:1/2;outline:own".into()),
+    ];
+    let mut inner = rect(103, 90.0);
+    inner.data = vec![("Code".into(), "A-1".into())];
+    let group = Shape::new(
+        tracedraw_core::ShapeId(104),
+        ShapeKind::Group {
+            children: vec![inner, rect(105, 130.0)],
+        },
+    );
+    let mut doc = doc_with(vec![master, clone, group]);
+    doc.ids_mut().shape();
+    for v in [20u16, 24] {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let mut all = Vec::new();
+        shapes_on_page(&back.pages[0].layers[0].shapes, Affine::IDENTITY, &mut all);
+        let at = |x: f64| {
+            all.iter()
+                .map(|(_, s)| s)
+                .find(|s| {
+                    (s.bounds().x0 - x).abs() < 0.5 && !matches!(s.kind, ShapeKind::Group { .. })
+                })
+                .unwrap_or_else(|| panic!("v{v}: object at {x}"))
+        };
+        let (m, c) = (at(10.0), at(50.0));
+        let value = |s: &Shape, k: &str| {
+            s.data
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(value(c, "Price").as_deref(), Some("5"), "v{v}");
+        assert_eq!(
+            value(c, "clone.master"),
+            Some(m.id.raw().to_string()),
+            "v{v}"
+        );
+        assert_eq!(
+            value(c, "clone.state").as_deref(),
+            Some("fill:1/2;outline:own")
+        );
+        assert!(m.data.is_empty(), "v{v}: {:?}", m.data);
+        assert_eq!(value(at(90.0), "Code").as_deref(), Some("A-1"), "v{v}");
+    }
+    // Version 13, a RIFF file: as before, without them.
+    let (back, _) = crate::open_bytes(&document_to_cdr_version(&doc, 13), "back").expect("reads");
+    let mut all = Vec::new();
+    shapes_on_page(&back.pages[0].layers[0].shapes, Affine::IDENTITY, &mut all);
+    assert!(all.iter().all(|(_, s)| s.data.is_empty()));
+}
+
+/// The identities another object's data names come back (#4275: a live
+/// fit names its path, objects and copies by them), saved twice; an
+/// object nothing names keeps no saved identity.
+#[test]
+fn identities_named_by_object_data_open_again() {
+    use tracedraw_core::document::Uid;
+    let rect = |id: u64, x: f64, uid: u128| {
+        let mut s = Shape::new(
+            tracedraw_core::ShapeId(id),
+            ShapeKind::Rect {
+                rect: Rect::new(x, 10.0, x + 20.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        s.fill = Fill::Solid(Color::rgb8(200, 30, 30));
+        s.uid = Some(Uid(uid));
+        s
+    };
+    let (a, b, free) = (0xa1u128 << 64 | 7, 0xb2u128 << 64 | 9, 0xc3u128 << 64 | 1);
+    let mut guide = rect(201, 10.0, 0xd4u128 << 64 | 3);
+    guide.data = vec![(
+        "fit_path.live".into(),
+        format!("{{\"objects\":[\"{:032x}\"],\"copies\":[\"{:032x}\"]}}", a, b),
+    )];
+    let inner = rect(203, 90.0, b);
+    let group = Shape::new(
+        tracedraw_core::ShapeId(204),
+        ShapeKind::Group {
+            children: vec![inner],
+        },
+    );
+    let mut doc = doc_with(vec![guide, rect(202, 50.0, a), group, rect(205, 130.0, free)]);
+    doc.ids_mut().shape();
+    for v in [14u16, 17, 27] {
+        let mut d = doc.clone();
+        for _ in 0..2 {
+            let bytes = document_to_cdr_version(&d, v);
+            d = crate::open_bytes(&bytes, "back").expect("reads back").0;
+        }
+        let mut all = Vec::new();
+        shapes_on_page(&d.pages[0].layers[0].shapes, Affine::IDENTITY, &mut all);
+        let uid_at = |x: f64| {
+            all.iter()
+                .map(|(_, s)| s)
+                .find(|s| {
+                    (s.bounds().x0 - x).abs() < 0.5 && !matches!(s.kind, ShapeKind::Group { .. })
+                })
+                .unwrap_or_else(|| panic!("v{v}: object at {x}"))
+                .uid
+        };
+        assert_eq!(uid_at(50.0), Some(Uid(a)), "v{v}");
+        assert_eq!(uid_at(90.0), Some(Uid(b)), "v{v}");
+        assert_ne!(uid_at(130.0), Some(Uid(free)), "v{v}");
+    }
+}
+
+/// A rectangle with `fill` saved and opened again, alone on the page.
+fn kept_rect(fill: Fill) -> Document {
+    let mut doc = effect_rect(Vec::new());
+    doc.pages[0].layers[0].shapes[0].fill = fill;
+    doc
+}
+
+/// Fills these files cannot hold yet go out as one colour or the
+/// nearest plain fountain, and an outline fill and overprint go out
+/// plain; from version 14 the package's own member keeps the object, so
+/// it opens here as it was saved, and stays so saved once more.
+#[test]
+fn fills_the_files_cannot_hold_open_again_as_saved() {
+    use tracedraw_core::style::{
+        FountainHandles, FountainRepeat, Mesh, Pattern, PatternPlacement, PatternTile, Procedural,
+        ProceduralPattern, Texture, TextureKind,
+    };
+    let red = Color::rgb8(255, 0, 0);
+    let blue = Color::rgb8(0, 0, 255);
+    let mut repeated = tracedraw_core::Fountain::two(FountainKind::Linear, red, blue, 0.0);
+    repeated.repeat = FountainRepeat::Repeat;
+    repeated.repeats = 3;
+    let mut placed = tracedraw_core::Fountain::two(FountainKind::Linear, red, blue, 0.0);
+    placed.handles = Some(FountainHandles {
+        start: Point::new(22.0, 22.0),
+        end: Point::new(50.0, 40.0),
+        skew: Point::new(22.0, 40.0),
+    });
+    let mut mesh = Mesh::new(Rect::new(20.0, 20.0, 60.0, 50.0), 1, 1, Color::WHITE);
+    mesh.nodes[0].color = red;
+    let fills = [
+        Fill::Pattern(Pattern::TwoColor {
+            tile: PatternTile::Bricks,
+            front: Color::BLACK,
+            back: Color::rgb8(255, 255, 0),
+            size_mm: 5.0,
+            placement: PatternPlacement::default(),
+        }),
+        Fill::Texture(Texture {
+            kind: TextureKind::Wood,
+            color_a: red,
+            color_b: blue,
+            scale: 2.0,
+            seed: 7,
+        }),
+        Fill::Procedural(Procedural::new(ProceduralPattern::default(), Color::BLACK)),
+        Fill::Mesh(mesh),
+        Fill::Fountain(repeated),
+        Fill::Fountain(tracedraw_core::Fountain::two(
+            FountainKind::Shaped,
+            red,
+            blue,
+            0.0,
+        )),
+        Fill::Fountain(placed),
+    ];
+    for fill in fills {
+        let doc = kept_rect(fill.clone());
+        for v in versions() {
+            let bytes = document_to_cdr_version(&doc, v);
+            let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+            assert_eq!(rep.skipped_objects, 0, "{v}: {:?}", rep.warnings);
+            let read = &back.pages[0].layers[0].shapes;
+            assert_eq!(read.len(), 1, "{v}");
+            if v < 14 {
+                // RIFF files have no member: the stand-in opens.
+                assert_ne!(read[0].fill, fill, "{v}");
+                continue;
+            }
+            assert_eq!(read[0].fill, fill, "{v}");
+            assert!(matches!(read[0].kind, ShapeKind::Rect { .. }), "{v}");
+            // Other programs see the stand-in.
+            let shown = open_as_drawn(&bytes);
+            assert_ne!(shown.pages[0].layers[0].shapes[0].fill, fill, "{v}");
+            let (twice, _) =
+                crate::open_bytes(&document_to_cdr_version(&back, v), "twice").expect("reads back");
+            assert_eq!(twice.pages[0].layers[0].shapes[0].fill, fill, "{v}");
+        }
+    }
+    // An outline with a fill of its own, and overprint.
+    let mut doc = kept_rect(Fill::Solid(red));
+    {
+        let s = &mut doc.pages[0].layers[0].shapes[0];
+        let mut st = Stroke::new(Color::BLACK, 2.0);
+        st.fill = Some(Box::new(Fill::Fountain(tracedraw_core::Fountain::two(
+            FountainKind::Linear,
+            Color::BLACK,
+            Color::WHITE,
+            0.0,
+        ))));
+        s.stroke = Some(st);
+        s.overprint_fill = true;
+        s.overprint_outline = true;
+    }
+    let want = doc.pages[0].layers[0].shapes[0].clone();
+    for v in 14..=NEWEST_VERSION {
+        let (back, _) =
+            crate::open_bytes(&document_to_cdr_version(&doc, v), "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        assert_eq!(s.stroke, want.stroke, "{v}");
+        assert!(s.overprint_fill && s.overprint_outline, "{v}");
+    }
+}
+
+/// A line's arrowheads, which `outl` has no place for, go out as curves
+/// above it in the outline's colour, so every reader shows them; from
+/// version 14 the line opens here again with its arrowheads.
+#[test]
+fn arrowheads_go_out_as_curves_and_open_again_on_the_line() {
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut p = BezPath::new();
+    p.move_to((20.0, 20.0));
+    p.curve_to((40.0, 60.0), (70.0, 60.0), (90.0, 20.0));
+    let mut line = Shape::new(
+        ids.shape(),
+        ShapeKind::Path {
+            path: p,
+            closed: false,
+        },
+    );
+    line.fill = Fill::None;
+    let mut st = Stroke::new(Color::rgb8(0, 0, 200), 1.0);
+    st.start_arrow = tracedraw_core::Arrowhead::Circle;
+    st.end_arrow = tracedraw_core::Arrowhead::Arrow;
+    line.stroke = Some(st.clone());
+    let heads: Vec<Rect> = tracedraw_core::arrowhead_paths(&line.page_path(), &st)
+        .iter()
+        .map(|h| h.bounding_box())
+        .collect();
+    assert_eq!(heads.len(), 2);
+    doc.pages[0].layers[0].shapes = vec![line.clone()];
+    doc.set_ids(ids);
+    for v in versions() {
+        let bytes = document_to_cdr_version(&doc, v);
+        // What other readers (and RIFF files here) show: the line, then
+        // its two heads filled with the outline's colour.
+        let shown = if v < 14 {
+            crate::open_bytes(&bytes, "back").expect("reads back").0
+        } else {
+            open_as_drawn(&bytes)
+        };
+        let drawn = &shown.pages[0].layers[0].shapes;
+        assert_eq!(drawn.len(), 3, "{v}: {drawn:?}");
+        let ds = drawn[0].stroke.as_ref().expect("outline");
+        assert_eq!(ds.start_arrow, tracedraw_core::Arrowhead::None, "{v}");
+        for (h, want) in drawn[1..].iter().zip(&heads) {
+            assert_eq!(h.fill, Fill::Solid(Color::rgb8(0, 0, 200)), "{v}");
+            assert!(h.stroke.is_none(), "{v}");
+            assert!(
+                near(h.bounds(), *want, 0.05),
+                "{v}: {:?} {want:?}",
+                h.bounds()
+            );
+        }
+        if v < 14 {
+            continue;
+        }
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let read = &back.pages[0].layers[0].shapes;
+        assert_eq!(read.len(), 1, "{v}: {read:?}");
+        assert_eq!(read[0].stroke, line.stroke, "{v}");
+    }
+}
+
+/// An emoji or a mathematical letter (beyond U+FFFF) is two letters of a
+/// file, a surrogate pair of marked UTF-16 units, from version 12. They
+/// went out as "?", and read back, every run after such a letter started
+/// one letter late (it took the letter before it), in every version.
+#[test]
+fn letters_beyond_u_ffff_round_trip_with_their_runs() {
+    let mut ids = tracedraw_core::id::IdSource::default();
+    let mut bold = TextSpan::new("B\u{1F600}b", "Arial", 20.0);
+    bold.bold = true;
+    let spans = vec![
+        TextSpan::new("a\u{1F600}\u{1D538}", "Arial", 12.0),
+        bold,
+        TextSpan::new(
+            "\u{e9}\u{1F44D}\u{1F3FD} family \u{1F468}\u{200d}\u{1F467}z",
+            "Arial",
+            12.0,
+        ),
+    ];
+    let t = text_shape(&mut ids, spans.clone(), TextAlign::Left);
+    let doc = doc_with(vec![t]);
+    for v in 12u16..=*crate::write::versions().end() {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let runs: Vec<(String, bool)> = back
+            .pages
+            .iter()
+            .flat_map(|p| &p.layers)
+            .flat_map(|l| &l.shapes)
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some(spans),
+                _ => None,
+            })
+            .flatten()
+            .map(|sp| (sp.text.clone(), sp.bold))
+            .collect();
+        let want: Vec<(String, bool)> = spans.iter().map(|sp| (sp.text.clone(), sp.bold)).collect();
+        assert_eq!(runs, want, "{v}");
+    }
+}
+
+/// A drawing's symbols are saved as symbols (#3250): the definition once
+/// in the document's `LIST sytr` and the table naming it, each instance
+/// a `LIST symb` placing it. Opened again, the symbol is there with its
+/// name and the instances stand where they stood; they used to be
+/// written as groups of the definition's objects.
+#[test]
+fn symbols_are_saved_as_symbols_and_their_instances() {
+    use tracedraw_core::document::Symbol;
+    let mut doc = Document::new("w", Size::new(200.0, 100.0));
+    let mut ids = doc.ids().clone();
+    let mut def = Shape::new(
+        tracedraw_core::id::ShapeId(0),
+        ShapeKind::Ellipse {
+            rect: Rect::new(-10.0, -5.0, 10.0, 5.0),
+            arc: None,
+        },
+    );
+    def.fill = Fill::Solid(Color::rgb8(200, 30, 30));
+    def.stroke = None;
+    doc.symbols.push(Symbol {
+        name: "Logo".into(),
+        shape: def,
+    });
+    let placements = [
+        Affine::translate((40.0, 30.0)),
+        Affine::translate((120.0, 60.0)) * Affine::rotate(0.5),
+        Affine::translate((160.0, 20.0)) * Affine::scale_non_uniform(2.0, 0.5),
+    ];
+    for t in placements {
+        let mut inst = Shape::new(ids.shape(), ShapeKind::SymbolInstance { index: 0 });
+        inst.transform = t;
+        inst.fill = Fill::None;
+        inst.stroke = None;
+        doc.pages[0].layers[0].shapes.push(inst);
+    }
+    doc.set_ids(ids);
+    let before: Vec<Rect> = doc.pages[0].layers[0]
+        .shapes
+        .iter()
+        .map(|s| {
+            s.expand(&doc.symbols)
+                .iter()
+                .map(|c| {
+                    let mut c = c.clone();
+                    c.absorb(s.transform);
+                    c.bounds()
+                })
+                .reduce(|a, b| a.union(b))
+                .expect("drawn")
+        })
+        .collect();
+    for v in [14, 27] {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (back, _) = crate::open_bytes(&bytes, "w.cdr").expect("reopens");
+        assert_eq!(back.symbols.len(), 1, "version {v}");
+        assert_eq!(back.symbols[0].name, "Logo", "version {v}");
+        let shapes: Vec<&Shape> = back
+            .pages
+            .iter()
+            .flat_map(|p| &p.layers)
+            .flat_map(|l| &l.shapes)
+            .collect();
+        assert_eq!(shapes.len(), 3, "version {v}");
+        let mut after: Vec<Rect> = Vec::new();
+        for s in &shapes {
+            assert!(
+                matches!(s.kind, ShapeKind::SymbolInstance { index: 0 }),
+                "version {v}: {:?}",
+                s.kind
+            );
+            let b = s
+                .expand(&back.symbols)
+                .iter()
+                .map(|c| {
+                    let mut c = c.clone();
+                    c.absorb(s.transform);
+                    c.bounds()
+                })
+                .reduce(|a, b| a.union(b))
+                .expect("drawn");
+            after.push(b);
+        }
+        for b in &before {
+            assert!(
+                after.iter().any(|a| (a.x0 - b.x0).abs() < 0.05
+                    && (a.y0 - b.y0).abs() < 0.05
+                    && (a.x1 - b.x1).abs() < 0.05
+                    && (a.y1 - b.y1).abs() < 0.05),
+                "version {v}: {b:?} not among {after:?}"
+            );
+        }
+    }
+}
+
+/// The document palette with its names, the spot inks, the colour styles
+/// and the object styles open again from a package, and an object keeps
+/// the object style it follows; they have no record written yet, so they
+/// used to be lost on saving. A RIFF file has no place for them.
+#[test]
+fn palette_inks_and_styles_open_again() {
+    use tracedraw_core::document::{ColorStyle, Ink, ObjectStyle, PaletteName, StyleParts};
+    let mut doc = kept_rect(Fill::Solid(Color::rgb8(200, 30, 30)));
+    doc.inks.push(Ink {
+        id: 7,
+        name: "PANTONE 185 C".into(),
+        cmyk: [0.0, 0.93, 0.79, 0.0],
+    });
+    let spot = doc.inks[0].color(0.6);
+    doc.palette = vec![Color::rgb8(1, 2, 3), spot];
+    doc.palette_names = vec![PaletteName {
+        color: Color::rgb8(1, 2, 3),
+        name: "Night".into(),
+    }];
+    doc.color_styles = vec![ColorStyle {
+        name: "Brand red".into(),
+        color: Color::rgb8(200, 30, 30),
+        harmony: None,
+    }];
+    doc.object_styles = vec![ObjectStyle {
+        name: "Card".into(),
+        fill: Fill::Solid(Color::rgb8(200, 30, 30)),
+        stroke: None,
+        id: 3,
+        parts: StyleParts::default(),
+        opacity: 1.0,
+        text: None,
+    }];
+    doc.pages[0].layers[0].shapes[0].style = Some(3);
+    for v in [14u16, 16, 27] {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        assert_eq!(back.palette, doc.palette, "{v}");
+        assert_eq!(back.palette_names, doc.palette_names, "{v}");
+        assert_eq!(back.inks, doc.inks, "{v}");
+        assert_eq!(back.color_styles, doc.color_styles, "{v}");
+        assert_eq!(back.object_styles, doc.object_styles, "{v}");
+        assert_eq!(back.pages[0].layers[0].shapes[0].style, Some(3), "{v}");
+    }
+    let (back, _) = crate::open_bytes(&document_to_cdr_version(&doc, 13), "back").expect("reads");
+    assert!(back.palette.is_empty() && back.object_styles.is_empty());
+}
+
+/// A picture in the CMYK colour mode (Convert Colors to CMYK, or a CMYK
+/// image read from a file) is written as a CMYK image, colour model 3 with
+/// 32 bits, so it opens as CMYK again; it went out as RGB pixels and
+/// opened in RGB (#3699). The inks it was read with are written as they
+/// are while they fit its pixels; without them its pixels are taken to
+/// CMYK, white to no ink.
+#[test]
+fn a_cmyk_picture_is_written_as_a_cmyk_image() {
+    let pixmap = |px: &[[u8; 3]], w: u32, h: u32| {
+        let mut pm = tiny_skia::Pixmap::new(w, h).expect("pixmap");
+        for (p, c) in pm.pixels_mut().iter_mut().zip(px) {
+            *p = tiny_skia::ColorU8::from_rgba(c[0], c[1], c[2], 255).premultiply();
+        }
+        pm.encode_png().expect("png")
+    };
+    // Cyan, then half black; the planes one under the other.
+    let png = pixmap(&[[0, 255, 255], [127, 127, 127]], 2, 1);
+    let want = [255u8, 0, 0, 0, 0, 0, 0, 128];
+    let grey: Vec<[u8; 3]> = want.iter().map(|&v| [v, v, v]).collect();
+    let planes = pixmap(&grey, 2, 4);
+    let picture = |inks: bool| {
+        let mut ids = tracedraw_core::id::IdSource::default();
+        let mut bm = Shape::new(
+            ids.shape(),
+            ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 20.0, 10.0),
+                width_px: 2,
+                height_px: 1,
+                png: png.clone().into(),
+                fx: None,
+            },
+        );
+        bm.fill = Fill::None;
+        bm.stroke = None;
+        bm.cmyk_bitmap = true;
+        if inks {
+            bm.picture_inks = Some(Box::new(tracedraw_core::picture_inks::PictureInks::cmyk(
+                &png,
+                planes.clone().into(),
+            )));
+        }
+        bm
+    };
+    for v in versions() {
+        let bytes = document_to_cdr_version(&doc_with(vec![picture(true)]), v);
+        let b = bitmap_coords(&bytes);
+        let i = |at: usize| i32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"));
+        assert_eq!(i(32), 32 << 16 | 2, "{v}: 2 and 32 bits");
+        assert!(
+            crate::check::check_bytes(&bytes)
+                .expect("checks")
+                .is_empty(),
+            "{v}: {:?}",
+            crate::check::check_bytes(&bytes)
+        );
+        let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        assert!(s.cmyk_bitmap, "{v}: {:?}", rep.warnings);
+        let inks = s.picture_inks.as_ref().expect("inks read");
+        let got: Vec<u8> = tiny_skia::Pixmap::decode_png(&inks.png)
+            .expect("planes")
+            .pixels()
+            .iter()
+            .map(|p| p.red())
+            .collect();
+        assert_eq!(got, want, "{v}");
+        // Without inks of its own the pixels are taken to CMYK.
+        let plain = document_to_cdr_version(&doc_with(vec![picture(false)]), v);
+        let (back, _) = crate::open_bytes(&plain, "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        assert!(s.cmyk_bitmap, "{v}");
+        let inks = s.picture_inks.as_ref().expect("inks read");
+        let got: Vec<u8> = tiny_skia::Pixmap::decode_png(&inks.png)
+            .expect("planes")
+            .pixels()
+            .iter()
+            .map(|p| p.red())
+            .collect();
+        // Cyan is mostly cyan ink, grey has black in it.
+        assert!(got[0] > 128 && got[2] < 128 && got[4] < 128, "{v}: {got:?}");
+        assert!(got[7] > 32, "{v}: {got:?}");
+    }
+    // An RGB picture stays an RGB image of 24 bits.
+    let mut rgb = picture(false);
+    rgb.cmyk_bitmap = false;
+    let b = bitmap_coords(&document_to_cdr_version(&doc_with(vec![rgb]), 27));
+    assert_eq!(&b[32..36], &(24u32 << 16 | 2).to_le_bytes());
+}
+
+/// #3804: a graded transparency on an object inside a clip frame, placed
+/// by its nodes over half of it, opens as it was saved; the objects in a
+/// clip container carry no static id, so the package keeps the frame.
+#[test]
+fn a_clipped_object_s_graded_transparency_opens_as_saved() {
+    use tracedraw_core::live::{Effect, MergeMode};
+    use tracedraw_core::style::FountainHandles;
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let rect = |ids: &mut tracedraw_core::id::IdSource, x0: f64, x1: f64| {
+        Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(x0, 10.0, x1, 50.0),
+                radius: 0.0,
+                corners: None,
+            },
+        )
+    };
+    let mut inside = rect(&mut ids, 10.0, 90.0);
+    inside.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+    let mut f = tracedraw_core::Fountain::two(
+        tracedraw_core::FountainKind::Linear,
+        Color::WHITE,
+        Color::BLACK,
+        90.0,
+    );
+    // From the middle to the top: the lower half stays opaque.
+    let handles = FountainHandles {
+        start: Point::new(0.0, 0.0),
+        end: Point::new(0.0, 1.0),
+        skew: Point::new(1.0, 0.0),
+    };
+    f.handles = Some(handles);
+    inside.effects.push(Effect::Transparency {
+        mask: Fill::Fountain(f),
+        merge: MergeMode::Normal,
+        target: 2,
+    });
+    let mut frame = rect(&mut ids, 20.0, 80.0);
+    frame.fill = Fill::None;
+    let pc = Shape::new(
+        ids.shape(),
+        ShapeKind::ClipFrame {
+            frame: Box::new(frame),
+            contents: vec![inside],
+        },
+    );
+    doc.pages[0].layers[0].shapes = vec![pc];
+    doc.set_ids(ids);
+    for v in [16u16, 21, 25] {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let ShapeKind::ClipFrame { contents, .. } = &back.pages[0].layers[0].shapes[0].kind else {
+            panic!("{v}: no clip frame");
+        };
+        let kept = contents[0].effects.iter().find_map(|e| match e {
+            Effect::Transparency {
+                mask: Fill::Fountain(f),
+                ..
+            } => f.handles,
+            _ => None,
+        });
+        assert_eq!(kept, Some(handles), "{v}");
+    }
+}
+
+/// A spot ink, which these files get as its process tint, and the
+/// registration colour, which they get as 100% of each process ink, come
+/// back as themselves in TraceDraw from version 14 (the package's own
+/// member keeps the object); other programs see the process colours.
+#[test]
+fn spot_and_registration_colours_open_again_as_saved() {
+    let spot = Color::Spot {
+        ink: 1,
+        tint: 0.6,
+        c: 0.0,
+        m: 0.8,
+        y: 1.0,
+        k: 0.0,
+    };
+    let mut doc = kept_rect(Fill::Solid(spot));
+    doc.pages[0].layers[0].shapes[0].stroke = Some(Stroke::new(Color::Registration, 0.5));
+    for v in versions() {
+        let bytes = document_to_cdr_version(&doc, v);
+        let shown = open_as_drawn(&bytes);
+        let s = &shown.pages[0].layers[0].shapes[0];
+        assert!(
+            matches!(s.fill, Fill::Solid(Color::Cmyk { .. })),
+            "{v}: {:?}",
+            s.fill
+        );
+        if v < 14 {
+            continue;
+        }
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        assert_eq!(s.fill, Fill::Solid(spot), "{v}");
+        assert_eq!(
+            s.stroke.as_ref().map(|st| st.color),
+            Some(Color::Registration),
+            "{v}"
+        );
+    }
 }

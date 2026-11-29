@@ -42,6 +42,7 @@ pub fn steps(tool: Tool) -> &'static [Option<Pic>] {
             p!(shape_add_node),
             p!(shape_corners),
         ],
+        Tool::Join => &[p!(join_stroke), p!(join_click), None],
         Tool::Smooth => &[p!(smooth_drag), None],
         Tool::Smear => &[p!(smear_out), p!(smear_in), None],
         Tool::Twirl => &[p!(twirl_hold), None],
@@ -53,6 +54,7 @@ pub fn steps(tool: Tool) -> &'static [Option<Pic>] {
         Tool::Knife => &[p!(knife_cut), p!(knife_apart), None],
         Tool::SegmentDelete => &[p!(segdel_click), p!(segdel_marquee)],
         Tool::Eraser => &[p!(eraser_drag), None, None],
+        Tool::ShapeBuilder => &[p!(builder_drag), p!(builder_merged), None],
         Tool::Zoom => &[p!(zoom_click), p!(zoom_marquee), None],
         Tool::Pan => &[p!(pan_drag), None],
         Tool::Freehand => &[
@@ -65,6 +67,7 @@ pub fn steps(tool: Tool) -> &'static [Option<Pic>] {
         Tool::Bezier => &[p!(bezier_corners), p!(bezier_smooth), p!(bezier_close)],
         Tool::Pen => &[p!(pen_corners), p!(pen_preview), p!(bezier_close)],
         Tool::BSpline => &[p!(bspline_points), p!(bspline_loop)],
+        Tool::CurvaturePen => &[p!(curvature_points), p!(curvature_corner), None],
         Tool::Polyline => &[p!(polyline_clicks), None],
         Tool::ThreePointCurve => &[p!(curve3_line), p!(curve3_bend)],
         Tool::BrushStrokes => &[p!(brush_modes), p!(brush_drag), None],
@@ -80,7 +83,9 @@ pub fn steps(tool: Tool) -> &'static [Option<Pic>] {
         Tool::Spiral => &[p!(spiral_drag), p!(spiral_kinds), None],
         Tool::CommonShapes => &[p!(common_set), p!(common_drag)],
         Tool::ActionLines => &[p!(action_kinds), p!(action_drag)],
+        Tool::Balloon => &[p!(balloon_drag), p!(balloon_tail), None],
         Tool::GraphPaper => &[p!(graph_rows), p!(graph_drag), p!(graph_cells)],
+        Tool::ShapeGenerator => &[p!(gen_kinds), p!(gen_drag), p!(gen_group)],
         Tool::Text => &[p!(text_artistic), p!(text_paragraph), None],
         Tool::Table => &[p!(table_drag), p!(table_type), None],
         Tool::ParallelDimension => &[p!(pdim_points), p!(pdim_place), None],
@@ -109,6 +114,7 @@ pub fn steps(tool: Tool) -> &'static [Option<Pic>] {
         Tool::Envelope => &[p!(envelope_frame), p!(envelope_bend), None],
         Tool::Extrude => &[p!(extrude_drag), p!(extrude_vp), None],
         Tool::BlockShadow => &[p!(block_shadow_drag), None],
+        Tool::InnerShadow => &[p!(inner_shadow_drag), None],
         Tool::Transparency => &[p!(transp_uniform), p!(transp_gradient), p!(transp_slider)],
         Tool::ColorEyedropper => &[p!(eyedrop_sample), p!(eyedrop_apply), None],
         Tool::AttributesEyedropper => &[p!(attrs_sample), p!(attrs_apply), None],
@@ -1173,6 +1179,41 @@ fn crop_done(k: &K) {
     k.cursor((110.0, 50.0));
 }
 
+/// Three overlapping rectangles, the Shape Builder's start (#1149).
+fn builder_rects(k: &K) {
+    k.outline(&rect_pts(30.0, 30.0, 170.0, 60.0), true, 1.5, INK);
+    k.outline(&rect_pts(60.0, 10.0, 90.0, 90.0), true, 1.5, INK);
+    k.outline(&rect_pts(110.0, 10.0, 140.0, 90.0), true, 1.5, INK);
+}
+
+fn builder_drag(k: &K) {
+    for r in [
+        rect_pts(60.0, 30.0, 90.0, 60.0),
+        rect_pts(90.0, 30.0, 110.0, 60.0),
+        rect_pts(110.0, 30.0, 140.0, 60.0),
+        rect_pts(110.0, 60.0, 140.0, 90.0),
+    ] {
+        k.fill(&r, Paint::Solid(GHOST.gamma_multiply(0.5)));
+    }
+    builder_rects(k);
+    k.drag_path(&[(70.0, 45.0), (100.0, 47.0), (125.0, 44.0), (126.0, 80.0)]);
+    k.tool_cursor((126.0, 80.0), Tool::ShapeBuilder);
+}
+
+fn builder_merged(k: &K) {
+    let merged = vec![
+        (60.0, 30.0),
+        (140.0, 30.0),
+        (140.0, 90.0),
+        (110.0, 90.0),
+        (110.0, 60.0),
+        (60.0, 60.0),
+    ];
+    k.shape(&merged, Paint::Solid(GREEN));
+    builder_rects(k);
+    k.handles((60.0, 30.0), (140.0, 90.0));
+}
+
 fn knife_cut(k: &K) {
     k.shape(&ellipse_pts(100.0, 50.0, 50.0, 32.0), Paint::Solid(RED));
     k.line(&[(70.0, 8.0), (130.0, 92.0)], 1.0, PAGE);
@@ -1220,6 +1261,30 @@ fn crossing_lines(k: &K, cut: bool) {
     } else {
         k.line(&a, 1.5, INK);
     }
+}
+
+fn join_stroke(k: &K) {
+    // Two open curves whose near ends a stroke passes over.
+    k.line(&[(25.0, 75.0), (60.0, 40.0), (95.0, 45.0)], 1.5, INK);
+    k.line(&[(105.0, 45.0), (140.0, 30.0), (175.0, 70.0)], 1.5, INK);
+    k.node((95.0, 45.0), false);
+    k.node((105.0, 45.0), false);
+    k.dashed(&[(85.0, 25.0), (100.0, 45.0), (115.0, 65.0)], ACCENT);
+    k.tool_cursor((115.0, 65.0), Tool::Join);
+}
+
+fn join_click(k: &K) {
+    // One end held (filled), a click on the other closes the curve.
+    k.line(
+        &[(40.0, 75.0), (70.0, 25.0), (130.0, 25.0), (160.0, 75.0)],
+        1.5,
+        INK,
+    );
+    k.dashed(&[(40.0, 75.0), (160.0, 75.0)], ACCENT);
+    k.node((40.0, 75.0), true);
+    k.node((160.0, 75.0), false);
+    k.click((160.0, 75.0));
+    k.tool_cursor((160.0, 75.0), Tool::Join);
 }
 
 fn segdel_click(k: &K) {
@@ -1462,6 +1527,45 @@ fn bspline_loop(k: &K) {
     }
     k.p.circle_stroke(k.pt(c[0]), k.px(7.0), Stroke::new(1.2, ACCENT));
     k.tool_cursor(c[0], Tool::BSpline);
+}
+
+/// The Curvature Pen's curve through `c` (corners where `fixed`), as
+/// points to draw.
+fn through(c: &[P], fixed: &[bool]) -> Vec<P> {
+    let pts: Vec<tracedraw_core::geometry::Point> = c
+        .iter()
+        .map(|q| tracedraw_core::geometry::Point::new(f64::from(q.0), f64::from(q.1)))
+        .collect();
+    let path = tracedraw_core::geometry::curvature_path(&pts, fixed, false);
+    let mut out = Vec::new();
+    kurbo::flatten(path.elements().iter().copied(), 0.25, |el| match el {
+        kurbo::PathEl::MoveTo(q) | kurbo::PathEl::LineTo(q) => {
+            out.push((q.x as f32, q.y as f32));
+        }
+        _ => {}
+    });
+    out
+}
+
+fn curvature_points(k: &K) {
+    let c = bspline_ctrl();
+    k.line(&through(&c, &[]), 1.5, INK);
+    for &q in &c {
+        k.node(q, false);
+    }
+    k.click(c[4]);
+    k.tool_cursor(c[4], Tool::CurvaturePen);
+}
+
+fn curvature_corner(k: &K) {
+    let c = bspline_ctrl();
+    k.line(&through(&c, &[false, false, true]), 1.5, INK);
+    for (i, &q) in c.iter().enumerate() {
+        k.node(q, i == 2);
+    }
+    k.click(c[2]);
+    k.text((100.0, 92.0), "Alt", 10.0, ACCENT, Align2::CENTER_CENTER);
+    k.tool_cursor(c[4], Tool::CurvaturePen);
 }
 
 fn polyline_clicks(k: &K) {
@@ -1943,6 +2047,36 @@ fn action_drag(k: &K) {
     k.tool_cursor((160.0, 92.0), Tool::ActionLines);
 }
 
+/// A speech balloon around (cx, cy), its tail to `tip`.
+fn balloon(k: &K, cx: f32, cy: f32, rx: f32, ry: f32, tip: P) {
+    let mut v = ellipse_pts(cx, cy, rx, ry);
+    // The tail leaves the body where it is nearest the tip.
+    let d = |q: &P| (q.0 - tip.0).powi(2) + (q.1 - tip.1).powi(2);
+    let near = (0..v.len())
+        .min_by(|&i, &j| d(&v[i]).total_cmp(&d(&v[j])))
+        .unwrap_or(0);
+    // A base a few points wide: the points around the nearest give way.
+    let n = v.len();
+    v.rotate_left((near + n - 4) % n);
+    v.drain(2..7);
+    v.insert(2, tip);
+    k.shape(&v, Paint::Solid(PAGE));
+}
+
+fn balloon_drag(k: &K) {
+    balloon(k, 100.0, 40.0, 55.0, 28.0, (62.0, 92.0));
+    k.dashed_closed(&rect_pts(45.0, 12.0, 155.0, 68.0), GHOST);
+    k.drag((45.0, 12.0), (153.0, 66.0));
+    k.tool_cursor((155.0, 68.0), Tool::Balloon);
+}
+
+fn balloon_tail(k: &K) {
+    balloon(k, 100.0, 40.0, 55.0, 28.0, (150.0, 92.0));
+    k.node((150.0, 92.0), true);
+    k.drag((62.0, 92.0), (148.0, 92.0));
+    k.tool_cursor((152.0, 94.0), Tool::Balloon);
+}
+
 fn grid(k: &K, x0: f32, y0: f32, x1: f32, y1: f32, cols: usize, rows: usize) {
     k.shape(&rect_pts(x0, y0, x1, y1), Paint::Solid(PAGE));
     for i in 1..cols {
@@ -1970,6 +2104,54 @@ fn graph_cells(k: &K) {
     grid(k, 50.0, 18.0, 150.0, 82.0, 4, 3);
     k.shape(&rect_pts(75.0, 39.33, 100.0, 60.67), Paint::Solid(ORANGE));
     k.handles((75.0, 39.33), (100.0, 60.67));
+}
+
+/// A generated pattern in a box: dots that shrink towards its edges.
+fn gen_dots(k: &K, x0: f32, y0: f32, x1: f32, y1: f32, cols: usize, rows: usize) {
+    let (cw, ch) = ((x1 - x0) / cols as f32, (y1 - y0) / rows as f32);
+    let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let far = ((x1 - x0) / 2.0).hypot((y1 - y0) / 2.0);
+    for j in 0..rows {
+        for i in 0..cols {
+            let c = (x0 + cw * (i as f32 + 0.5), y0 + ch * (j as f32 + 0.5));
+            let t = 1.0 - (c.0 - mx).hypot(c.1 - my) / far;
+            let r = cw.min(ch) * (0.12 + 0.34 * t);
+            k.p.circle_filled(k.pt(c), k.px(r), INK);
+        }
+    }
+}
+
+/// A generated pattern in a box: wavy lines one under the other.
+fn gen_waves(k: &K, x0: f32, y0: f32, x1: f32, y1: f32, lines: usize) {
+    for j in 0..lines {
+        let y = y0 + (y1 - y0) * (j as f32 + 0.5) / lines as f32;
+        let pts: Vec<P> = (0..=24)
+            .map(|i| {
+                let t = i as f32 / 24.0;
+                let bump = (-((t - 0.5) * 4.0).powi(2)).exp();
+                let a = (t * 9.0 + j as f32 * 0.7).sin() * 3.2 * bump;
+                (x0 + (x1 - x0) * t, y + a)
+            })
+            .collect();
+        k.line(&pts, 1.0, INK);
+    }
+}
+
+fn gen_kinds(k: &K) {
+    gen_dots(k, 28.0, 20.0, 92.0, 80.0, 8, 7);
+    gen_waves(k, 110.0, 20.0, 190.0, 80.0, 9);
+}
+
+fn gen_drag(k: &K) {
+    k.dashed_closed(&rect_pts(50.0, 16.0, 150.0, 84.0), GHOST);
+    gen_dots(k, 50.0, 16.0, 150.0, 84.0, 11, 8);
+    k.drag((50.0, 16.0), (148.0, 82.0));
+    k.tool_cursor((150.0, 84.0), Tool::ShapeGenerator);
+}
+
+fn gen_group(k: &K) {
+    gen_waves(k, 50.0, 18.0, 150.0, 82.0, 10);
+    k.handles((50.0, 18.0), (150.0, 82.0));
 }
 
 // ---- Text and tables ----
@@ -2610,6 +2792,26 @@ fn block_shadow_drag(k: &K) {
     k.shape(&v, Paint::Solid(RED));
     k.drag((80.0, 50.0), (110.0, 70.0));
     k.tool_cursor((112.0, 72.0), Tool::BlockShadow);
+}
+
+fn inner_shadow_drag(k: &K) {
+    let (x0, y0, x1, y1) = (40.0, 16.0, 104.0, 72.0);
+    k.fill(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)], Paint::Solid(RED));
+    // The shadow inside, along the edges facing away from the drag, fading
+    // in from the edge.
+    for i in 0..6 {
+        let d = 2.0 * (6 - i) as f32;
+        let a = 30 + 15 * i as u8;
+        let shade = Paint::Solid(Color32::from_black_alpha(a));
+        k.fill(&[(x0, y0), (x1, y0), (x1, y0 + d), (x0, y0 + d)], shade);
+        k.fill(
+            &[(x0, y0 + d), (x0 + d, y0 + d), (x0 + d, y1), (x0, y1)],
+            shade,
+        );
+    }
+    k.outline(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)], true, 1.0, INK);
+    k.drag((72.0, 44.0), (92.0, 58.0));
+    k.tool_cursor((94.0, 60.0), Tool::InnerShadow);
 }
 
 fn stripes(k: &K) {

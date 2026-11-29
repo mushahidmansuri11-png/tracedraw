@@ -4,12 +4,13 @@
 //! Extrude, Bevel, Brush Strokes, Color Mask, Object Data, Links,
 //! Symbols, Pages, Guidelines, Fonts.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::{App, DockerTab};
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
 use crate::ui::tips::RichTip;
 use egui::Ui;
-use tracedraw_core::{document::ShapeKind, live::Effect, Color, Command, Fill, ShapeId};
+use tracedraw_core::{document::ShapeKind, geometry::Affine, live::Effect, Color, Command, Fill, ShapeId};
 
 /// The colour picker every colour of the drawing uses (#442).
 fn color_button(ui: &mut Ui, c: &mut Color) -> bool {
@@ -35,6 +36,7 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: DockerTab) {
         DockerTab::ColorStyles => color_styles(app, ui),
         DockerTab::ObjectStyles => object_styles(app, ui),
         DockerTab::FindReplace => find_replace(app, ui),
+        DockerTab::SelectSame => crate::ui::select_same_docker::select_same(app, ui),
         DockerTab::Scripts => scripts(app, ui),
         DockerTab::Palettes => palettes(app, ui),
         DockerTab::Lens => lens(app, ui),
@@ -58,6 +60,11 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: DockerTab) {
         DockerTab::Coordinates => crate::ui::coords_docker::coordinates(app, ui),
         DockerTab::VectorMosaic => crate::ui::vector_mosaic_docker::vector_mosaic(app, ui),
         DockerTab::PictureMosaic => crate::ui::picture_mosaic_docker::picture_mosaic(app, ui),
+        DockerTab::ShapeGenerator => crate::ui::shape_gen_docker::shape_generator(app, ui),
+        DockerTab::SymbolScatter => crate::ui::symbol_scatter_docker::symbol_scatter(app, ui),
+        DockerTab::FrameGenerator => crate::ui::frame_gen_docker::frame_generator(app, ui),
+        DockerTab::Mockup => crate::ui::mockup_docker::mockup(app, ui),
+        DockerTab::Shape3d => crate::ui::shape3d_docker::shape_3d(app, ui),
         DockerTab::Shelf => crate::ui::shelf_docker::shelf(app, ui),
         DockerTab::Export => crate::ui::export_docker::export_docker(app, ui),
         DockerTab::Comments => crate::ui::comments_docker::comments_docker(app, ui),
@@ -65,6 +72,14 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: DockerTab) {
         DockerTab::Effects => crate::ui::effects_docker::effects_docker(app, ui),
         DockerTab::Macros => crate::ui::macros_ui::manager(app, ui),
         DockerTab::PrintMerge => crate::ui::print_merge_docker::print_merge(app, ui),
+        DockerTab::PixelLayers
+        | DockerTab::PixelSelection
+        | DockerTab::PixelRetouch
+        | DockerTab::PixelDistort
+        | DockerTab::PixelEffects
+        | DockerTab::PixelImage
+        | DockerTab::PixelHistogram
+        | DockerTab::PixelHints => crate::ui::pixel_mode::docker_body(app, ui, tab),
         _ => {}
     }
 }
@@ -121,7 +136,7 @@ fn step_and_repeat(app: &mut App, ui: &mut Ui) {
         "docker.sr_apply_desc"
     };
     if ui
-        .add_enabled(has && can_apply, egui::Button::new(tr("docker.apply")))
+        .add_enabled(has && can_apply, crate::ui::btn_icons::Ib::new("docker.apply"))
         .rich_tip(crate::ui::tips::pair("docker.apply", desc))
         .clicked()
     {
@@ -147,57 +162,110 @@ fn step_and_repeat_fields(
             .rich_tip(crate::ui::tips::keyed("docker.sr_copies"))
             .has_focus();
     });
-    ui.strong(tr("docker.horizontal_settings"));
-    ui.horizontal(|ui| {
-        ui.radio_value(&mut sr.mode_x, 0, tr("docker.offset"))
-            .rich_tip(crate::ui::tips::pair(
-                "docker.offset",
-                "docker.sr_offset_desc",
-            ));
-        ui.radio_value(&mut sr.mode_x, 1, tr("docker.spacing"))
-            .rich_tip(crate::ui::tips::pair(
-                "docker.spacing",
-                "docker.sr_spacing_desc",
-            ));
+    // Across and down at once, a grid of copies (#4230).
+    ui.add_enabled_ui(sr.use_x && sr.use_y, |ui| {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut sr.grid, tr("docker.sr_grid"))
+                .rich_tip(crate::ui::tips::keyed("docker.sr_grid"));
+            ui.add_enabled_ui(sr.grid, |ui| {
+                ui.label(tr("docker.sr_copies_down"));
+                focused |= ui
+                    .add(crate::ui::field::NumField::new(&mut sr.copies_down).range(1..=999))
+                    .rich_tip(crate::ui::tips::keyed("docker.sr_copies_down"))
+                    .has_focus();
+            });
+        });
     });
-    let mut dx = u.world_from_mm(sr.dx);
-    let r = ui
-        .add(
-            crate::ui::field::NumField::new(&mut dx)
-                .speed(0.5)
-                .suffix(format!(" {}", u.short())),
-        )
-        .rich_tip(crate::ui::tips::keyed("docker.sr_dx"));
-    focused |= r.has_focus();
-    if r.changed() {
-        sr.dx = u.world_to_mm(dx);
-    }
-    ui.strong(tr("docker.vertical_settings"));
-    ui.horizontal(|ui| {
-        ui.radio_value(&mut sr.mode_y, 0, tr("docker.offset"))
-            .rich_tip(crate::ui::tips::pair(
-                "docker.offset",
-                "docker.sr_offset_desc",
-            ));
-        ui.radio_value(&mut sr.mode_y, 1, tr("docker.spacing"))
-            .rich_tip(crate::ui::tips::pair(
-                "docker.spacing",
-                "docker.sr_spacing_desc",
-            ));
+    // Each axis can be turned off, so the copies go across only or up
+    // and down only, and each goes one way or the other (#2572).
+    ui.checkbox(
+        &mut sr.use_x,
+        egui::RichText::new(tr("docker.horizontal_settings")).strong(),
+    )
+    .rich_tip(crate::ui::tips::pair(
+        "docker.horizontal_settings",
+        "docker.sr_use_x_desc",
+    ));
+    let on = sr.use_x;
+    ui.add_enabled_ui(on, |ui| {
+        direction(ui, &mut sr.left, ("docker.sr_right", "docker.sr_left"));
     });
-    let mut dy = u.world_from_mm(sr.dy);
-    let r = ui
-        .add(
-            crate::ui::field::NumField::new(&mut dy)
-                .speed(0.5)
-                .suffix(format!(" {}", u.short())),
-        )
-        .rich_tip(crate::ui::tips::keyed("docker.sr_dy"));
-    focused |= r.has_focus();
-    if r.changed() {
-        sr.dy = u.world_to_mm(dy);
-    }
+    ui.add_enabled_ui(on, |ui| {
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut sr.mode_x, 0, tr("docker.offset"))
+                .rich_tip(crate::ui::tips::pair(
+                    "docker.offset",
+                    "docker.sr_offset_desc",
+                ));
+            ui.radio_value(&mut sr.mode_x, 1, tr("docker.spacing"))
+                .rich_tip(crate::ui::tips::pair(
+                    "docker.spacing",
+                    "docker.sr_spacing_desc",
+                ));
+        });
+        let mut dx = u.world_from_mm(sr.dx);
+        let r = ui
+            .add(
+                crate::ui::field::NumField::new(&mut dx)
+                    .speed(0.5)
+                    .suffix(format!(" {}", u.short())),
+            )
+            .rich_tip(crate::ui::tips::keyed("docker.sr_dx"));
+        focused |= r.has_focus();
+        if r.changed() {
+            sr.dx = u.world_to_mm(dx);
+        }
+    });
+    ui.checkbox(
+        &mut sr.use_y,
+        egui::RichText::new(tr("docker.vertical_settings")).strong(),
+    )
+    .rich_tip(crate::ui::tips::pair(
+        "docker.vertical_settings",
+        "docker.sr_use_y_desc",
+    ));
+    let on = sr.use_y;
+    ui.add_enabled_ui(on, |ui| {
+        direction(ui, &mut sr.up, ("docker.sr_down", "docker.sr_up"));
+    });
+    ui.add_enabled_ui(on, |ui| {
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut sr.mode_y, 0, tr("docker.offset"))
+                .rich_tip(crate::ui::tips::pair(
+                    "docker.offset",
+                    "docker.sr_offset_desc",
+                ));
+            ui.radio_value(&mut sr.mode_y, 1, tr("docker.spacing"))
+                .rich_tip(crate::ui::tips::pair(
+                    "docker.spacing",
+                    "docker.sr_spacing_desc",
+                ));
+        });
+        let mut dy = u.world_from_mm(sr.dy);
+        let r = ui
+            .add(
+                crate::ui::field::NumField::new(&mut dy)
+                    .speed(0.5)
+                    .suffix(format!(" {}", u.short())),
+            )
+            .rich_tip(crate::ui::tips::keyed("docker.sr_dy"));
+        focused |= r.has_focus();
+        if r.changed() {
+            sr.dy = u.world_to_mm(dy);
+        }
+    });
     focused
+}
+
+/// The way the copies go along one axis: `keys` names the forward way
+/// (right, down) and the back one (left, up); `back` holds the choice.
+fn direction(ui: &mut Ui, back: &mut bool, keys: (&str, &str)) {
+    ui.horizontal(|ui| {
+        for (value, key) in [(false, keys.0), (true, keys.1)] {
+            ui.radio_value(back, value, tr(key))
+                .rich_tip(crate::ui::tips::pair(key, "docker.sr_direction_desc"));
+        }
+    });
 }
 
 /// A length field in the document's unit holding millimetres, at least
@@ -415,135 +483,7 @@ pub(crate) fn add_color_style(app: &mut App, c: Color) {
 }
 
 fn color_styles(app: &mut App, ui: &mut Ui) {
-    let styles = app.doc().color_styles.clone();
-    ui.horizontal(|ui| {
-        if ui
-            .button(tr("docker.new_from_selection"))
-            .rich_tip(crate::ui::tips::pair(
-                "docker.new_from_selection",
-                "docker.cs_new_from_selection_desc",
-            ))
-            .clicked()
-        {
-            let mut st = styles.clone();
-            for s in app.selected_shapes() {
-                if let Some(c) = s.fill.preview_color() {
-                    if !st.iter().any(|x| x.color == c) {
-                        st.push(tracedraw_core::ColorStyle {
-                            name: format!("Color {}", st.len() + 1),
-                            color: c,
-                            harmony: None,
-                        });
-                    }
-                }
-            }
-            app.run(Command::SetColorStyles { styles: st });
-        }
-        if ui
-            .button(tr("docker.new_color_style"))
-            .rich_tip(crate::ui::tips::keyed("docker.new_color_style"))
-            .clicked()
-        {
-            add_color_style(app, app.mixer_color);
-        }
-    });
-    let mut st = styles.clone();
-    let mut changed = false;
-    let mut remove = None;
-    for (i, cs) in st.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            changed |= color_button(ui, &mut cs.color);
-            let field = egui::Id::new(("color_style_name", i));
-            let (_, typed) = kept_text(ui, field, i, &cs.name.clone(), |ui, text| {
-                ui.add(egui::TextEdit::singleline(text).desired_width(90.0))
-                    .rich_tip(crate::ui::tips::keyed("docker.cs_name"))
-            });
-            if let Some(name) = typed {
-                cs.name = name;
-                changed = true;
-            }
-            if ui
-                .small_button(tr("docker.fill"))
-                .rich_tip(crate::ui::tips::pair("docker.fill", "docker.cs_fill_desc"))
-                .clicked()
-            {
-                app.apply_fill(Fill::Solid(cs.color));
-            }
-            if ui
-                .small_button(tr("docker.outline"))
-                .rich_tip(crate::ui::tips::pair(
-                    "docker.outline",
-                    "docker.cs_outline_desc",
-                ))
-                .clicked()
-            {
-                app.apply_outline_color(Some(cs.color));
-            }
-            if ui
-                .small_button("x")
-                .rich_tip(crate::ui::tips::keyed("docker.cs_delete"))
-                .clicked()
-            {
-                remove = Some(i);
-            }
-        });
-    }
-    if let Some(i) = remove {
-        st.remove(i);
-        changed = true;
-    }
-    if changed {
-        // Objects using the old colour follow the style.
-        let mut cmds = vec![Command::SetColorStyles { styles: st.clone() }];
-        for (old, new) in styles.iter().zip(st.iter()) {
-            if old.color != new.color {
-                let ids: Vec<ShapeId> = app
-                    .doc()
-                    .all_layers()
-                    .flat_map(|l| &l.shapes)
-                    .filter(|s| s.fill == Fill::Solid(old.color))
-                    .map(|s| s.id)
-                    .collect();
-                if !ids.is_empty() {
-                    cmds.push(Command::SetFill {
-                        shapes: ids,
-                        fill: Fill::Solid(new.color),
-                    });
-                }
-            }
-        }
-        let _ = app.engine.run_batch("Color Styles", &cmds);
-    }
-    ui.separator();
-    ui.strong(tr("docker.harmony_editor"));
-    ui.horizontal_wrapped(|ui| {
-        for h in crate::palette::Harmony::ALL {
-            if ui
-                .button(tr(h.key()))
-                .rich_tip_with(|| format!("{}\n{}", tr(h.key()), tr(&format!("{}_desc", h.key()))))
-                .clicked()
-            {
-                let base = app.mixer_color;
-                let mut st = app.doc().color_styles.clone();
-                let name = tr(h.key());
-                for (k, c) in h.colors(base).into_iter().enumerate() {
-                    st.push(tracedraw_core::ColorStyle {
-                        name: format!("{name} {}", k + 1),
-                        color: c,
-                        harmony: Some(name.clone()),
-                    });
-                }
-                app.run(Command::SetColorStyles { styles: st });
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label(tr("docker.base_color"));
-        let mut c = app.mixer_color;
-        if color_button(ui, &mut c) {
-            app.mixer_color = c;
-        }
-    });
+    crate::ui::color_styles_docker::show(app, ui);
 }
 
 /// Object Styles: the default properties of new objects, then the styles
@@ -618,7 +558,7 @@ fn default_properties(app: &mut App, ui: &mut Ui) {
                 let from = ui
                     .add_enabled(
                         first.is_some(),
-                        egui::Button::new(tr("docker.from_selection")).small(),
+                        crate::ui::btn_icons::Ib::new("docker.from_selection").small(),
                     )
                     .rich_tip(tr("defaults.from_selection_hint"));
                 if from.clicked() {
@@ -653,7 +593,7 @@ fn styles_list(app: &mut App, ui: &mut Ui) {
             if ui
                 .add_enabled(
                     !app.selection.is_empty(),
-                    egui::Button::new(tr("docker.new_style_from_selection")).small(),
+                    crate::ui::btn_icons::Ib::new("docker.new_style_from_selection").small(),
                 )
                 .rich_tip(crate::ui::tips::keyed("docker.new_style_from_selection"))
                 .clicked()
@@ -702,12 +642,26 @@ fn styles_list(app: &mut App, ui: &mut Ui) {
                 .rich_tip(crate::ui::tips::keyed("docker.style_transparency"))
                 .changed();
         });
+        // The text parts (#4235), for a style that holds text.
+        if os.text.is_some() {
+            ui.horizontal(|ui| {
+                ui.add_space(38.0);
+                changed |= ui
+                    .checkbox(&mut os.parts.character, tr("docker.style_character"))
+                    .rich_tip(crate::ui::tips::keyed("docker.style_character"))
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut os.parts.paragraph, tr("docker.style_paragraph"))
+                    .rich_tip(crate::ui::tips::keyed("docker.style_paragraph"))
+                    .changed();
+            });
+        }
         ui.horizontal(|ui| {
             ui.add_space(38.0);
             if ui
                 .add_enabled(
                     !app.selection.is_empty(),
-                    egui::Button::new(tr("docker.apply")).small(),
+                    crate::ui::btn_icons::Ib::new("docker.apply").small(),
                 )
                 .rich_tip(tr("docker.style_apply_hint"))
                 .clicked()
@@ -717,15 +671,19 @@ fn styles_list(app: &mut App, ui: &mut Ui) {
             if ui
                 .add_enabled(
                     first.is_some(),
-                    egui::Button::new(tr("docker.update_from_selection")).small(),
+                    crate::ui::btn_icons::Ib::new("docker.update_from_selection").small(),
                 )
                 .rich_tip(tr("docker.style_update_hint"))
                 .clicked()
             {
                 if let Some(s) = &first {
-                    os.fill = s.fill.clone();
-                    os.stroke = s.stroke.clone();
-                    os.opacity = s.opacity;
+                    let had_text = os.text.is_some();
+                    os.update_from(s);
+                    // A style that takes text for the first time sets it.
+                    if !had_text && os.text.is_some() {
+                        os.parts.character = true;
+                        os.parts.paragraph = true;
+                    }
                     changed = true;
                 }
             }
@@ -750,12 +708,115 @@ fn styles_list(app: &mut App, ui: &mut Ui) {
     }
     let linked = !app.styled_selection().is_empty();
     if ui
-        .add_enabled(linked, egui::Button::new(tr("docker.break_style_link")))
+        .add_enabled(linked, crate::ui::btn_icons::Ib::new("docker.break_style_link"))
         .rich_tip(crate::ui::tips::keyed("docker.break_style_link"))
         .clicked()
     {
         app.break_style_links();
     }
+}
+
+/// The special characters a Find or Replace field's right-click menu
+/// puts in (#3679), with their codes; `^w` only in Find.
+pub(crate) const FIND_CODES: [(&str, &str); 5] = [
+    ("find.code_paragraph", "^p"),
+    ("menu.text.code_line_break", "^l"),
+    ("find.code_tab", "^t"),
+    ("menu.text.code_nonbreaking_space", "^s"),
+    ("find.code_spaces", "^w"),
+];
+
+/// `text` with the letters `from..to` (counted in characters) replaced
+/// by `put`, and where the cursor goes after it.
+pub(crate) fn put_in_field(text: &mut String, from: usize, to: usize, put: &str) -> usize {
+    let byte = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(b, _)| b);
+    let (a, b) = (byte(from.min(to)), byte(from.max(to)));
+    text.replace_range(a..b, put);
+    from.min(to) + put.chars().count()
+}
+
+/// A Find or Replace field with a right-click menu: Cut, Copy, Paste,
+/// Select All, and the special characters as their codes (#3678, #3679).
+/// `spaces`: the menu offers `^w` (two or more spaces), a Find code only.
+fn find_field(ui: &mut Ui, text: &mut String, name: &str, spaces: bool) -> egui::Response {
+    let id = ui.make_persistent_id(name);
+    let out = egui::TextEdit::singleline(text).id(id).show(ui);
+    let all = text.chars().count();
+    let (from, to) = egui::TextEdit::load_state(ui.ctx(), id)
+        .and_then(|s| s.cursor.char_range())
+        .map(|r| {
+            let (a, b) = (r.primary.index.0, r.secondary.index.0);
+            (a.min(b), a.max(b))
+        })
+        .unwrap_or((all, all));
+    let mut put: Option<(usize, usize, String)> = None;
+    let mut select_all = false;
+    let response = out.response.response.clone();
+    response.context_menu(|ui| {
+        let picked: String = text.chars().skip(from).take(to - from).collect();
+        if ui
+            .add_enabled(from < to, crate::ui::btn_icons::Ib::new("menu.edit.cut"))
+            .clicked()
+        {
+            ui.ctx().copy_text(picked.clone());
+            put = Some((from, to, String::new()));
+            ui.close();
+        }
+        if ui
+            .add_enabled(from < to, crate::ui::btn_icons::Ib::new("menu.edit.copy"))
+            .clicked()
+        {
+            ui.ctx().copy_text(picked);
+            ui.close();
+        }
+        if ui.ibutton("menu.edit.paste").clicked() {
+            if let Some(t) = crate::clipboard::system_text() {
+                // One line: the field has no room for line ends.
+                put = Some((from, to, t.replace(['\r', '\n'], " ")));
+            }
+            ui.close();
+        }
+        if ui.ibutton("menu.edit.select_all").clicked() {
+            select_all = true;
+            ui.close();
+        }
+        ui.separator();
+        ui.imenu_button("find.special_character", |ui| {
+            for (key, code) in FIND_CODES {
+                if code == "^w" && !spaces {
+                    continue;
+                }
+                if ui.button(format!("{}  {code}", tr(key))).clicked() {
+                    put = Some((from, to, code.to_string()));
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .rich_tip(crate::ui::tips::pair(
+            "find.special_character",
+            "find.special_character_desc",
+        ));
+    });
+    let cursor = match put {
+        Some((a, b, s)) => Some(put_in_field(text, a, b, &s)),
+        None => None,
+    };
+    if cursor.is_some() || select_all {
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+            let range = match cursor {
+                Some(c) => egui::text::CCursorRange::one(egui::text::CCursor::new(c)),
+                None => egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(text.chars().count()),
+                ),
+            };
+            state.cursor.set_char_range(Some(range));
+            state.store(ui.ctx(), id);
+        }
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    response
 }
 
 fn find_replace(app: &mut App, ui: &mut Ui) {
@@ -784,20 +845,17 @@ fn find_replace(app: &mut App, ui: &mut Ui) {
     }
     ui.horizontal(|ui| {
         ui.label(tr("dialog.find"));
-        ui.text_edit_singleline(&mut st.find)
-            .rich_tip(crate::ui::tips::pair(
-                "docker.find_field",
-                "docker.find_field_desc",
-            ));
+        find_field(ui, &mut st.find, "find_replace_find", true).rich_tip(crate::ui::tips::pair(
+            "docker.find_field",
+            "docker.find_field_desc",
+        ));
     });
     if st.kind == 0 {
         ui.horizontal(|ui| {
             ui.label(tr("dialog.replace_with"));
-            ui.text_edit_singleline(&mut st.replace)
-                .rich_tip(crate::ui::tips::pair(
-                    "docker.replace_field",
-                    "docker.replace_field_desc",
-                ));
+            find_field(ui, &mut st.replace, "find_replace_replace", false).rich_tip(
+                crate::ui::tips::pair("docker.replace_field", "docker.replace_field_desc"),
+            );
         });
         ui.checkbox(&mut st.match_case, tr("dialog.match_case"))
             .rich_tip(crate::ui::tips::pair(
@@ -812,7 +870,7 @@ fn find_replace(app: &mut App, ui: &mut Ui) {
     }
     ui.horizontal_wrapped(|ui| {
         if ui
-            .button(tr("dialog.find_next"))
+            .ibutton("dialog.find_next")
             .rich_tip(crate::ui::tips::pair(
                 "dialog.find_next",
                 "docker.find_next_desc",
@@ -828,7 +886,7 @@ fn find_replace(app: &mut App, ui: &mut Ui) {
             }
         }
         if ui
-            .button(tr("dialog.find_all"))
+            .ibutton("dialog.find_all")
             .rich_tip(crate::ui::tips::pair(
                 "dialog.find_all",
                 "docker.find_all_desc",
@@ -841,7 +899,7 @@ fn find_replace(app: &mut App, ui: &mut Ui) {
         }
         if st.kind == 0 {
             if ui
-                .button(tr("dialog.replace"))
+                .ibutton("dialog.replace")
                 .rich_tip(crate::ui::tips::pair(
                     "dialog.replace",
                     "docker.replace_desc",
@@ -858,7 +916,7 @@ fn find_replace(app: &mut App, ui: &mut Ui) {
                 );
             }
             if ui
-                .button(tr("dialog.replace_all"))
+                .ibutton("dialog.replace_all")
                 .rich_tip(crate::ui::tips::pair(
                     "dialog.replace_all",
                     "docker.replace_all_desc",
@@ -972,8 +1030,30 @@ fn find_properties(app: &mut App, ui: &mut Ui, st: &mut crate::ui::dialogs::Find
 
             ui.checkbox(&mut pf.use_font, tr("find.font"))
                 .rich_tip(crate::ui::tips::keyed("find.font"));
+            // Every font the drawing's text uses, not only the clicked
+            // word's (#2485).
             ui.add_enabled_ui(pf.use_font, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut pf.font).desired_width(120.0))
+                let used = app.doc().font_families_used();
+                let shown = if pf.font.trim().is_empty() {
+                    tr("find.pick_font")
+                } else {
+                    pf.font.clone()
+                };
+                crate::ui::keynav::ComboBox::from_id_salt("find_props_font")
+                    .selected_text(shown)
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        if used.is_empty() {
+                            ui.weak(tr("find.no_fonts_used"));
+                        }
+                        for f in &used {
+                            if ui.selectable_label(pf.font == *f, f).clicked() {
+                                pf.font = f.clone();
+                            }
+                        }
+                    })
+                    .response
+                    .rich_tip(crate::ui::tips::pair("find.font", "find.font_used_desc"));
             });
             ui.end_row();
         });
@@ -986,7 +1066,7 @@ fn find_properties(app: &mut App, ui: &mut Ui, st: &mut crate::ui::dialogs::Find
         if ui
             .add_enabled(
                 first.is_some(),
-                egui::Button::new(tr("find.from_selection")),
+                crate::ui::btn_icons::Ib::new("find.from_selection"),
             )
             .rich_tip(crate::ui::tips::pair(
                 "find.from_selection",
@@ -999,7 +1079,7 @@ fn find_properties(app: &mut App, ui: &mut Ui, st: &mut crate::ui::dialogs::Find
             }
         }
         if ui
-            .button(tr("find.reset"))
+            .ibutton("find.reset")
             .rich_tip(crate::ui::tips::pair("find.reset", "find.reset_desc"))
             .clicked()
         {
@@ -1034,9 +1114,38 @@ fn find_properties(app: &mut App, ui: &mut Ui, st: &mut crate::ui::dialogs::Find
             ui.end_row();
             ui.checkbox(&mut pf.set_font, tr("find.font"))
                 .rich_tip(crate::ui::tips::pair("find.font", "find.set_font_desc"));
+            // The font list, to browse for the new font (#2485).
             ui.add_enabled_ui(pf.set_font, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut pf.new_font).desired_width(120.0))
+                let (pick, _) = crate::ui::font_list::font_list_live(
+                    app,
+                    ui,
+                    "find_replace_font",
+                    &pf.new_font,
+                    160.0,
+                );
+                if let Some(p) = pick {
+                    pf.new_font = p.family;
+                }
             });
+            ui.end_row();
+            // Which characters take the new font (#2585).
+            ui.label("");
+            ui.add_enabled_ui(pf.set_font, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    use tracedraw_core::find::CharClass;
+                    for c in CharClass::ALL {
+                        let key = format!("find.chars_{}", c.key());
+                        ui.radio_value(&mut pf.font_chars, c, tr(&key))
+                            .rich_tip(crate::ui::tips::pair(&key, "find.chars_desc"));
+                    }
+                });
+            });
+            ui.end_row();
+            ui.checkbox(&mut pf.western_digits, tr("find.western_digits"))
+                .rich_tip(crate::ui::tips::pair(
+                    "find.western_digits",
+                    "find.western_digits_desc",
+                ));
             ui.end_row();
         });
     let can_find = !pf.query().is_empty();
@@ -1044,7 +1153,7 @@ fn find_properties(app: &mut App, ui: &mut Ui, st: &mut crate::ui::dialogs::Find
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(can_find, egui::Button::new(tr("find.previous")))
+            .add_enabled(can_find, crate::ui::btn_icons::Ib::new("find.previous"))
             .rich_tip(crate::ui::tips::pair("find.previous", "find.previous_desc"))
             .clicked()
         {
@@ -1052,7 +1161,7 @@ fn find_properties(app: &mut App, ui: &mut Ui, st: &mut crate::ui::dialogs::Find
             st.results = st.props.hits.iter().map(|h| h.id).collect();
         }
         if ui
-            .add_enabled(can_find, egui::Button::new(tr("dialog.find_next")))
+            .add_enabled(can_find, crate::ui::btn_icons::Ib::new("dialog.find_next"))
             .rich_tip(crate::ui::tips::pair(
                 "dialog.find_next",
                 "docker.find_next_desc",
@@ -1063,7 +1172,7 @@ fn find_properties(app: &mut App, ui: &mut Ui, st: &mut crate::ui::dialogs::Find
             st.results = st.props.hits.iter().map(|h| h.id).collect();
         }
         if ui
-            .add_enabled(can_find, egui::Button::new(tr("dialog.find_all")))
+            .add_enabled(can_find, crate::ui::btn_icons::Ib::new("dialog.find_all"))
             .rich_tip(crate::ui::tips::pair(
                 "dialog.find_all",
                 "docker.find_all_desc",
@@ -1081,7 +1190,7 @@ fn find_properties(app: &mut App, ui: &mut Ui, st: &mut crate::ui::dialogs::Find
             );
         }
         if ui
-            .add_enabled(can_replace, egui::Button::new(tr("dialog.replace_all")))
+            .add_enabled(can_replace, crate::ui::btn_icons::Ib::new("dialog.replace_all"))
             .rich_tip(crate::ui::tips::pair(
                 "dialog.replace_all",
                 "find.replace_all_desc",
@@ -1123,7 +1232,7 @@ fn scripts(app: &mut App, ui: &mut Ui) {
     let vba = app.macros.scripts_vba;
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(!debugging, egui::Button::new(tr("docker.run")))
+            .add_enabled(!debugging, crate::ui::btn_icons::Ib::new("docker.run"))
             .rich_tip(crate::ui::tips::pair(
                 "docker.run",
                 "docker.run_script_desc",
@@ -1139,7 +1248,7 @@ fn scripts(app: &mut App, ui: &mut Ui) {
         }
         if app.macros.run.is_some()
             && ui
-                .button(tr("docker.stop"))
+                .ibutton("docker.stop")
                 .rich_tip(crate::ui::tips::pair(
                     "docker.stop",
                     "docker.stop_script_desc",
@@ -1153,7 +1262,7 @@ fn scripts(app: &mut App, ui: &mut Ui) {
             && ui
                 .add_enabled(
                     !debugging && !crate::files::WEB,
-                    egui::Button::new(tr("docker.debug")),
+                    crate::ui::btn_icons::Ib::new("docker.debug"),
                 )
                 .rich_tip(tr("docker.debug_hint"))
                 .rich_disabled_tip(if crate::files::WEB {
@@ -1166,7 +1275,7 @@ fn scripts(app: &mut App, ui: &mut Ui) {
             app.start_script_debug();
         }
         if ui
-            .selectable_label(app.recording.is_some(), tr("docker.record"))
+            .iselectable(app.recording.is_some(), "docker.record")
             .rich_tip(crate::ui::tips::pair("docker.record", "docker.record_desc"))
             .clicked()
         {
@@ -1178,7 +1287,7 @@ fn scripts(app: &mut App, ui: &mut Ui) {
             ("JavaScript", "js")
         };
         if ui
-            .button(tr("docker.load"))
+            .ibutton("docker.load")
             .rich_tip(crate::ui::tips::pair(
                 "docker.load",
                 "docker.load_script_desc",
@@ -1194,7 +1303,7 @@ fn scripts(app: &mut App, ui: &mut Ui) {
                 });
         }
         if ui
-            .button(tr("docker.save"))
+            .ibutton("docker.save")
             .rich_tip(crate::ui::tips::pair(
                 "docker.save",
                 "docker.save_script_desc",
@@ -1210,7 +1319,7 @@ fn scripts(app: &mut App, ui: &mut Ui) {
                 .save_bytes(app, source);
         }
         if ui
-            .button(tr("docker.clear"))
+            .ibutton("docker.clear")
             .rich_tip(crate::ui::tips::pair(
                 "docker.clear",
                 "docker.clear_output_desc",
@@ -1221,12 +1330,23 @@ fn scripts(app: &mut App, ui: &mut Ui) {
         }
         if !vba
             && ui
-                .button(tr("docker.install_filter"))
+                .ibutton("docker.install_filter")
                 .rich_tip(tr("docker.install_filter_hint"))
                 .clicked()
         {
             let src = app.script_source.clone();
             app.install_script_filter(&src);
+        }
+        // A script that defines TraceDrawPlugin: its commands go to
+        // Tools > Plugins (#1802).
+        if !vba
+            && ui
+                .ibutton("docker.install_plugin")
+                .rich_tip(crate::ui::tips::keyed("docker.install_plugin"))
+                .clicked()
+        {
+            let src = app.script_source.clone();
+            app.install_plugin(&src);
         }
     });
     if !app.settings.script_filters.is_empty() {
@@ -1302,18 +1422,18 @@ fn script_debug_bar(app: &mut App, ui: &mut Ui) {
     let paused = app.debug_paused;
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(paused.is_some(), egui::Button::new(tr("docker.continue")))
+            .add_enabled(paused.is_some(), crate::ui::btn_icons::Ib::new("docker.continue"))
             .clicked()
         {
             app.debug_control(DebugCtl::Continue);
         }
         if ui
-            .add_enabled(paused.is_some(), egui::Button::new(tr("docker.step")))
+            .add_enabled(paused.is_some(), crate::ui::btn_icons::Ib::new("docker.step"))
             .clicked()
         {
             app.debug_control(DebugCtl::Step);
         }
-        if ui.button(tr("docker.stop")).clicked() {
+        if ui.ibutton("docker.stop").clicked() {
             app.debug_control(DebugCtl::Stop);
         }
         match paused {
@@ -1329,7 +1449,7 @@ fn script_debug_bar(app: &mut App, ui: &mut Ui) {
                     .desired_width(ui.available_width() - 80.0),
             );
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button(tr("docker.evaluate")).clicked() || enter)
+            if (ui.ibutton("docker.evaluate").clicked() || enter)
                 && !app.debug_expr.trim().is_empty()
             {
                 let e = app.debug_expr.trim().to_string();
@@ -1442,6 +1562,15 @@ fn lens(app: &mut App, ui: &mut Ui) {
             for (i, k) in keys.iter().enumerate() {
                 if ui.selectable_label(app.lens.kind == i, tr(k)).clicked() {
                     app.lens.kind = i;
+                    // Tinted grayscale starts black: plain grays (#2800).
+                    if i == 9 && app.lens.color == tracedraw_core::Color::WHITE {
+                        app.lens.color = tracedraw_core::Color::BLACK;
+                    }
+                    // Cut starts with a black shadow at 60 %.
+                    if i == 13 && app.lens.color == tracedraw_core::Color::WHITE {
+                        app.lens.color = tracedraw_core::Color::BLACK;
+                        app.lens.rate = 60.0;
+                    }
                 }
             }
         })
@@ -1496,10 +1625,67 @@ fn lens(app: &mut App, ui: &mut Ui) {
                     "docker.lens_amount_desc",
                 ));
         }
-        9 | 11 => {
+        9 => {
             ui.horizontal(|ui| {
                 ui.label(tr("docker.color"));
                 color_button(ui, &mut l.color);
+            });
+        }
+        11 => {
+            // The objects beneath: their outlines and their insides (#2800).
+            ui.horizontal(|ui| {
+                ui.label(tr("docker.outline"));
+                color_button(ui, &mut l.color_to);
+                ui.label(tr("docker.fill"));
+                color_button(ui, &mut l.color);
+            });
+        }
+        13 => {
+            // Cut: the spurs where the lens's middle line crosses the
+            // objects beneath, the cut itself and the shadow under it.
+            ui.add(
+                crate::ui::Slider::new(&mut l.spur_length, 0.0..=50.0)
+                    .text(tr("lens.cut_spur_length"))
+                    .suffix(" mm"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "lens.cut_spur_length",
+                "lens.cut_spur_length_desc",
+            ));
+            ui.add(
+                crate::ui::Slider::new(&mut l.spur_width, 0.0..=50.0)
+                    .text(tr("lens.cut_spur_width"))
+                    .suffix(" mm"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "lens.cut_spur_width",
+                "lens.cut_spur_width_desc",
+            ));
+            ui.add(
+                crate::ui::Slider::new(&mut l.curve, 0.5..=6.0).text(tr("lens.cut_curve")),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "lens.cut_curve",
+                "lens.cut_curve_desc",
+            ));
+            ui.add(crate::ui::Slider::new(&mut l.gap, 0.0..=10.0).text(tr("lens.cut_gap")).suffix(" mm"))
+                .rich_tip(crate::ui::tips::pair("lens.cut_gap", "lens.cut_gap_desc"));
+            ui.add(
+                crate::ui::Slider::new(&mut l.rate, 0.0..=100.0).text(tr("lens.cut_shadow"))
+                    .suffix(" %"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "lens.cut_shadow",
+                "lens.cut_shadow_desc",
+            ));
+            ui.horizontal(|ui| {
+                ui.label(tr("docker.color"));
+                color_button(ui, &mut l.color);
+                ui.checkbox(&mut l.shadow_up, tr("lens.cut_shadow_up"))
+                    .rich_tip(crate::ui::tips::pair(
+                        "lens.cut_shadow_up",
+                        "lens.cut_shadow_up_desc",
+                    ));
             });
         }
         12 => {
@@ -1551,7 +1737,7 @@ fn lens(app: &mut App, ui: &mut Ui) {
     let has = !app.selection.is_empty();
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(has, egui::Button::new(tr("docker.apply")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.apply"))
             .rich_tip(crate::ui::tips::pair(
                 "docker.apply",
                 "docker.lens_apply_desc",
@@ -1562,7 +1748,7 @@ fn lens(app: &mut App, ui: &mut Ui) {
                 Some(lens) => {
                     if app.lens.frozen {
                         app.push_effect(Effect::Lens(lens), true);
-                        app.flatten_effects();
+                        app.freeze_lens();
                     } else {
                         app.push_effect(Effect::Lens(lens), true);
                     }
@@ -1573,7 +1759,7 @@ fn lens(app: &mut App, ui: &mut Ui) {
             }
         }
         if ui
-            .add_enabled(has, egui::Button::new(tr("docker.remove")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.remove"))
             .rich_tip(crate::ui::tips::pair(
                 "docker.remove",
                 "docker.lens_remove_desc",
@@ -1624,6 +1810,35 @@ fn blend_pic(
 
 use egui::Color32;
 
+/// Where the blend's start and end objects sit along its path, in % of
+/// its length: changing either moves the object there (#2946).
+pub(crate) fn blend_path_ends(app: &mut App, ui: &mut Ui, opt: &tracedraw_core::live::BlendOptions) {
+    let (a, b) = opt.path_ends();
+    let (mut from, mut to) = (a * 100.0, b * 100.0);
+    let mut moved = false;
+    for (key, v) in [
+        ("docker.blend_path_start", &mut from),
+        ("docker.blend_path_end", &mut to),
+    ] {
+        ui.horizontal(|ui| {
+            ui.label(tr(key));
+            moved |= ui
+                .add(
+                    crate::ui::field::NumField::new(v)
+                        .range(0.0..=100.0)
+                        .speed(0.5)
+                        .max_decimals(1)
+                        .suffix(" %"),
+                )
+                .rich_tip(crate::ui::tips::keyed(key))
+                .changed();
+        });
+    }
+    if moved {
+        app.set_blend_path_ends(from / 100.0, to / 100.0);
+    }
+}
+
 /// The Blend docker: steps or spacing, rotation with Loop, the path
 /// options, the acceleration of objects and colours (with Apply to
 /// sizing, Link acceleration and Reset), the way the colours turn, and
@@ -1663,6 +1878,9 @@ fn blend(app: &mut App, ui: &mut Ui) {
             ),
         };
     let mut changed = false;
+    // A bent line is followed as a path is: spacing and turning with it
+    // apply.
+    let follows = has_path || opt.bend.is_some();
     let mut spacing_mm = opt.spacing.unwrap_or(app.blend_spacing_mm);
     // Steps or spacing: spacing needs a path.
     ui.horizontal(|ui| {
@@ -1693,7 +1911,7 @@ fn blend(app: &mut App, ui: &mut Ui) {
             ui,
             &tr("docker.blend_by_spacing"),
             by_spacing,
-            has_path,
+            follows,
             |p, r, c| {
                 let s = egui::Stroke::new(1.3, c);
                 let y = r.center().y;
@@ -1777,12 +1995,31 @@ fn blend(app: &mut App, ui: &mut Ui) {
         .changed();
     changed |= ui
         .add_enabled(
-            has_path,
+            follows,
             egui::Checkbox::new(&mut rotate_on_path, tr("docker.rotate_all_objects")),
         )
         .rich_tip(crate::ui::tips::keyed("docker.rotate_all_objects"))
         .rich_disabled_tip(crate::ui::tips::keyed("docker.rotate_all_objects"))
         .changed();
+    // Two groups: object by object, each in its own colours.
+    changed |= ui
+        .checkbox(&mut opt.by_parts, tr("docker.blend_by_parts"))
+        .rich_tip(crate::ui::tips::keyed("docker.blend_by_parts"))
+        .changed();
+    // A bent line (the round handle in its middle, Blend tool) made
+    // straight again.
+    if opt.bend.is_some()
+        && ui
+            .ibutton("docker.blend_straighten")
+            .rich_tip(crate::ui::tips::keyed("docker.blend_straighten"))
+            .clicked()
+    {
+        opt.bend = None;
+        changed = true;
+    }
+    if has_path {
+        blend_path_ends(app, ui, &opt);
+    }
     section(ui, Some(&tr("docker.blend_acceleration")));
     ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(80.0, 200.0);
     ui.horizontal(|ui| {
@@ -1842,7 +2079,7 @@ fn blend(app: &mut App, ui: &mut Ui) {
             if ui
                 .add_enabled(
                     accel_o != 0.0 || accel_c != 0.0,
-                    egui::Button::new(tr("docker.reset")).min_size(egui::vec2(90.0, 22.0)),
+                    crate::ui::btn_icons::Ib::new("docker.reset").min_size(egui::vec2(90.0, 22.0)),
                 )
                 .rich_tip(crate::ui::tips::pair(
                     "docker.reset",
@@ -1917,7 +2154,7 @@ fn blend(app: &mut App, ui: &mut Ui) {
             |ui| {
                 ui.add_enabled(
                     two,
-                    egui::Button::new(tr("docker.apply")).min_size(egui::vec2(90.0, 22.0)),
+                    crate::ui::btn_icons::Ib::new("docker.apply").min_size(egui::vec2(90.0, 22.0)),
                 )
                 .rich_tip(crate::ui::tips::pair(
                     "docker.apply",
@@ -1963,22 +2200,30 @@ fn blend(app: &mut App, ui: &mut Ui) {
         section(ui, None);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button(tr("docker.new_path"))
+                .ibutton("docker.new_path")
                 .rich_tip(crate::ui::tips::keyed("docker.new_path"))
                 .clicked()
             {
                 app.pending_blend_path = true;
                 app.status = tr("status.click_blend_path");
             }
+            if has_path
+                && ui
+                    .ibutton("docker.detach_path")
+                    .rich_tip(crate::ui::tips::keyed("docker.detach_path"))
+                    .clicked()
+            {
+                app.detach_blend_path();
+            }
             if ui
-                .button(tr("docker.clear_blend"))
+                .ibutton("docker.clear_blend")
                 .rich_tip(crate::ui::tips::keyed("docker.clear_blend"))
                 .clicked()
             {
                 app.clear_blend();
             }
             if ui
-                .button(tr("docker.break_apart"))
+                .ibutton("docker.break_apart")
                 .rich_tip(crate::ui::tips::pair(
                     "docker.break_apart",
                     "toolbar.effect_break_apart_desc",
@@ -1991,7 +2236,7 @@ fn blend(app: &mut App, ui: &mut Ui) {
     } else {
         let two = app.selection.len() == 2;
         let tip = crate::ui::tips::pair("docker.apply", "docker.blend_apply_desc");
-        if crate::ui::docker_form::wide_button(ui, &tr("docker.apply"), two, &tip) {
+        if crate::ui::docker_form::wide_button(ui, "docker.apply", two, &tip) {
             app.blend_selection(steps, accel_o, accel_c, rot);
         }
         if !two {
@@ -2001,8 +2246,8 @@ fn blend(app: &mut App, ui: &mut Ui) {
 }
 
 fn contour(app: &mut App, ui: &mut Ui) {
-    crate::ui::contour_bar::contour_controls(app, ui);
-    crate::ui::contour_bar::contour_actions(app, ui);
+    crate::ui::contour_bar::contour_controls_in(app, ui, true);
+    crate::ui::contour_bar::contour_actions_in(app, ui, true);
 }
 
 fn extrude(app: &mut App, ui: &mut Ui) {
@@ -2023,6 +2268,7 @@ fn bevel(app: &mut App, ui: &mut Ui) {
         light_color,
         level,
         emboss_color,
+        directional,
     }) = &cur
     {
         {
@@ -2035,6 +2281,7 @@ fn bevel(app: &mut App, ui: &mut Ui) {
                 light_color: *light_color,
                 level: *level,
                 emboss_color: *emboss_color,
+                directional: *directional,
             };
             app.bevel_synced_to = app.selection.first().copied();
         }
@@ -2052,10 +2299,14 @@ fn bevel(app: &mut App, ui: &mut Ui) {
     use crate::ui::tips::{keyed, pair};
     let b = &mut app.bevel;
     let mut changed = false;
-    // The style: two equal buttons across the panel.
+    // The style: three equal buttons across the panel.
     ui.horizontal(|ui| {
-        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-        for (style, key) in [(0, "docker.soft_edge"), (1, "docker.emboss")] {
+        let w = (ui.available_width() - ui.spacing().item_spacing.x * 2.0) / 3.0;
+        for (style, key) in [
+            (0, "docker.soft_edge"),
+            (1, "docker.emboss"),
+            (2, "docker.bevel_center"),
+        ] {
             let pick = ui
                 .add_sized(
                     [w, 26.0],
@@ -2104,6 +2355,10 @@ fn bevel(app: &mut App, ui: &mut Ui) {
         .add(crate::ui::Slider::new(&mut b.intensity, 0.0..=100.0).text(tr("docker.intensity")))
         .rich_tip(pair("docker.intensity", "extrude.light_intensity_desc"))
         .changed();
+    changed |= ui
+        .checkbox(&mut b.directional, tr("docker.bevel_smooth_light"))
+        .rich_tip(keyed("docker.bevel_smooth_light"))
+        .changed();
     section(ui, None);
     row(ui, &tr("docker.light_color"), |ui| {
         changed |= color_button(ui, &mut b.light_color);
@@ -2139,15 +2394,18 @@ fn bevel(app: &mut App, ui: &mut Ui) {
         light_color: bv.light_color,
         level: bv.level,
         emboss_color: bv.emboss_color,
+        directional: bv.directional,
     };
     let has = !app.selection.is_empty();
-    if cur.is_some() && changed {
+    // Live: a change shows on the selection at once, also before Apply
+    // (#1034); Remove takes it away.
+    if has && changed {
         app.push_effect(effect.clone(), true);
     }
     ui.horizontal(|ui| {
         if cur.is_none()
             && ui
-                .add_enabled(has, egui::Button::new(tr("docker.apply")))
+                .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.apply"))
                 .rich_tip(crate::ui::tips::pair(
                     "docker.apply",
                     "docker.bevel_apply_desc",
@@ -2158,7 +2416,7 @@ fn bevel(app: &mut App, ui: &mut Ui) {
         }
         if cur.is_some()
             && ui
-                .button(tr("docker.remove"))
+                .ibutton("docker.remove")
                 .rich_tip(crate::ui::tips::pair(
                     "docker.remove",
                     "docker.bevel_remove_desc",
@@ -2241,6 +2499,20 @@ fn brush_strokes(app: &mut App, ui: &mut Ui) {
                 "docker.spray_spacing_desc",
             ));
         }
+        crate::media::MediaMode::Tiles => {
+            ui.horizontal_wrapped(|ui| {
+                for (i, k) in crate::media::TILE_KEYS.iter().enumerate() {
+                    if ui
+                        .selectable_label(app.media_preset == i, tr(k))
+                        .rich_tip_with(|| format!("{}\n{}", tr(k), tr("docker.media_preset_desc")))
+                        .clicked()
+                    {
+                        app.media_preset = i;
+                    }
+                }
+            });
+        }
+        crate::media::MediaMode::Merge => {}
         crate::media::MediaMode::Expression => {
             ui.add(
                 crate::ui::Slider::new(&mut app.media_pressure, 0.0..=1.0)
@@ -2268,7 +2540,7 @@ fn brush_strokes(app: &mut App, ui: &mut Ui) {
         .iter()
         .any(|s| matches!(s.kind, ShapeKind::Path { .. }));
     if ui
-        .add_enabled(has_curve, egui::Button::new(tr("docker.apply_to_curve")))
+        .add_enabled(has_curve, crate::ui::btn_icons::Ib::new("docker.apply_to_curve"))
         .rich_tip(crate::ui::tips::keyed("docker.apply_to_curve"))
         .rich_disabled_tip(crate::ui::tips::keyed("docker.apply_to_curve"))
         .clicked()
@@ -2312,26 +2584,14 @@ fn bitmap_mask(app: &mut App, ui: &mut Ui) {
         .selected_shapes()
         .iter()
         .any(|s| matches!(s.kind, ShapeKind::Bitmap { .. }));
-    // A colour sampled with the eyedropper goes into the picked slot.
-    if app.mask.picking {
-        if let Some(c) = app.eyedropper_color {
-            if app.mask.seen != Some(c) {
-                let i = app.mask.picked.min(MASK_SLOTS - 1);
-                app.mask.slots[i].color = c;
-                app.mask.slots[i].on = true;
-                app.mask.seen = Some(c);
-            }
-        }
-    }
     ui.horizontal(|ui| {
         if icon_btn(ui, true, &tr("docker.mask_eyedropper"), |p, r, c| {
             crate::ui::icons::draw(p, r, crate::tools::Tool::ColorEyedropper, c)
         })
         .clicked()
         {
-            app.mask.picking = true;
-            app.mask.seen = app.eyedropper_color;
-            app.set_tool(crate::tools::Tool::ColorEyedropper);
+            // The next click on the drawing picks the slot's colour.
+            app.start_mask_color_pick();
         }
         if icon_btn(ui, has_bitmap, &tr("docker.mask_from_bitmap"), |p, r, c| {
             // A bitmap with a grid of samples.
@@ -2494,7 +2754,7 @@ fn bitmap_mask(app: &mut App, ui: &mut Ui) {
     if ui
         .add_enabled(
             can,
-            egui::Button::new(tr("docker.apply")).min_size(egui::vec2(ui.available_width(), 26.0)),
+            crate::ui::btn_icons::Ib::new("docker.apply").min_size(egui::vec2(ui.available_width(), 26.0)),
         )
         .rich_tip(crate::ui::tips::pair(
             "docker.apply",
@@ -2514,6 +2774,23 @@ fn bitmap_mask(app: &mut App, ui: &mut Ui) {
 }
 
 fn object_data(app: &mut App, ui: &mut Ui) {
+    // The fields of many objects at once, as a table (#3084).
+    let sheet_open = egui::Id::new("object_data_sheet_open");
+    let mut open = ui.data(|d| d.get_temp::<bool>(sheet_open)).unwrap_or(false);
+    if ui
+        .ibutton("docker.data_sheet")
+        .rich_tip(crate::ui::tips::pair(
+            "docker.data_sheet",
+            "docker.data_sheet_tip",
+        ))
+        .clicked()
+    {
+        open = !open;
+    }
+    if open {
+        data_sheet_window(app, ui.ctx(), &mut open);
+    }
+    ui.data_mut(|d| d.insert_temp(sheet_open, open));
     let Some(s) = app.selected_shapes().into_iter().next() else {
         dim(ui, tr("docker.select_one_object"));
         return;
@@ -2567,7 +2844,7 @@ fn object_data(app: &mut App, ui: &mut Ui) {
     }
     ui.horizontal(|ui| {
         if ui
-            .button(tr("docker.add_field"))
+            .ibutton("docker.add_field")
             .rich_tip(crate::ui::tips::keyed("docker.add_field"))
             .clicked()
         {
@@ -2589,6 +2866,18 @@ fn object_data(app: &mut App, ui: &mut Ui) {
     if changed {
         app.run(Command::SetObjectData { shape: s.id, data });
     }
+    // Copy the fields to the other selected objects (#3262).
+    if app.selected_shapes().len() > 1
+        && ui
+            .ibutton("docker.data_copy_to_selection")
+            .rich_tip(crate::ui::tips::pair(
+                "docker.data_copy_to_selection",
+                "docker.data_copy_to_selection_tip",
+            ))
+            .clicked()
+    {
+        app.copy_object_data_to_selection();
+    }
     // Summary of a cost field across the selection.
     let total: f64 = app
         .selected_shapes()
@@ -2605,6 +2894,192 @@ fn object_data(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// One row of the object data sheet: an object, how deep in groups it
+/// lies under the objects listed, and its fields.
+#[derive(Debug, Clone, PartialEq)]
+struct SheetRow {
+    id: ShapeId,
+    depth: usize,
+    data: Vec<(String, String)>,
+}
+
+/// The rows of the data sheet for `roots` (the objects selected, else
+/// those of the page): each object, then the objects of its groups down
+/// to `levels` levels deeper.
+fn sheet_rows(roots: &[tracedraw_core::Shape], levels: usize) -> Vec<SheetRow> {
+    fn walk(s: &tracedraw_core::Shape, depth: usize, levels: usize, out: &mut Vec<SheetRow>) {
+        out.push(SheetRow {
+            id: s.id,
+            depth,
+            data: s.data.clone(),
+        });
+        if depth < levels {
+            if let ShapeKind::Group { children } = &s.kind {
+                for c in children {
+                    walk(c, depth + 1, levels, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for s in roots {
+        walk(s, 0, levels, &mut out);
+    }
+    out
+}
+
+/// A field a person keeps on an object (not one TraceDraw keeps for
+/// itself, named with a dot, such as `fill.rule`).
+fn user_field(name: &str) -> bool {
+    !name.contains('.')
+}
+
+/// The columns of the sheet: every field the rows hold, the usual ones
+/// first, then the others in the order they first come.
+fn sheet_columns(rows: &[SheetRow]) -> Vec<String> {
+    let mut cols: Vec<String> = Vec::new();
+    for k in ["Name", "Cost", "Comments"] {
+        if rows.iter().any(|r| r.data.iter().any(|(f, _)| f == k)) {
+            cols.push(k.to_string());
+        }
+    }
+    for r in rows {
+        for (k, _) in &r.data {
+            if user_field(k) && !cols.contains(k) {
+                cols.push(k.clone());
+            }
+        }
+    }
+    cols
+}
+
+/// A value as a number, with a currency sign, spaces or thousands
+/// commas around it allowed ("$1,250.50").
+fn sheet_number(v: &str) -> Option<f64> {
+    let t: String = v
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '$' | '€' | '£' | '¥' | ',' | ' '))
+        .collect();
+    if t.is_empty() {
+        return None;
+    }
+    t.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+/// The total of column `col` over the top rows (depth 0, so a group and
+/// its objects are not counted twice): `None` unless some value is a
+/// number and every filled one is.
+fn sheet_total(rows: &[SheetRow], col: &str) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut any = false;
+    for r in rows.iter().filter(|r| r.depth == 0) {
+        let Some((_, v)) = r.data.iter().find(|(k, _)| k == col) else {
+            continue;
+        };
+        if v.trim().is_empty() {
+            continue;
+        }
+        sum += sheet_number(v)?;
+        any = true;
+    }
+    any.then_some(sum)
+}
+
+/// The object data sheet: the fields of the selected objects (or of the
+/// page's objects) as a table to read and edit, with the objects of
+/// their groups to the levels asked and a total under the number columns.
+fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
+    let levels_id = egui::Id::new("object_data_sheet_levels");
+    let mut levels = ctx.data(|d| d.get_temp::<usize>(levels_id)).unwrap_or(0);
+    let roots: Vec<tracedraw_core::Shape> = {
+        let sel = app.selected_shapes();
+        if sel.is_empty() {
+            app.page_layers()
+                .iter()
+                .flat_map(|l| l.shapes.iter().cloned())
+                .collect()
+        } else {
+            sel
+        }
+    };
+    let rows = sheet_rows(&roots, levels);
+    let cols = sheet_columns(&rows);
+    let mut edit: Option<(ShapeId, String, String)> = None;
+    egui::Window::new(tr("docker.data_sheet"))
+        .id(egui::Id::new("object_data_sheet"))
+        .open(open)
+        .default_size([640.0, 280.0])
+        .resizable(true)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(tr("docker.data_sheet_levels"));
+                ui.add(egui::DragValue::new(&mut levels).range(0..=9));
+            });
+            ui.separator();
+            egui::ScrollArea::both().show(ui, |ui| {
+                egui::Grid::new("object_data_sheet_grid")
+                    .striped(true)
+                    .num_columns(cols.len() + 1)
+                    .show(ui, |ui| {
+                        ui.label("");
+                        for c in &cols {
+                            ui.strong(c);
+                        }
+                        ui.end_row();
+                        let mut n = 0;
+                        for r in &rows {
+                            if r.depth == 0 {
+                                n += 1;
+                            }
+                            let num = if r.depth == 0 {
+                                n.to_string()
+                            } else {
+                                format!("{}-", "  ".repeat(r.depth))
+                            };
+                            ui.label(num);
+                            for (ci, c) in cols.iter().enumerate() {
+                                let stored = r
+                                    .data
+                                    .iter()
+                                    .find(|(k, _)| k == c)
+                                    .map(|(_, v)| v.clone())
+                                    .unwrap_or_default();
+                                let field = egui::Id::new(("object_data_sheet_cell", ci));
+                                let (_, typed) =
+                                    kept_text(ui, field, (r.id, ci), &stored, |ui, text| {
+                                        ui.add(egui::TextEdit::singleline(text).desired_width(80.0))
+                                    });
+                                if let Some(v) = typed {
+                                    edit = Some((r.id, c.clone(), v));
+                                }
+                            }
+                            ui.end_row();
+                        }
+                        ui.strong(tr("docker.data_sheet_total"));
+                        for c in &cols {
+                            match sheet_total(&rows, c) {
+                                Some(t) => ui.strong(format!("{t:.2}")),
+                                None => ui.label(""),
+                            };
+                        }
+                        ui.end_row();
+                    });
+            });
+        });
+    ctx.data_mut(|d| d.insert_temp(levels_id, levels));
+    if let Some((id, field, value)) = edit {
+        if let Some(s) = app.doc().find_shape(id) {
+            let mut data = s.data.clone();
+            match data.iter_mut().find(|(k, _)| *k == field) {
+                Some((_, v)) => *v = value,
+                None => data.push((field, value)),
+            }
+            app.run(Command::SetObjectData { shape: id, data });
+        }
+    }
+}
+
 /// The Hyperlink field of the Links and Bookmarks docker.
 pub fn hyperlink_field_id() -> egui::Id {
     egui::Id::new("links.hyperlink")
@@ -2616,7 +3091,7 @@ pub fn hyperlink_field_id() -> egui::Id {
 /// elsewhere), the text typed when it differs from `stored`. `of` names
 /// what the field shows the text of (the object selected), so text typed
 /// for one object is never shown or stored for another.
-fn kept_text(
+pub(crate) fn kept_text(
     ui: &mut Ui,
     field: egui::Id,
     of: impl std::hash::Hash + std::fmt::Debug,
@@ -2726,19 +3201,50 @@ fn links(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// How many instances of symbol `index` the drawing holds, on every
+/// page and master layer, inside groups and clip frames too (#3248): an
+/// instance in a group was not counted, so a symbol whose copies were all
+/// grouped said 0.
+pub(crate) fn symbol_uses(doc: &tracedraw_core::Document, index: usize) -> usize {
+    fn count(s: &tracedraw_core::document::Shape, index: usize) -> usize {
+        match &s.kind {
+            ShapeKind::SymbolInstance { index: i } => usize::from(*i == index),
+            ShapeKind::Group { children } => children.iter().map(|c| count(c, index)).sum(),
+            ShapeKind::ClipFrame { frame, contents } => {
+                count(frame, index) + contents.iter().map(|c| count(c, index)).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+    doc.all_layers()
+        .flat_map(|l| &l.shapes)
+        .map(|s| count(s, index))
+        .sum()
+}
+
 fn symbols(app: &mut App, ui: &mut Ui) {
     let has = !app.selection.is_empty();
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(has, egui::Button::new(tr("docker.new_symbol")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.new_symbol"))
             .rich_tip(crate::ui::tips::keyed("docker.new_symbol"))
             .rich_disabled_tip(crate::ui::tips::keyed("docker.new_symbol"))
             .clicked()
         {
             app.create_symbol_from_selection();
         }
+        // Every group copying the selected one becomes an instance where
+        // it stood, labels staying text (#2343).
         if ui
-            .button(tr("docker.revert_to_objects"))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.symbolize_similar"))
+            .rich_tip(tr("docker.symbolize_similar_tip"))
+            .rich_disabled_tip(tr("docker.symbolize_similar_tip"))
+            .clicked()
+        {
+            app.symbolize_similar();
+        }
+        if ui
+            .ibutton("docker.revert_to_objects")
             .rich_tip(crate::ui::tips::keyed("docker.revert_to_objects"))
             .clicked()
         {
@@ -2753,9 +3259,39 @@ fn symbols(app: &mut App, ui: &mut Ui) {
         .map(|(i, s)| (i, s.name.clone()))
         .collect();
     let editing = app.symbol_edit_index();
+    let count = syms.len();
+    let mut thumbs = std::mem::take(&mut app.symbol_thumbs);
+    thumbs.begin_frame();
+    let drawing = (app.engine.instance(), app.engine.revision());
     for (i, name) in syms {
         ui.horizontal(|ui| {
-            ui.label(&name);
+            // What the symbol draws, beside its name (#3249).
+            symbol_picture(app, ui, &mut thumbs, drawing, i);
+            // A double click on the name renames the symbol in place.
+            let renaming = app
+                .symbol_rename
+                .as_ref()
+                .filter(|(idx, _)| *idx == i)
+                .map(|(_, s)| s.clone());
+            if let Some(mut text) = renaming {
+                let resp = ui.add(egui::TextEdit::singleline(&mut text).desired_width(90.0));
+                if !resp.has_focus() && !resp.lost_focus() {
+                    resp.request_focus();
+                }
+                if ui.input(|inp| inp.key_pressed(egui::Key::Escape)) {
+                    app.symbol_rename = None;
+                } else if resp.lost_focus() || ui.input(|inp| inp.key_pressed(egui::Key::Enter)) {
+                    app.rename_symbol(i, text.clone());
+                    app.symbol_rename = None;
+                } else {
+                    app.symbol_rename = Some((i, text));
+                }
+            } else {
+                let resp = ui.label(&name).rich_tip(tr("docker.rename_symbol_tip"));
+                if resp.double_clicked() {
+                    app.symbol_rename = Some((i, name.clone()));
+                }
+            }
             if ui
                 .small_button(tr("docker.insert"))
                 .rich_tip(crate::ui::tips::pair(
@@ -2776,10 +3312,19 @@ fn symbols(app: &mut App, ui: &mut Ui) {
                 {
                     app.finish_clip_frame_edit();
                 }
+                // Cancel: the edit ends and the symbol stays as it was
+                // (#3437).
+                if ui
+                    .small_button(tr("docker.cancel_symbol_edit"))
+                    .rich_tip(tr("docker.cancel_symbol_edit_tip"))
+                    .clicked()
+                {
+                    app.cancel_symbol_edit();
+                }
             } else if ui
                 .add_enabled(
                     app.clip_frame_edit.is_none(),
-                    egui::Button::new(tr("docker.edit_symbol")).small(),
+                    crate::ui::btn_icons::Ib::new("docker.edit_symbol").small(),
                 )
                 .rich_tip(crate::ui::tips::pair(
                     "docker.edit_symbol",
@@ -2789,19 +3334,122 @@ fn symbols(app: &mut App, ui: &mut Ui) {
             {
                 app.edit_symbol(i);
             }
-            let uses = app
-                .doc()
-                .all_layers()
-                .flat_map(|l| &l.shapes)
-                .filter(|s| matches!(s.kind, ShapeKind::SymbolInstance { index } if index == i))
-                .count();
+            // A copy of the symbol, placed nowhere (#3437).
+            if ui
+                .add_enabled(
+                    app.clip_frame_edit.is_none(),
+                    crate::ui::btn_icons::Ib::new("docker.duplicate_symbol").small(),
+                )
+                .rich_tip(tr("docker.duplicate_symbol_tip"))
+                .clicked()
+            {
+                app.duplicate_symbol(i);
+            }
+            // Replace: merge this symbol into another. The first press
+            // picks the source, a press on another symbol's button merges
+            // the source into it.
+            let picking = app.symbol_replace_source;
+            let label = if picking == Some(i) {
+                tr("dialog.cancel")
+            } else if picking.is_some() {
+                tr("docker.replace_target")
+            } else {
+                tr("docker.replace_symbol")
+            };
+            if ui
+                .add_enabled(
+                    count > 1 && app.clip_frame_edit.is_none(),
+                    egui::Button::new(label).small(),
+                )
+                .rich_tip(tr("docker.replace_symbol_tip"))
+                .clicked()
+            {
+                match picking {
+                    Some(src) if src == i => app.symbol_replace_source = None,
+                    Some(src) => {
+                        app.merge_symbols(src, i);
+                        app.symbol_replace_source = None;
+                    }
+                    None => app.symbol_replace_source = Some(i),
+                }
+            }
+            let uses = symbol_uses(app.doc(), i);
             dim(ui, trf("docker.instances_n", &[("n", &uses.to_string())]));
         });
     }
+    thumbs.trim(crate::object_thumbs::MAX_BYTES / 4);
+    if thumbs.waiting {
+        ui.ctx().request_repaint();
+    }
+    app.symbol_thumbs = thumbs;
     if app.doc().symbols.is_empty() {
         dim(ui, tr("docker.symbols_hint"));
     }
+    if app.symbol_replace_source.is_some() {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            app.symbol_replace_source = None;
+        }
+        dim(ui, tr("docker.replace_pick"));
+    }
+    if let Some(r) = app.symbolize_report.clone() {
+        dim(ui, r);
+    }
 }
+
+/// The side of a symbol's picture in the Symbols docker, points.
+const SYMBOL_PICTURE: f32 = 28.0;
+
+/// Symbol `index`'s definition drawn in a white tile (#3249): drawn once
+/// per change of the symbol, whatever its instances.
+fn symbol_picture(
+    app: &App,
+    ui: &mut Ui,
+    thumbs: &mut crate::object_thumbs::ObjectThumbs,
+    drawing: (u64, u64),
+    index: usize,
+) {
+    let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(SYMBOL_PICTURE), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, 2.0, egui::Color32::WHITE);
+    p.rect_stroke(
+        r,
+        2.0,
+        egui::Stroke::new(1.0, Tokens::border()),
+        egui::StrokeKind::Inside,
+    );
+    // An instance of it at the origin stands for the symbol; its own key,
+    // apart from any object's.
+    let shape = tracedraw_core::Shape::new(
+        ShapeId(u64::MAX - index as u64),
+        ShapeKind::SymbolInstance { index },
+    );
+    // Centre the definition in the tile: definitions saved by older files
+    // may sit away from the origin, which left their preview blank.
+    let mut shape = shape;
+    if let Some(sym) = app.doc().symbols.get(index) {
+        let c = sym.shape.bounds().center();
+        shape.transform = Affine::translate((-c.x, -c.y));
+    }
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
+    let inner = r.shrink(2.0);
+    let px = (inner.width() * ppp).round().max(4.0) as u32;
+    if let crate::object_thumbs::Thumb::Picture(id, [w, h]) =
+        thumbs.get(ui.ctx(), app.doc(), drawing, &shape, px)
+    {
+        let size = egui::Vec2::new(w as f32, h as f32) / ppp;
+        let fit = (inner.width() / size.x.max(size.y).max(1.0)).min(1.0);
+        let at = egui::Rect::from_center_size(inner.center(), size * fit);
+        ui.painter().image(
+            id,
+            at,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+}
+
+/// The side of a page's miniature in the Pages docker, points (#2932).
+const PAGE_THUMB: f32 = 44.0;
 
 fn pages(app: &mut App, ui: &mut Ui) {
     let pages: Vec<(tracedraw_core::PageId, String, tracedraw_core::Size)> = app
@@ -2811,16 +3459,18 @@ fn pages(app: &mut App, ui: &mut Ui) {
         .map(|p| (p.id, p.name.clone(), p.size))
         .collect();
     let n = pages.len();
-    ui.horizontal(|ui| {
+    // Rows wrap when the panel is narrowed, buttons and page details
+    // going onto the next line instead of past the edge (#4148).
+    ui.horizontal_wrapped(|ui| {
         if ui
-            .button(tr("menu.layout.insert_page"))
+            .ibutton("menu.layout.insert_page")
             .rich_tip(crate::ui::tips::keyed("menu.layout.insert_page"))
             .clicked()
         {
             app.add_page();
         }
         if ui
-            .add_enabled(n > 1, egui::Button::new(tr("menu.layout.delete_page")))
+            .add_enabled(n > 1, crate::ui::btn_icons::Ib::new("menu.layout.delete_page"))
             .rich_tip(crate::ui::tips::keyed("menu.layout.delete_page"))
             .rich_disabled_tip(crate::ui::tips::keyed("menu.layout.delete_page"))
             .clicked()
@@ -2828,23 +3478,40 @@ fn pages(app: &mut App, ui: &mut Ui) {
             app.ask_delete_page();
         }
         if ui
-            .button(tr("menu.layout.duplicate_page"))
+            .ibutton("menu.layout.duplicate_page")
             .rich_tip(crate::ui::tips::keyed("menu.layout.duplicate_page"))
             .clicked()
         {
             app.dialog = crate::ui::dialogs::Dialog::duplicate_page();
         }
         if ui
-            .selectable_label(app.page_sorter, tr("menu.view.page_sorter"))
+            .iselectable(app.page_sorter, "menu.view.page_sorter")
             .rich_tip(crate::ui::tips::keyed("menu.view.page_sorter"))
             .clicked()
         {
             app.page_sorter = !app.page_sorter;
         }
     });
+    let revision = app.engine.revision();
     for (i, (id, name, size)) in pages.iter().enumerate() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let active = *id == app.page;
+            // The page's miniature, so a page is found by what it shows,
+            // not by its number alone (#2932).
+            let (r, resp) =
+                ui.allocate_exact_size(egui::vec2(PAGE_THUMB, PAGE_THUMB), egui::Sense::click());
+            if active {
+                ui.painter()
+                    .rect_filled(r.expand(2.0), 2.0, crate::theme::Tokens::tool_active());
+            }
+            let thumb = crate::ui::preview::page_thumb(ui, app.doc(), revision, *id, PAGE_THUMB);
+            crate::ui::preview::paint_page_thumb(ui, r.shrink(2.0), thumb, *size);
+            if resp
+                .rich_tip_with(|| format!("{name}\n{}", tr("docker.page_list_desc")))
+                .clicked()
+            {
+                app.goto_page(i);
+            }
             if ui
                 .selectable_label(active, format!("{}. {name}", i + 1))
                 .rich_tip_with(|| format!("{name}\n{}", tr("docker.page_list_desc")))
@@ -3047,7 +3714,7 @@ fn corners(app: &mut App, ui: &mut Ui) {
     };
     ui.add_space(8.0);
     if ui
-        .add_enabled(valid, egui::Button::new(tr("docker.apply")))
+        .add_enabled(valid, crate::ui::btn_icons::Ib::new("docker.apply"))
         .rich_tip(crate::ui::tips::pair(
             "docker.apply",
             "docker.corners_apply_desc",
@@ -3129,7 +3796,7 @@ fn join_curves(app: &mut App, ui: &mut Ui) {
         .any(|s| matches!(s.kind, ShapeKind::Path { .. }));
     ui.add_space(8.0);
     if ui
-        .add_enabled(curves, egui::Button::new(tr("docker.apply")))
+        .add_enabled(curves, crate::ui::btn_icons::Ib::new("docker.apply"))
         .rich_tip(crate::ui::tips::pair(
             "docker.apply",
             "docker.join_apply_desc",
@@ -3157,7 +3824,10 @@ fn fit_to_path(app: &mut App, ui: &mut Ui) {
     };
     let u = app.units;
     app.fit_path_follow_selection();
-    let mut f = app.fit_path;
+    // A live fit selected (its path, an object or a copy): the panel
+    // shows its settings and a change refits at once.
+    let live = app.live_fit_for_selection();
+    let mut f = live.as_ref().map_or(app.fit_path, |(_, l)| l.settings);
     let field = |ui: &mut Ui, key: &str, mm: &mut f64, min: f64| {
         ui.horizontal(|ui| {
             ui.label(tr(key));
@@ -3181,11 +3851,13 @@ fn fit_to_path(app: &mut App, ui: &mut Ui) {
     let combo = |ui: &mut Ui, key: &str, id: &str, current: &str, add: &mut dyn FnMut(&mut Ui)| {
         ui.horizontal(|ui| {
             ui.label(tr(key));
-            crate::ui::keynav::ComboBox::from_id_salt(id)
+            let r = crate::ui::keynav::ComboBox::from_id_salt(id)
                 .selected_text(current)
                 .show_ui(ui, |ui| add(ui))
-                .response
-                .rich_tip(crate::ui::tips::pair(key, &format!("{key}_desc")));
+                .response;
+            let rect = r.rect;
+            r.rich_tip(crate::ui::tips::pair(key, &format!("{key}_desc")));
+            ui.ctx().data_mut(|d| d.insert_temp(fit_combo_id(id), rect));
         });
     };
     let radio = |ui: &mut Ui, on: bool, key: &str| -> bool {
@@ -3216,7 +3888,11 @@ fn fit_to_path(app: &mut App, ui: &mut Ui) {
 
     // What is fitted: the objects (all but the last selected) and the path.
     ui.strong(tr("docker.fit_to_path_objects"));
-    let objects = app.selection.len().saturating_sub(1);
+    let objects = live
+        .as_ref()
+        .map_or(app.selection.len().saturating_sub(1), |(_, l)| {
+            l.members.len()
+        });
     dim(
         ui,
         trf(
@@ -3229,7 +3905,13 @@ fn fit_to_path(app: &mut App, ui: &mut Ui) {
         &mut f.keep_originals,
         "docker.fit_to_path_keep_originals",
     );
-    check(ui, &mut f.group, "docker.fit_to_path_group");
+    // Live sits beside Group all objects, so the panel keeps its height.
+    ui.horizontal(|ui| {
+        if live.is_none() {
+            check(ui, &mut f.group, "docker.fit_to_path_group");
+        }
+        check(ui, &mut f.live, "docker.fit_to_path_live");
+    });
     ui.add_space(4.0);
     ui.strong(tr("docker.fit_to_path_path"));
     if app.selection.len() >= 2 {
@@ -3536,19 +4218,38 @@ fn fit_to_path(app: &mut App, ui: &mut Ui) {
         .iter()
         .find(|(o, _)| *o == f.order)
         .map_or(String::new(), |(_, k)| tr(k));
-    combo(
-        ui,
-        "docker.fit_to_path_order",
-        "fit_path_order",
-        &cur,
-        &mut |ui| {
-            for (o, k) in orders {
-                ui.selectable_value(&mut f.order, o, tr(k));
-            }
-        },
-    );
+    // The order sorts the objects fitted: one object (or one group) has
+    // none to change, so the list is greyed and says why (#2740).
+    let sortable = objects >= 2;
+    ui.add_enabled_ui(sortable, |ui| {
+        combo(
+            ui,
+            "docker.fit_to_path_order",
+            "fit_path_order",
+            &cur,
+            &mut |ui| {
+                for (o, k) in orders {
+                    ui.selectable_value(&mut f.order, o, tr(k));
+                }
+            },
+        );
+    });
+    if !sortable {
+        dim(ui, tr("docker.fit_to_path_order_needs_two"));
+    }
     ui.checkbox(&mut f.reverse, tr("docker.fit_to_path_reverse"))
         .rich_tip(crate::ui::tips::keyed("docker.fit_to_path_reverse"));
+    if let Some((path, l)) = live {
+        // Live off lets the objects go where they are.
+        if f != l.settings {
+            if f.live {
+                app.set_live_fit_settings(path, f);
+            } else {
+                app.release_live_fit(path);
+            }
+        }
+        return;
+    }
     if f != app.fit_path {
         app.fit_path_edited = true;
     }
@@ -3558,7 +4259,7 @@ fn fit_to_path(app: &mut App, ui: &mut Ui) {
     app.docker_preview.extend(preview);
     ui.add_space(8.0);
     if ui
-        .add_enabled(valid, egui::Button::new(tr("docker.apply")))
+        .add_enabled(valid, crate::ui::btn_icons::Ib::new("docker.apply"))
         .rich_tip(crate::ui::tips::pair(
             "docker.apply",
             "docker.fit_to_path_apply_desc",
@@ -3572,6 +4273,12 @@ fn fit_to_path(app: &mut App, ui: &mut Ui) {
         app.fit_objects_to_path();
         app.docker_preview.clear();
     }
+}
+
+/// Where the Fit Objects to Path panel drew its list `id` (such as
+/// "fit_path_order") last frame, kept in the context's data.
+pub(crate) fn fit_combo_id(id: &str) -> egui::Id {
+    egui::Id::new(("fit_path_combo", id))
 }
 
 /// The id of square `i` (0 to 8, left to right from the top row) of the
@@ -3625,6 +4332,76 @@ fn origin_grid(ui: &mut Ui, origin: &mut u8, enabled: bool) {
         if resp.rich_tip(tip.clone()).clicked() && enabled {
             *origin = i;
         }
+    }
+}
+
+#[cfg(test)]
+mod data_sheet_tests {
+    use super::*;
+
+    fn obj(
+        id: u64,
+        data: &[(&str, &str)],
+        children: Vec<tracedraw_core::Shape>,
+    ) -> tracedraw_core::Shape {
+        let kind = if children.is_empty() {
+            ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 1.0, 1.0),
+                radius: 0.0,
+                corners: None,
+            }
+        } else {
+            ShapeKind::Group { children }
+        };
+        let mut s = tracedraw_core::Shape::new(ShapeId(id), kind);
+        s.data = data
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        s
+    }
+
+    /// The sheet lists the objects with every field as a column, the
+    /// objects of a group only to the levels asked, and totals the cost
+    /// of the listed objects once (#3084).
+    #[test]
+    fn the_data_sheet_lists_fields_and_totals_costs() {
+        let roots = vec![
+            obj(
+                1,
+                &[
+                    ("Name", "ART"),
+                    ("Cost", "$15.00"),
+                    ("Comments", "2020-PRES"),
+                ],
+                vec![],
+            ),
+            obj(
+                2,
+                &[("Name", "SIGN"), ("Cost", "68"), ("Size", ".75\"x7.25\"")],
+                vec![obj(
+                    3,
+                    &[
+                        ("Name", "TEXT"),
+                        ("Cost", "1,000"),
+                        ("fill.rule", "evenodd"),
+                    ],
+                    vec![],
+                )],
+            ),
+        ];
+        let rows = sheet_rows(&roots, 0);
+        assert_eq!(rows.iter().map(|r| r.id.0).collect::<Vec<_>>(), [1, 2]);
+        let rows = sheet_rows(&roots, 1);
+        assert_eq!(
+            rows.iter().map(|r| (r.id.0, r.depth)).collect::<Vec<_>>(),
+            [(1, 0), (2, 0), (3, 1)]
+        );
+        assert_eq!(sheet_columns(&rows), ["Name", "Cost", "Comments", "Size"]);
+        assert_eq!(sheet_total(&rows, "Cost"), Some(83.0));
+        assert_eq!(sheet_total(&rows, "Name"), None);
+        assert_eq!(sheet_total(&rows, "Size"), None);
+        assert_eq!(sheet_number("$1,250.50"), Some(1250.5));
     }
 }
 
@@ -3882,5 +4659,184 @@ mod corners_docker_tests {
         ));
         click(&mut app, "dialog.preview");
         assert!(app.settings.corners_preview, "and back on");
+    }
+}
+
+#[cfg(test)]
+mod symbol_docker_tests {
+    use super::*;
+
+    /// The Symbols panel counts every instance of a symbol, those inside
+    /// a group or a clip frame too (#3248): grouped instances were not
+    /// counted, so a symbol whose copies were all grouped said 0.
+    #[test]
+    fn grouped_symbol_instances_are_counted() {
+        let mut app = App::headless();
+        let square = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("square");
+        app.select(vec![square]);
+        app.create_symbol_from_selection();
+        assert_eq!(symbol_uses(app.doc(), 0), 1);
+        let mut copies = Vec::new();
+        for _ in 0..4 {
+            app.insert_symbol_instance(0);
+            copies.push(app.selection[0]);
+        }
+        assert_eq!(symbol_uses(app.doc(), 0), 5);
+        app.select(copies[..3].to_vec());
+        app.group_selection();
+        assert_eq!(symbol_uses(app.doc(), 0), 5, "three of them in a group");
+        // One inside a clip frame.
+        let frame = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 300.0, 300.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("frame");
+        app.place_inside(vec![copies[3]], frame);
+        assert_eq!(symbol_uses(app.doc(), 0), 5, "one in a clip frame");
+        let all: Vec<ShapeId> = app.doc().pages[0].layers[0]
+            .shapes
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        app.select(all);
+        app.group_selection();
+        assert_eq!(symbol_uses(app.doc(), 0), 5, "groups in a group");
+        assert_eq!(symbol_uses(app.doc(), 1), 0);
+    }
+}
+
+/// Whether the object data field `key` is one TraceDraw keeps for itself
+/// (a name with a dot, as `bitmap.link` or `anchor.1`, and the
+/// connector's and hinting's): Copy to Selection leaves those alone.
+pub(crate) fn data_field_is_internal(key: &str) -> bool {
+    key.contains('.') || matches!(key, "connector" | "hinting")
+}
+
+impl App {
+    /// Object Data's Copy to Selection (#3262): the fields of the first
+    /// selected object go to the other selected objects, as one undo
+    /// step; a field they have of the same name takes the value, their
+    /// other fields stay, and fields TraceDraw keeps for itself are not
+    /// copied.
+    pub fn copy_object_data_to_selection(&mut self) {
+        let shapes = self.selected_shapes();
+        let Some((first, rest)) = shapes.split_first() else {
+            return;
+        };
+        let fields: Vec<(String, String)> = first
+            .data
+            .iter()
+            .filter(|(k, _)| !data_field_is_internal(k))
+            .cloned()
+            .collect();
+        let cmds: Vec<Command> = rest
+            .iter()
+            .filter_map(|s| {
+                let mut data = s.data.clone();
+                for (k, v) in &fields {
+                    match data.iter_mut().find(|(f, _)| f == k) {
+                        Some(entry) => entry.1 = v.clone(),
+                        None => data.push((k.clone(), v.clone())),
+                    }
+                }
+                (data != s.data).then_some(Command::SetObjectData { shape: s.id, data })
+            })
+            .collect();
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Copy Object Data", &cmds) {
+            self.status = e.to_string();
+        }
+    }
+}
+
+#[cfg(test)]
+mod object_data_copy_tests {
+    use super::*;
+    use tracedraw_core::document::ShapeKind;
+    use tracedraw_core::geometry::Rect;
+
+    /// Copy to Selection gives the first object's own fields to the
+    /// others in one undo step, keeping their other fields and leaving
+    /// TraceDraw's own fields alone (#3262).
+    #[test]
+    fn copy_to_selection_gives_the_fields_in_one_step() {
+        let mut app = App::headless();
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(ShapeKind::Rect {
+                rect: Rect::new(x, 0.0, x + 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let a = rect(&mut app, 0.0);
+        let b = rect(&mut app, 20.0);
+        app.run(Command::SetObjectData {
+            shape: a,
+            data: vec![
+                ("Name".into(), "Bolt".into()),
+                ("Cost".into(), "3".into()),
+                ("bitmap.link".into(), "/a.png".into()),
+            ],
+        });
+        app.run(Command::SetObjectData {
+            shape: b,
+            data: vec![("Cost".into(), "9".into()), ("Size".into(), "M4".into())],
+        });
+        app.select(vec![a, b]);
+        let depth = app.engine.history_labels().0.len();
+        app.copy_object_data_to_selection();
+        assert_eq!(app.engine.history_labels().0.len(), depth + 1);
+        let data = app.doc().find_shape(b).expect("b").data.clone();
+        assert_eq!(
+            data,
+            vec![
+                ("Cost".to_string(), "3".to_string()),
+                ("Size".to_string(), "M4".to_string()),
+                ("Name".to_string(), "Bolt".to_string()),
+            ]
+        );
+        app.undo();
+        let data = app.doc().find_shape(b).expect("b").data.clone();
+        assert_eq!(data.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod find_field_tests {
+    use super::*;
+
+    /// The Find and Replace fields' right-click menu puts its text where
+    /// the cursor is, or over the letters picked, counted in characters
+    /// (#3678); the special characters go in as their codes (#3679).
+    #[test]
+    fn the_find_fields_menu_puts_text_at_the_cursor() {
+        let mut t = "größe text".to_string();
+        assert_eq!(put_in_field(&mut t, 5, 5, "^p"), 7);
+        assert_eq!(t, "größe^p text");
+        // Over a selection made backwards: the selection goes.
+        assert_eq!(put_in_field(&mut t, 12, 8, "^t"), 10);
+        assert_eq!(t, "größe^p ^t");
+        // Cut: nothing put over the picked letters.
+        assert_eq!(put_in_field(&mut t, 0, 5, ""), 0);
+        assert_eq!(t, "^p ^t");
+        // At the end.
+        assert_eq!(put_in_field(&mut t, 5, 5, "^w"), 7);
+        assert_eq!(t, "^p ^t^w");
+        let codes: Vec<&str> = FIND_CODES.iter().map(|(_, c)| *c).collect();
+        assert_eq!(codes, ["^p", "^l", "^t", "^s", "^w"]);
+        for (key, _) in FIND_CODES {
+            assert_ne!(tr(key), key, "{key} is in the language files");
+        }
     }
 }

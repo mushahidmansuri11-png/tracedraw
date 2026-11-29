@@ -34,6 +34,8 @@ pub struct PrintPrefs {
     /// Space between the rows of pages, mm (#1795); preferences saved
     /// before have none and take `gutter`.
     pub gutter_y: Option<f64>,
+    /// The gaps across and down linked (#2162).
+    pub gaps_linked: bool,
     /// Layout presets saved in Print and Print Preview, by name (#1796).
     pub layout_presets: Vec<LayoutPreset>,
     /// Printing keeps the dialog's choices here for the next time.
@@ -61,12 +63,17 @@ pub struct PrintPrefs {
     pub bleed_limit: f64,
     pub page_numbers: bool,
     pub ps_level: u8,
+    /// PostScript to a PostScript printer (#4052).
+    pub ps_to_printer: bool,
     /// Pages keep their size on a fixed sheet when marks need room (#388).
     pub keep_size: bool,
     /// Custom sheet sizes saved with a name in Print (#591), and the
     /// Custom size last used.
     pub sheet_presets: Vec<(String, tracedraw_core::geometry::Size)>,
     pub custom_sheet: tracedraw_core::geometry::Size,
+    /// The printer's colour profile file and the intent by name (#3374).
+    pub output_profile: Option<String>,
+    pub output_intent: String,
 }
 
 impl Default for PrintPrefs {
@@ -87,6 +94,7 @@ impl Default for PrintPrefs {
             landscape: st.landscape,
             gutter: st.gutter,
             gutter_y: None,
+            gaps_linked: false,
             layout_presets: Vec::new(),
             remember_last: false,
             preflight: true,
@@ -103,7 +111,10 @@ impl Default for PrintPrefs {
             bleed_limit: st.bleed_limit,
             page_numbers: st.page_numbers,
             ps_level: st.ps_level,
+            ps_to_printer: st.ps_to_printer,
             keep_size: st.keep_size,
+            output_profile: None,
+            output_intent: st.output_intent.name().to_string(),
         }
     }
 }
@@ -149,12 +160,17 @@ impl PrintPrefs {
             },
             page_numbers: self.page_numbers,
             ps_level: self.ps_level.clamp(2, 3),
+            ps_to_printer: self.ps_to_printer,
             keep_size: self.keep_size,
             gutter: gap_or(self.gutter, PrintState::default().gutter),
             gutter_y: gap_or(
                 self.gutter_y.unwrap_or(self.gutter),
                 PrintState::default().gutter_y,
             ),
+            gaps_linked: self.gaps_linked,
+            output_profile: self.output_profile.clone(),
+            output_intent: tracedraw_core::icc::Intent::from_name(&self.output_intent)
+                .unwrap_or(tracedraw_core::icc::Intent::Perceptual),
             ..PrintState::default()
         }
     }
@@ -174,6 +190,7 @@ impl PrintPrefs {
         self.landscape = st.landscape;
         self.gutter = st.gutter;
         self.gutter_y = Some(st.gutter_y);
+        self.gaps_linked = st.gaps_linked;
         self.destination = st.destination;
         self.printer = st.printer.clone();
         self.orientation = st.orientation;
@@ -187,7 +204,10 @@ impl PrintPrefs {
         self.bleed_limit = st.bleed_limit;
         self.page_numbers = st.page_numbers;
         self.ps_level = st.ps_level;
+        self.ps_to_printer = st.ps_to_printer;
         self.keep_size = st.keep_size;
+        self.output_profile = st.output_profile.clone();
+        self.output_intent = st.output_intent.name().to_string();
     }
 }
 
@@ -225,6 +245,11 @@ pub struct FormatPrefs {
     pub output_condition: String,
     /// PDF bleed, mm.
     pub pdf_bleed_mm: f64,
+    /// PDF picture compression and target size (#4265).
+    pub pdf_compress: bool,
+    pub pdf_quality: u8,
+    pub pdf_target: bool,
+    pub pdf_target_mb: f64,
     /// The unit of the bitmap size fields (#617).
     pub export_size_unit: usize,
     /// Bitmaps: the scale of the artwork (1 = as drawn, #617).
@@ -241,17 +266,31 @@ pub struct FormatPrefs {
     /// File > Import waits for a click, a drag or Space to place what
     /// came (#1936); off, it comes in at once where `import_place` says.
     pub import_with_cursor: bool,
+    /// A picture File > Import brings in stays linked to its file (Image >
+    /// Update from Link, read again when the file changes); off, it is
+    /// embedded only (#3089).
+    pub import_link_pictures: bool,
     /// The `.cdr` version Save As starts at (#613).
     pub cdr_version: u16,
     /// Save As starts at `.cdr` rather than TraceDraw for a drawing
     /// without a file (#613).
     pub save_new_as_cdr: bool,
+    /// File > Save asks the type and version every time, as Save As does,
+    /// instead of writing straight to the file (off: Save writes to it).
+    pub ask_on_save: bool,
     /// File > Export goes straight to the file with the last choices
     /// ("Do not show filter dialog").
     pub skip_export_dialog: bool,
+    /// File > Export starts with Selected only ticked when objects are
+    /// selected (#3208).
+    pub export_selected_only: bool,
     /// PDF and AI files: text read in as curves from the fonts the file
     /// embeds (else as editable text, #386).
     pub pdf_text_as_curves: bool,
+    /// PDF and AI files read as text: lines one under another in the same
+    /// font come in as paragraph text frames, linked where the text goes
+    /// on in the next column or page (#2323).
+    pub pdf_text_paragraphs: bool,
     /// Ask how to read a PDF's text each time one is opened or imported.
     pub pdf_ask_text: bool,
     /// PDF and AI files: pictures larger than 80 megapixels come in
@@ -277,6 +316,10 @@ impl Default for FormatPrefs {
             pdf_standard: st.pdf_standard,
             output_condition: st.output_condition,
             pdf_bleed_mm: st.bleed_mm,
+            pdf_compress: st.pdf_compress,
+            pdf_quality: st.pdf_quality,
+            pdf_target: st.pdf_target,
+            pdf_target_mb: st.pdf_target_mb,
             export_size_unit: st.size_unit,
             export_scale: st.scale,
             export_color_mode: st.color_mode,
@@ -284,10 +327,14 @@ impl Default for FormatPrefs {
             remember_last: true,
             import_place: ImportPlace::AsInFile,
             import_with_cursor: true,
+            import_link_pictures: true,
             cdr_version: tracedraw_cdr::write::NEWEST_VERSION,
             save_new_as_cdr: false,
+            ask_on_save: false,
             skip_export_dialog: false,
+            export_selected_only: false,
             pdf_text_as_curves: false,
+            pdf_text_paragraphs: true,
             pdf_ask_text: true,
             pdf_reduce_pictures: false,
             pdf_as_picture: false,
@@ -338,6 +385,9 @@ pub struct LayoutPreset {
     pub margins: [f64; 4],
     pub booklet_binding: usize,
     pub signature_sheets: u32,
+    /// Booklet pages per sheet side: 0 two, 1 four, 2 eight (#3380).
+    #[serde(default)]
+    pub booklet_up: usize,
     pub creep: f64,
     pub booklet_gap: f64,
     pub bleed: bool,
@@ -348,6 +398,182 @@ pub struct LayoutPreset {
     pub densitometer: bool,
     pub page_info: bool,
     pub page_numbers: bool,
+    /// The rest of the print settings, so that a preset is a whole print
+    /// style; presets and files saved before have none and leave those
+    /// settings as they are.
+    #[serde(default)]
+    pub style: Option<PrintStyle>,
+}
+
+/// The print settings a preset keeps besides the layout: the artwork's
+/// size and place on the sheet, the copies, the colour output and the
+/// file's PostScript level.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrintStyle {
+    pub fit_to_page: bool,
+    /// Percent.
+    pub scale: f64,
+    pub art_offset: (f64, f64),
+    pub art_stretch: (f64, f64),
+    pub art_rotation: f64,
+    pub cell_rotation: Vec<f64>,
+    pub cell_order: Vec<usize>,
+    /// The sheets' orientation: 0 as the pages are, 1 portrait, 2
+    /// landscape (#2795).
+    pub orientation: usize,
+    pub info_offset: (f64, f64),
+    pub copies: u32,
+    pub collate: bool,
+    pub reverse_order: bool,
+    pub separations: bool,
+    pub skip_empty_plates: bool,
+    pub plate_files: bool,
+    pub manual_duplex: bool,
+    pub duplex_reverse: bool,
+    pub screens: bool,
+    pub screen_lpi: f64,
+    pub screen_angles: Vec<(String, f64)>,
+    pub grayscale: bool,
+    pub mirror: bool,
+    pub invert: bool,
+    pub spot_to_cmyk: bool,
+    pub text_black: bool,
+    pub overprint_black: bool,
+    pub page_background: bool,
+    pub as_bitmap: bool,
+    pub bitmap_dpi: f64,
+    pub ps_level: u8,
+    pub tile: bool,
+    pub tile_overlap: f64,
+    pub tile_marks: bool,
+    pub crop_length: f64,
+    pub crop_offset: f64,
+    pub crop_width: f64,
+    pub crop_between: bool,
+}
+
+impl Default for PrintStyle {
+    fn default() -> Self {
+        PrintStyle::from_state(&PrintState::default())
+    }
+}
+
+impl PrintStyle {
+    /// These settings of `st`.
+    pub fn from_state(st: &PrintState) -> Self {
+        PrintStyle {
+            fit_to_page: st.fit_to_page,
+            scale: st.scale,
+            art_offset: st.art_offset,
+            art_stretch: st.art_stretch,
+            art_rotation: st.art_rotation,
+            cell_rotation: st.cell_rotation.clone(),
+            cell_order: st.cell_order.clone(),
+            orientation: st.orientation,
+            info_offset: st.info_offset,
+            copies: st.copies,
+            collate: st.collate,
+            reverse_order: st.reverse_order,
+            separations: st.separations,
+            skip_empty_plates: st.skip_empty_plates,
+            plate_files: st.plate_files,
+            manual_duplex: st.manual_duplex,
+            duplex_reverse: st.duplex_reverse,
+            screens: st.screens,
+            screen_lpi: st.screen_lpi,
+            screen_angles: st.screen_angles.clone(),
+            grayscale: st.grayscale,
+            mirror: st.mirror,
+            invert: st.invert,
+            spot_to_cmyk: st.spot_to_cmyk,
+            text_black: st.text_black,
+            overprint_black: st.overprint_black,
+            page_background: st.page_background,
+            as_bitmap: st.as_bitmap,
+            bitmap_dpi: st.bitmap_dpi,
+            ps_level: st.ps_level,
+            tile: st.tile,
+            tile_overlap: st.tile_overlap,
+            tile_marks: st.tile_marks,
+            crop_length: st.crop_length,
+            crop_offset: st.crop_offset,
+            crop_width: st.crop_width,
+            crop_between: st.crop_between,
+        }
+    }
+
+    /// Put these settings into `st`, each number kept in its field's
+    /// range.
+    pub fn apply(&self, st: &mut PrintState) {
+        let d = PrintState::default();
+        let num = |v: f64, lo: f64, hi: f64, d: f64| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                d
+            }
+        };
+        let pair =
+            |v: (f64, f64), lo: f64, hi: f64, d: f64| (num(v.0, lo, hi, d), num(v.1, lo, hi, d));
+        st.fit_to_page = self.fit_to_page;
+        st.scale = num(self.scale, 1.0, 1000.0, d.scale);
+        st.art_offset = pair(self.art_offset, -5000.0, 5000.0, 0.0);
+        st.art_stretch = pair(self.art_stretch, 0.01, 10.0, 1.0);
+        st.art_rotation = num(self.art_rotation, -360.0, 360.0, 0.0);
+        st.cell_rotation = self
+            .cell_rotation
+            .iter()
+            .take(9999)
+            .map(|v| num(*v, -360.0, 360.0, 0.0))
+            .collect();
+        // An arrangement of the places, or none.
+        st.cell_order = if self.cell_order.len() <= 9999
+            && crate::imposition::place_order(&self.cell_order, self.cell_order.len())
+                == self.cell_order
+        {
+            self.cell_order.clone()
+        } else {
+            Vec::new()
+        };
+        st.orientation = self.orientation.min(2);
+        st.info_offset = pair(self.info_offset, -5000.0, 5000.0, 0.0);
+        st.copies = self.copies.clamp(1, 999);
+        st.collate = self.collate;
+        st.reverse_order = self.reverse_order;
+        st.separations = self.separations;
+        st.skip_empty_plates = self.skip_empty_plates;
+        st.plate_files = self.plate_files;
+        st.manual_duplex = self.manual_duplex;
+        st.duplex_reverse = self.duplex_reverse;
+        st.screens = self.screens;
+        st.screen_lpi = self.screen_lpi;
+        st.screen_angles = self.screen_angles.clone();
+        st.grayscale = self.grayscale;
+        st.mirror = self.mirror;
+        st.invert = self.invert;
+        st.spot_to_cmyk = self.spot_to_cmyk;
+        st.text_black = self.text_black;
+        st.overprint_black = self.overprint_black;
+        st.page_background = self.page_background;
+        st.as_bitmap = self.as_bitmap;
+        st.bitmap_dpi = num(self.bitmap_dpi, 36.0, 1200.0, d.bitmap_dpi);
+        st.ps_level = self.ps_level.clamp(2, 3);
+        st.tile = self.tile;
+        st.tile_overlap = num(self.tile_overlap, 0.0, 100.0, d.tile_overlap);
+        st.tile_marks = self.tile_marks;
+        let crop = crate::imposition::CropStyle {
+            length: self.crop_length,
+            offset: self.crop_offset,
+            width: self.crop_width,
+            between: self.crop_between,
+        }
+        .clamped();
+        st.crop_length = crop.length;
+        st.crop_offset = crop.offset;
+        st.crop_width = crop.width;
+        st.crop_between = crop.between;
+    }
 }
 
 impl Default for LayoutPreset {
@@ -395,6 +621,7 @@ impl LayoutPreset {
             margins: st.margins,
             booklet_binding: st.booklet_binding,
             signature_sheets: st.signature_sheets,
+            booklet_up: st.booklet_up,
             creep: st.creep,
             booklet_gap: st.booklet_gap,
             bleed: st.bleed,
@@ -405,6 +632,7 @@ impl LayoutPreset {
             densitometer: st.densitometer,
             page_info: st.page_info,
             page_numbers: st.page_numbers,
+            style: Some(PrintStyle::from_state(st)),
         }
     }
 
@@ -457,6 +685,7 @@ impl LayoutPreset {
         }
         st.booklet_binding = self.booklet_binding.min(1);
         st.signature_sheets = self.signature_sheets.clamp(1, 32);
+        st.booklet_up = self.booklet_up.min(3);
         st.creep = num(self.creep, 0.0, 20.0, 0.0);
         st.booklet_gap = num(self.booklet_gap, 0.0, 100.0, 0.0);
         st.bleed = self.bleed;
@@ -467,6 +696,9 @@ impl LayoutPreset {
         st.densitometer = self.densitometer;
         st.page_info = self.page_info;
         st.page_numbers = self.page_numbers;
+        if let Some(style) = &self.style {
+            style.apply(st);
+        }
         st.layout_preset = self.name.clone();
     }
 
@@ -487,13 +719,23 @@ impl LayoutPreset {
         (file.format == LAYOUT_FILE_FORMAT).then_some(file.layout)
     }
 
-    /// The same layout as `other`, the names aside.
+    /// The same layout as `other`, the names aside; a preset saved
+    /// before presets kept the whole style matches on its layout alone.
     pub fn same_layout(&self, other: &LayoutPreset) -> bool {
+        let style = |p: &LayoutPreset| {
+            if self.style.is_some() {
+                p.style.clone()
+            } else {
+                None
+            }
+        };
         LayoutPreset {
             name: String::new(),
+            style: style(self),
             ..self.clone()
         } == LayoutPreset {
             name: String::new(),
+            style: style(other),
             ..other.clone()
         }
     }
@@ -522,6 +764,24 @@ pub struct ExportPreset {
     /// JPEG and TIFF colour mode (0 RGB, 1 CMYK, 2 Grayscale; #1763);
     /// presets saved before have none and stay RGB.
     pub color_mode: usize,
+    /// PLT's choices (#2652): scale, origin at the page's middle,
+    /// units per inch, HPGL/2, one pen, curve resolution (mm).
+    pub plt_scale: f64,
+    pub plt_centre: bool,
+    pub plt_units: f64,
+    pub plt_hpgl2: bool,
+    pub plt_one_pen: bool,
+    pub plt_resolution: f64,
+    /// SVG's text: as curves, as text, as text with its fonts (#2289).
+    pub svg_text: usize,
+    /// DXF's drawing unit (#3583); presets saved before have none and
+    /// stay in millimetres.
+    pub dxf_units: usize,
+    /// WMF: dashes as solid lines (#3819).
+    pub wmf_solid_dashes: bool,
+    /// Bitmaps: anti-aliasing (#3807); presets saved before have none
+    /// and keep it on.
+    pub anti_alias: bool,
 }
 
 impl Default for ExportPreset {
@@ -562,6 +822,16 @@ impl ExportPreset {
             size_unit: st.size_unit,
             scale: st.scale,
             color_mode: st.color_mode,
+            plt_scale: st.plt_scale,
+            plt_centre: st.plt_centre,
+            plt_units: st.plt_units,
+            plt_hpgl2: st.plt_hpgl2,
+            plt_one_pen: st.plt_one_pen,
+            plt_resolution: st.plt_resolution,
+            svg_text: st.svg_text,
+            dxf_units: st.dxf_units,
+            wmf_solid_dashes: st.wmf_solid_dashes,
+            anti_alias: st.anti_alias,
         }
     }
 
@@ -592,11 +862,37 @@ impl ExportPreset {
             st.output_condition = self.output_condition.chars().take(64).collect();
         }
         st.webp_lossless = self.webp_lossless;
+        if self.svg_text < crate::ui::dialogs::SVG_TEXT_KEYS.len() {
+            st.svg_text = self.svg_text;
+        }
         if self.color_mode < EXPORT_COLOR_MODES.len() {
             st.color_mode = self.color_mode;
         }
+        if self.dxf_units < crate::ui::dialogs::DXF_UNIT_KEYS.len() {
+            st.dxf_units = self.dxf_units;
+        }
+        st.wmf_solid_dashes = self.wmf_solid_dashes;
+        st.anti_alias = self.anti_alias;
+        self.apply_plt(st);
         self.apply_size(st);
         st.preset = self.name.clone();
+    }
+
+    /// PLT's choices into the dialog, each brought into its range.
+    fn apply_plt(&self, st: &mut ExportState) {
+        let o = tracedraw_io::plt::PltOptions {
+            scale: self.plt_scale,
+            units_per_inch: self.plt_units,
+            curve_resolution: self.plt_resolution,
+            ..Default::default()
+        }
+        .sane();
+        st.plt_scale = o.scale;
+        st.plt_units = o.units_per_inch;
+        st.plt_resolution = o.curve_resolution;
+        st.plt_centre = self.plt_centre;
+        st.plt_hpgl2 = self.plt_hpgl2;
+        st.plt_one_pen = self.plt_one_pen;
     }
 
     /// The bitmap size's unit and scale into the dialog, when usable.
@@ -750,6 +1046,14 @@ impl FormatPrefs {
             } else {
                 d.bleed_mm
             },
+            pdf_compress: self.pdf_compress,
+            pdf_quality: self.pdf_quality.clamp(1, 100),
+            pdf_target: self.pdf_target,
+            pdf_target_mb: if self.pdf_target_mb.is_finite() && self.pdf_target_mb > 0.0 {
+                self.pdf_target_mb.min(10_000.0)
+            } else {
+                d.pdf_target_mb
+            },
             remember: self.remember_last,
             size_unit: if self.export_size_unit < EXPORT_SIZE_UNITS.len() {
                 self.export_size_unit
@@ -783,6 +1087,10 @@ impl FormatPrefs {
         self.pdf_standard = st.pdf_standard;
         self.output_condition = st.output_condition.clone();
         self.pdf_bleed_mm = st.bleed_mm;
+        self.pdf_compress = st.pdf_compress;
+        self.pdf_quality = st.pdf_quality;
+        self.pdf_target = st.pdf_target;
+        self.pdf_target_mb = st.pdf_target_mb;
         self.export_size_unit = st.size_unit;
         self.export_scale = st.scale;
         self.export_color_mode = st.color_mode;
@@ -799,6 +1107,9 @@ pub struct TracePrefs {
     /// Every trace starts with these.
     pub remove_background: bool,
     pub delete_original: bool,
+    /// The Trace dialog's "Enlarge small pictures first": a small
+    /// picture is traced enlarged (see `upscale.rs`).
+    pub enlarge: bool,
 }
 
 impl Default for TracePrefs {
@@ -810,6 +1121,7 @@ impl Default for TracePrefs {
             quick_preset: crate::trace::Preset::Optimized,
             remove_background: s.removes_background(),
             delete_original: s.delete_original,
+            enlarge: false,
         }
     }
 }
@@ -844,8 +1156,23 @@ pub struct WarningPrefs {
     /// own, so "Do not show this message again" ticked on the plain note
     /// before the dialog existed does not silence the dialog (#1243).
     pub ask_missing_fonts: bool,
+    /// Take the automatic font for each missing one without asking
+    /// (#3725): the Missing Fonts dialog's choices made at once, as OK
+    /// with the automatic fonts would, when every missing family has one.
+    pub accept_missing_fonts: bool,
+    /// With [`Self::accept_missing_fonts`]: replace the families in the
+    /// drawing (saved with it) rather than for this session only.
+    pub accept_missing_fonts_keep: bool,
     /// Before an item is taken off the Shelf.
     pub shelf_remove: bool,
+    /// The hint to turn on hardware acceleration when the window is
+    /// drawn on the CPU and slow while a graphics card is idle
+    /// (`ui::gpu_hint`); desktop only.
+    pub hardware_acceleration: bool,
+    /// Before the image editing mode's Finish puts a picture's layers
+    /// together for good (they are kept neither in memory nor in the
+    /// file, #4112).
+    pub pixel_flatten: bool,
 }
 
 impl Default for WarningPrefs {
@@ -854,7 +1181,11 @@ impl Default for WarningPrefs {
             unread_objects: true,
             missing_fonts: true,
             ask_missing_fonts: true,
+            accept_missing_fonts: false,
+            accept_missing_fonts_keep: true,
             shelf_remove: true,
+            hardware_acceleration: true,
+            pixel_flatten: true,
         }
     }
 }
@@ -889,6 +1220,70 @@ pub struct CurvePrefs {
     /// hand's touches are ignored (palm rejection, #1832, `palm.rs`).
     #[serde(default = "yes")]
     pub pen_ignores_hand: bool,
+    /// Freehand corner threshold, 0 (off) to 10 (#1436): a node where
+    /// the stroke turns by more than `180 - 12 x` degrees becomes a cusp,
+    /// so higher values make more corners.
+    #[serde(default)]
+    pub corner_threshold: u32,
+    /// Freehand straight line threshold, screen pixels, 0 (off) to 10
+    /// (#1436): a stretch between two nodes at least 20 pixels long whose
+    /// stroke stays this near the line between them becomes a straight
+    /// segment, so higher values make more lines.
+    #[serde(default)]
+    pub straight_threshold: u32,
+    /// Freehand: a line of clicks ends at the second click, one straight
+    /// segment (#3848). Off at first: each click adds a node and the line
+    /// goes on until a double-click, Space or Enter (#2339).
+    #[serde(default)]
+    pub freehand_click_ends: bool,
+    /// Parallel Lines on the curve tools' property bar (#3626): lines
+    /// drawn alongside each new curve. Off at first.
+    #[serde(default)]
+    pub parallel: ParallelLines,
+}
+
+/// Lines drawn alongside each curve made with the Freehand, Bezier, Pen,
+/// Polyline, 2-Point Line and 3-Point Curve tools (`parallel_lines.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParallelLines {
+    pub on: bool,
+    /// Lines on each side drawn on, 1 to 10.
+    pub count: u32,
+    /// The distance from one line to the next, mm.
+    pub gap: f64,
+    /// Lines on both sides of the curve, else on its left only.
+    pub both_sides: bool,
+}
+
+impl Default for ParallelLines {
+    fn default() -> Self {
+        ParallelLines {
+            on: false,
+            count: 1,
+            gap: 5.0,
+            both_sides: false,
+        }
+    }
+}
+
+impl ParallelLines {
+    /// The distances of the lines from the curve, left positive, nearest
+    /// first: none while off.
+    pub fn distances(&self) -> Vec<f64> {
+        if !self.on || !self.gap.is_finite() || self.gap <= 0.0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for k in 1..=self.count.clamp(1, 10) {
+            let d = f64::from(k) * self.gap;
+            out.push(d);
+            if self.both_sides {
+                out.push(-d);
+            }
+        }
+        out
+    }
 }
 
 /// The modifier key that constrains the angle while drawing curves.
@@ -932,6 +1327,10 @@ impl Default for CurvePrefs {
             constrain_key: ConstrainKey::Ctrl,
             pen_pressure: true,
             pen_ignores_hand: true,
+            corner_threshold: 0,
+            straight_threshold: 0,
+            freehand_click_ends: false,
+            parallel: ParallelLines::default(),
         }
     }
 }
@@ -947,22 +1346,34 @@ impl CurvePrefs {
     }
 
     /// The simplification tolerance of a freehand stroke in screen
-    /// pixels: 0.2 at no smoothing, 1.3 at the default 50, 2.4 at 100.
+    /// pixels: 0.2 at no smoothing, 1.3 at the default 50, then faster
+    /// up to 4 at 100, where the stroke is fitted with long smooth
+    /// curves (#4068; it stopped at 2.4, still showing the hand's
+    /// wobbles at the top of the scale).
     pub fn freehand_tolerance_px(&self) -> f64 {
-        0.2 + f64::from(self.smoothing.min(100)) / 100.0 * 2.2
+        let s = f64::from(self.smoothing.min(100));
+        if s <= 50.0 {
+            0.2 + s / 100.0 * 2.2
+        } else {
+            1.3 + (s - 50.0) / 50.0 * 2.7
+        }
     }
 
-    /// How far a fitted freehand stroke may stray from what was drawn, in
-    /// screen pixels: 0.25 at no smoothing, 0.85 at the default 50, 1.45
-    /// at 100 (the curve fit keeps corners and bends, so it can be tighter
-    /// than the simplification above).
-    pub fn freehand_fit_px(&self) -> f64 {
-        0.25 + f64::from(self.smoothing.min(100)) / 100.0 * 1.2
+    /// Above 50, how far (screen pixels, the spread of a Gaussian along
+    /// the stroke) the drawn points are evened out before the stroke is
+    /// fitted: 0 up to 50, 6 at 100 (#4068). `None` when they are not.
+    pub fn freehand_presmooth_px(&self) -> Option<f64> {
+        let s = f64::from(self.smoothing.min(100));
+        (s > 50.0).then(|| (s - 50.0) / 50.0 * 6.0)
     }
 
-    /// How much the jitter of the hand is evened out, 0 to 1.
-    pub fn freehand_denoise(&self) -> f64 {
-        f64::from(self.smoothing.min(100)) / 100.0
+    /// The turn, degrees, past which a freehand node is a cusp; `None`
+    /// with the corner threshold off.
+    pub fn corner_turn_deg(&self) -> Option<f64> {
+        match self.corner_threshold.min(10) {
+            0 => None,
+            t => Some(180.0 - 12.0 * f64::from(t)),
+        }
     }
 }
 
@@ -1215,6 +1626,35 @@ mod tests {
         assert!(!st.all_pages);
     }
 
+    /// The DXF export's unit is kept in a preset and comes back, and the
+    /// export writes it; presets from before and unknown units stay in
+    /// millimetres (#3583).
+    #[test]
+    fn a_preset_keeps_the_dxf_unit() {
+        use tracedraw_io::dxf::DxfUnits;
+        let st = ExportState {
+            dxf_units: 3,
+            ..ExportState::default()
+        };
+        assert_eq!(st.dxf_options().units, DxfUnits::Inches);
+        let p = ExportPreset::from_state("inches", &st);
+        let json = serde_json::to_string(&p).unwrap();
+        let back: ExportPreset = serde_json::from_str(&json).unwrap();
+        let mut fresh = ExportState::default();
+        back.apply(&mut fresh);
+        assert_eq!(fresh.dxf_options().units, DxfUnits::Inches);
+        let old: ExportPreset = serde_json::from_str(r#"{"name": "x"}"#).unwrap();
+        let mut fresh = ExportState::default();
+        old.apply(&mut fresh);
+        assert_eq!(fresh.dxf_options().units, DxfUnits::Millimeters);
+        let bad = ExportPreset {
+            dxf_units: 9,
+            ..ExportPreset::default()
+        };
+        bad.apply(&mut fresh);
+        assert_eq!(fresh.dxf_units, 0);
+    }
+
     /// The AI export's kind (PDF-compatible or classic version 8) is
     /// kept in a preset and comes back; an unknown one is ignored (#1728).
     #[test]
@@ -1325,6 +1765,7 @@ mod tests {
         // The Save dialog first; a name without an extension keeps PDF.
         crate::files::test_save::answer(Some(std::env::temp_dir().join("td-prefs")));
         app.export();
+        crate::files::test_save::finish(&mut app);
         assert!(matches!(&app.dialog, Dialog::Export(st) if st.format == 1 && st.remember));
         // The presets for the web and office never overwrite the choices.
         assert!(!ExportState::web().remember && !ExportState::office().remember);
@@ -1455,6 +1896,7 @@ mod tests {
             quick_preset: crate::trace::Preset::Logo,
             remove_background: false,
             delete_original: true,
+            enlarge: false,
         };
         let s = t.settings(crate::trace::Preset::HighQualityImage);
         let p = crate::trace::Preset::HighQualityImage.settings();
@@ -1486,6 +1928,73 @@ mod tests {
         );
         p.custom_sheet = Size::new(0.0, 450.0);
         assert_eq!(p.state().custom_sheet, PrintState::default().custom_sheet);
+    }
+
+    /// A preset keeps every print setting: the artwork's size and place,
+    /// the copies and the colour output come back with the layout.
+    #[test]
+    fn a_preset_keeps_the_whole_print_style() {
+        let st = PrintState {
+            separations: true,
+            mirror: true,
+            invert: true,
+            grayscale: true,
+            copies: 4,
+            collate: false,
+            fit_to_page: false,
+            scale: 150.0,
+            art_offset: (12.0, -3.0),
+            art_stretch: (1.5, 0.5),
+            art_rotation: 90.0,
+            cell_rotation: vec![0.0, 180.0],
+            cell_order: vec![2, 0, 1],
+            orientation: 2,
+            as_bitmap: true,
+            bitmap_dpi: 600.0,
+            ps_level: 3,
+            ..PrintState::default()
+        };
+        let p = LayoutPreset::from_state("Film", &st);
+        let back = LayoutPreset::from_file(&p.to_file()).expect("read back");
+        assert_eq!(back, p);
+        let mut fresh = PrintState::default();
+        back.apply(&mut fresh);
+        assert_eq!(PrintStyle::from_state(&fresh), PrintStyle::from_state(&st));
+        assert!(back.same_layout(&LayoutPreset::from_state("", &fresh)));
+        // A setting changed afterwards: the preset is no longer the one.
+        fresh.copies = 5;
+        assert!(!back.same_layout(&LayoutPreset::from_state("", &fresh)));
+        // Out of range values come back into range.
+        let wild = r#"{"format":"tracedraw-print-layout","version":1,"layout":{
+            "name":"w","style":{"scale":0.0,"copies":0,"bitmap_dpi":1e9,
+            "ps_level":9,"art_stretch":[0.0,99.0],"art_rotation":1000.0,
+            "cell_order":[1,1,5]}}}"#;
+        let p = LayoutPreset::from_file(wild).expect("a layout");
+        let mut st = PrintState::default();
+        p.apply(&mut st);
+        assert_eq!(st.scale, 1.0);
+        assert_eq!(st.copies, 1);
+        assert!(st.cell_order.is_empty(), "not an arrangement");
+        assert_eq!(st.bitmap_dpi, 1200.0);
+        assert_eq!(st.ps_level, 3);
+        assert_eq!(st.art_stretch, (0.01, 10.0));
+        assert_eq!(st.art_rotation, 360.0);
+        // A preset from before keeps its layout only: the colour settings
+        // stay, and it still shows chosen.
+        let old = r#"{"format":"tracedraw-print-layout","version":1,"layout":{
+            "name":"old","cols":2}}"#;
+        let p = LayoutPreset::from_file(old).expect("a layout");
+        assert!(p.style.is_none());
+        let mut st = PrintState {
+            separations: true,
+            copies: 3,
+            ..PrintState::default()
+        };
+        p.apply(&mut st);
+        assert!(st.separations);
+        assert_eq!(st.copies, 3);
+        assert_eq!(st.cols, 2);
+        assert!(p.same_layout(&LayoutPreset::from_state("", &st)));
     }
 
     /// #1796: a layout saved as a preset or a file and loaded again puts
@@ -1528,7 +2037,8 @@ mod tests {
             LayoutPreset::from_file("{\"format\":\"other\",\"version\":1,\"layout\":{}}").is_none()
         );
         assert!(LayoutPreset::from_file("not json").is_none());
-        // Out of range, and a Custom size.
+        // Out of range, and a Custom size; a file from before presets
+        // kept the whole style leaves the other settings alone.
         let wild = r#"{"format":"tracedraw-print-layout","version":1,"layout":{
             "name":"x","layout_kind":9,"cols":0,"rows":500,"page_order":7,
             "sheet":"custom","sheet_size":{"width":300.0,"height":400.0},

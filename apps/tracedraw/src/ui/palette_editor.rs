@@ -15,12 +15,17 @@
 //! history: Cancel and the editor's Undo are what take a change back.
 //! See docs/behavior/color-palettes.md.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
 use crate::ui::tips::RichTip;
 use egui::Context;
 use tracedraw_core::Color;
+
+/// The palette index the editor gives the document palette, which is
+/// the drawing's and not one of [`App::palettes`] (#2321).
+pub const DOCUMENT: usize = usize::MAX;
 
 /// How many changes the editor's Undo keeps.
 const UNDO_DEPTH: usize = 100;
@@ -58,6 +63,9 @@ pub struct PaletteEditorState {
     last_edit: Option<Edit>,
     /// A swatch being dragged to another place.
     pub dragging: Option<usize>,
+    /// The selected colour is scrolled into view once, when the editor
+    /// opens on it.
+    pub reveal: bool,
 }
 
 impl PaletteEditorState {
@@ -65,6 +73,19 @@ impl PaletteEditorState {
     pub fn on(i: usize) -> Self {
         PaletteEditorState {
             palette: i,
+            ..Default::default()
+        }
+    }
+
+    /// The editor on palette `i` with its colour `color` selected, in
+    /// view, its name, value and spot ink ready to edit: a double click
+    /// on a palette swatch, as in the reference program (#2580).
+    pub fn on_color(i: usize, color: usize) -> Self {
+        PaletteEditorState {
+            palette: i,
+            selected: vec![color],
+            anchor: Some(color),
+            reveal: true,
             ..Default::default()
         }
     }
@@ -249,8 +270,26 @@ pub fn move_entries<T>(colors: &mut [T], which: &[usize], up: bool) -> Vec<usize
 impl App {
     /// Open the Palette Editor on palette `i`.
     pub fn open_palette_editor(&mut self, i: usize) {
-        if i < self.palettes.len() {
+        if i < self.palettes.len() || (i == DOCUMENT && self.has_document()) {
             self.dialog = crate::ui::dialogs::Dialog::PaletteEditor(PaletteEditorState::on(i));
+        }
+    }
+
+    /// [`Self::open_palette_editor`] with the palette's colour `color`
+    /// selected (#2580).
+    pub fn open_palette_editor_at(&mut self, i: usize, color: usize) {
+        let len = if i == DOCUMENT {
+            self.has_document().then(|| self.doc().palette.len())
+        } else {
+            self.palettes.get(i).map(|p| p.colors.len())
+        };
+        match len {
+            Some(n) if color < n => {
+                self.dialog = crate::ui::dialogs::Dialog::PaletteEditor(
+                    PaletteEditorState::on_color(i, color),
+                );
+            }
+            _ => self.open_palette_editor(i),
         }
     }
 
@@ -309,11 +348,18 @@ impl App {
     /// OK or Apply: the editor's copy goes to its palette (its name too,
     /// as Rename gives it). Says whether anything changed.
     pub fn apply_palette_draft(&mut self, d: &Draft) -> bool {
+        if d.of == DOCUMENT {
+            return self.apply_document_palette_draft(d);
+        }
         let Some(p) = self.palettes.get(d.of) else {
             return false;
         };
         let id = crate::settings::palette_id(p);
+        let before: Vec<Color> = p.colors.iter().map(|(_, c)| *c).collect();
         let mut changed = self.set_palette_colors(d.of, d.colors.clone());
+        if changed {
+            self.paint_objects_spot(&made_spot(&before, &d.colors));
+        }
         let name = d.name.trim();
         if !name.is_empty() && name != self.palette_name(d.of) && self.palette_takes_colors(d.of) {
             self.rename_palette(&id, name);
@@ -325,8 +371,167 @@ impl App {
         changed
     }
 
+    /// OK or Apply on the document palette: its colours, the names given
+    /// to them and the inks of its spot colours go to the drawing as one
+    /// undo step (Edit > Undo takes them back), its name to the settings
+    /// as Rename gives it. A spot colour goes by its ink's name, so a new
+    /// name renames the ink and a colour made a spot colour adds its ink
+    /// (#2187, #2321); a process colour's name is kept with the drawing.
+    fn apply_document_palette_draft(&mut self, d: &Draft) -> bool {
+        use tracedraw_core::document::{Ink, PaletteName};
+        use tracedraw_core::Command;
+        if !self.has_document() {
+            return false;
+        }
+        let mut changed = false;
+        let colors: Vec<Color> = d.colors.iter().map(|(_, c)| *c).collect();
+        let mut inks = self.doc().inks.clone();
+        let mut names: Vec<PaletteName> = Vec::new();
+        for (name, c) in &d.colors {
+            let name = name.trim();
+            match *c {
+                Color::Spot {
+                    ink,
+                    c: cc,
+                    m,
+                    y,
+                    k,
+                    ..
+                } => {
+                    let taken = |inks: &[Ink]| inks.iter().any(|i| i.id != ink && i.name == name);
+                    match inks.iter().position(|i| i.id == ink) {
+                        Some(at) => {
+                            if !name.is_empty() && inks[at].name != name && !taken(&inks) {
+                                inks[at].name = name.to_string();
+                            }
+                        }
+                        None => inks.push(Ink {
+                            id: ink,
+                            name: if name.is_empty() || taken(&inks) {
+                                format!("Spot {ink:08x}")
+                            } else {
+                                name.to_string()
+                            },
+                            cmyk: [cc, m, y, k],
+                        }),
+                    }
+                }
+                other => {
+                    // Only a name of its own: one a palette gives the
+                    // colour anyway is not kept twice.
+                    if !name.is_empty()
+                        && name != crate::ui::palette::palette_name_of(self, other)
+                        && !names.iter().any(|n| n.color == other)
+                    {
+                        names.push(PaletteName {
+                            color: other,
+                            name: name.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        let mut cmds = Vec::new();
+        if colors != self.doc().palette {
+            cmds.push(Command::SetDocumentPalette { colors });
+        }
+        if inks != self.doc().inks {
+            cmds.push(Command::SetInks { inks });
+        }
+        if names != self.doc().palette_names {
+            cmds.push(Command::SetDocumentPaletteNames { names });
+        }
+        let pairs = made_spot(&self.doc().palette, &d.colors);
+        if self.objects_use_any(&pairs) {
+            cmds.push(Command::ReplaceColors {
+                pairs,
+                shapes: Vec::new(),
+            });
+        }
+        if !cmds.is_empty() {
+            if let Err(e) = self.engine.run_batch("Document Palette", &cmds) {
+                self.status = e.to_string();
+            }
+            self.doc_palette_current = None;
+            changed = true;
+        }
+        let name = d.name.trim();
+        if !name.is_empty() && name != self.document_palette_name() {
+            self.rename_palette(crate::settings::DOCUMENT_PALETTE, name);
+            self.settings.save();
+            changed = true;
+        }
+        changed
+    }
+
+    /// Whether an object of the drawing (at any depth, or a symbol) is
+    /// painted with the first colour of one of `pairs`.
+    fn objects_use_any(&self, pairs: &[(Color, Color)]) -> bool {
+        if pairs.is_empty() || !self.has_document() {
+            return false;
+        }
+        let mut probe = self.doc().clone();
+        tracedraw_core::color_convert::replace_colors(&mut probe, pairs) > 0
+    }
+
+    /// The objects painted with a colour that a palette made a spot
+    /// colour take that spot colour, and its ink joins the drawing, as
+    /// one undo step (#2580): ticking Spot color for a colour already
+    /// used left the objects in process inks, so separations, PDF and
+    /// the printer's RIP saw no spot ink.
+    fn paint_objects_spot(&mut self, pairs: &[(Color, Color)]) {
+        if !self.objects_use_any(pairs) {
+            return;
+        }
+        let cmds = [tracedraw_core::Command::ReplaceColors {
+            pairs: pairs.to_vec(),
+            shapes: Vec::new(),
+        }];
+        if let Err(e) = self.engine.run_batch("Spot Color", &cmds) {
+            self.status = e.to_string();
+            return;
+        }
+        for (_, spot) in pairs {
+            self.add_ink_for(*spot);
+        }
+    }
+
+    /// Whether the editor may change palette `i`: the document palette of
+    /// an open drawing, or a palette of the user's that is not locked.
+    pub(crate) fn editor_takes_colors(&self, i: usize) -> bool {
+        if i == DOCUMENT {
+            self.has_document()
+        } else {
+            self.palette_takes_colors(i)
+        }
+    }
+
+    /// The name the editor shows for palette `i`.
+    pub(crate) fn editor_palette_name(&self, i: usize) -> String {
+        if i == DOCUMENT {
+            self.document_palette_name()
+        } else {
+            self.palette_name(i)
+        }
+    }
+
     /// The editor's copy of palette `i`.
     pub(crate) fn palette_draft(&self, i: usize) -> Option<Draft> {
+        if i == DOCUMENT {
+            if !self.has_document() {
+                return None;
+            }
+            return Some(Draft {
+                of: DOCUMENT,
+                name: self.document_palette_name(),
+                colors: self
+                    .doc()
+                    .palette
+                    .iter()
+                    .map(|c| (crate::ui::palette::name_of(self, *c), *c))
+                    .collect(),
+            });
+        }
         let p = self.palettes.get(i)?;
         Some(Draft {
             of: i,
@@ -336,25 +541,78 @@ impl App {
     }
 }
 
+/// The colours a palette edit made spot colours (#2580): each process
+/// colour of `before` that the edited palette no longer holds, paired
+/// with the new spot colour standing for it (its stand-in that colour in
+/// process inks, as the Spot color box makes it). A spot colour whose
+/// ink `before` had already is not new, nor is one whose value was
+/// changed too.
+pub(crate) fn made_spot(before: &[Color], after: &[(String, Color)]) -> Vec<(Color, Color)> {
+    let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+    let stand_in = |c: Color| match c {
+        Color::Spot { c, m, y, k, .. } => Some([c, m, y, k]),
+        _ => None,
+    };
+    let mut pairs: Vec<(Color, Color)> = Vec::new();
+    for (at, (_, new)) in after.iter().enumerate() {
+        let Color::Spot { ink, .. } = *new else {
+            continue;
+        };
+        if before
+            .iter()
+            .any(|c| matches!(c, Color::Spot { ink: i, .. } if *i == ink))
+        {
+            continue;
+        }
+        let Some(want) = stand_in(*new) else {
+            continue;
+        };
+        let fits = |c: &Color| {
+            !matches!(c, Color::Spot { .. })
+                && !after.iter().any(|(_, a)| a == c)
+                && !pairs.iter().any(|(o, _)| o == c)
+                && stand_in(crate::palette::spot_color("", *c)).is_some_and(|s| near(s, want))
+        };
+        // The entry in the same place first, then any other.
+        let old = before
+            .get(at)
+            .filter(|c| fits(c))
+            .or_else(|| before.iter().find(|c| fits(c)));
+        if let Some(old) = old {
+            pairs.push((*old, *new));
+        }
+    }
+    pairs
+}
+
 /// Swatches across a row of the editor.
 const COLS: usize = 12;
 const SIDE: f32 = 18.0;
 const GAP: f32 = 2.0;
 
 pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: &mut bool) {
-    if st.palette >= app.palettes.len() {
+    let document = st.palette == DOCUMENT;
+    if (document && !app.has_document()) || (!document && st.palette >= app.palettes.len()) {
         *close = true;
         return;
     }
     if st.draft.as_ref().is_none_or(|d| d.of != st.palette) {
+        // Opened on a colour (a double click on a swatch, #2580), the
+        // editor keeps it selected; another palette chosen starts with
+        // none.
+        let opening = st.draft.is_none();
         st.draft = app.palette_draft(st.palette);
-        st.selected.clear();
-        st.anchor = None;
+        let n = st.draft.as_ref().map_or(0, |d| d.colors.len());
+        if !opening || st.selected.iter().any(|&i| i >= n) {
+            st.selected.clear();
+            st.anchor = None;
+            st.reveal = false;
+        }
         st.undo.clear();
         st.last_edit = None;
         st.dragging = None;
     }
-    let read_only = !app.palette_takes_colors(st.palette);
+    let read_only = !app.editor_takes_colors(st.palette);
     let builtin = app.palettes.get(st.palette).is_some_and(|p| p.builtin);
     let dirty = st.draft != app.palette_draft(st.palette);
     let mut apply = false;
@@ -362,16 +620,21 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: 
     crate::ui::dialogs::window(ctx, tr("menu.window.palette_editor")).show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(tr("dialog.palette"));
-            let names: Vec<String> = (0..app.palettes.len())
-                .map(|i| app.palette_name(i))
+            // The document palette first, with a drawing open (#2321).
+            let names: Vec<(usize, String)> = app
+                .has_document()
+                .then_some(DOCUMENT)
+                .into_iter()
+                .chain(0..app.palettes.len())
+                .map(|i| (i, app.editor_palette_name(i)))
                 .collect();
             ui.add_enabled_ui(!dirty, |ui| {
                 crate::ui::keynav::ComboBox::from_id_salt("pal_sel")
-                    .selected_text(names.get(st.palette).cloned().unwrap_or_default())
+                    .selected_text(app.editor_palette_name(st.palette))
                     .show_ui(ui, |ui| {
-                        for (i, n) in names.iter().enumerate() {
-                            if ui.selectable_label(st.palette == i, n).clicked() {
-                                st.palette = i;
+                        for (i, n) in &names {
+                            if ui.selectable_label(st.palette == *i, n).clicked() {
+                                st.palette = *i;
                             }
                         }
                     })
@@ -385,7 +648,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: 
                         },
                     ));
                 if ui
-                    .button(tr("dialog.new_palette"))
+                    .ibutton("dialog.new_palette")
                     .rich_tip(crate::ui::tips::pair(
                         "dialog.new_palette_tip",
                         "dialog.new_palette_desc",
@@ -427,7 +690,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: 
             });
         }
         swatch_grid(ui, st, read_only);
-        selected_row(ui, st, read_only);
+        selected_row(ui, st, read_only, document);
         // Delete with the keyboard while no field takes the key.
         let delete_key = !read_only
             && ui.memory(|m| m.focused().is_none())
@@ -449,7 +712,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: 
         } else {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button(tr("dialog.add_color"))
+                    .ibutton("dialog.add_color")
                     .rich_tip(crate::ui::tips::keyed("dialog.add_color"))
                     .clicked()
                 {
@@ -457,7 +720,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: 
                 }
                 let any = !st.selected.is_empty();
                 if ui
-                    .add_enabled(any, egui::Button::new(tr("dialog.remove_color")))
+                    .add_enabled(any, crate::ui::btn_icons::Ib::new("dialog.remove_color"))
                     .rich_tip_always(crate::ui::tips::keyed("dialog.remove_color"))
                     .clicked()
                 {
@@ -467,7 +730,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: 
                 let up = st.selected.first().is_some_and(|i| *i > 0);
                 let down = st.selected.last().is_some_and(|i| i + 1 < n);
                 if ui
-                    .add_enabled(up, egui::Button::new(tr("docker.move_up")))
+                    .add_enabled(up, crate::ui::btn_icons::Ib::new("docker.move_up"))
                     .rich_tip_always(crate::ui::tips::pair(
                         "docker.move_up",
                         "dialog.palette_move_desc",
@@ -477,7 +740,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: 
                     st.move_selected(true);
                 }
                 if ui
-                    .add_enabled(down, egui::Button::new(tr("docker.move_down")))
+                    .add_enabled(down, crate::ui::btn_icons::Ib::new("docker.move_down"))
                     .rich_tip_always(crate::ui::tips::pair(
                         "docker.move_down",
                         "dialog.palette_move_desc",
@@ -487,7 +750,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: 
                     st.move_selected(false);
                 }
                 if ui
-                    .add_enabled(!st.undo.is_empty(), egui::Button::new(tr("docker.undo")))
+                    .add_enabled(!st.undo.is_empty(), crate::ui::btn_icons::Ib::new("docker.undo"))
                     .rich_tip_always(crate::ui::tips::pair(
                         "docker.undo",
                         "dialog.palette_undo_desc",
@@ -497,7 +760,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: 
                     st.undo();
                 }
                 if ui
-                    .button(tr("dialog.save_palette"))
+                    .ibutton("dialog.save_palette")
                     .rich_tip(crate::ui::tips::keyed("dialog.save_palette"))
                     .clicked()
                 {
@@ -529,7 +792,33 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PaletteEditorState, close: 
     }
     // The save dialog, a download, or the system's save picker on
     // Android (#1402); the palette keeps the file it was saved as.
-    if save_as && !read_only {
+    if save_as && !read_only && document {
+        // The document palette saved as a palette file of its own; the
+        // drawing keeps its palette.
+        let name = app.document_palette_name();
+        let pal = crate::palette::Palette {
+            name: name.clone(),
+            key: "",
+            colors: st
+                .draft
+                .as_ref()
+                .map(|d| d.colors.clone())
+                .unwrap_or_default(),
+            builtin: false,
+            path: None,
+        };
+        crate::files::Dialog::new()
+            .add_filter(
+                crate::palette::filter_label(&tr("file.palettes"), &["tdpal", "gpl"]),
+                &["tdpal", "gpl"],
+            )
+            .set_file_name(format!("{name}.tdpal"))
+            .save_file(app, move |app, p| {
+                if let Err(e) = crate::palette::save_palette(&pal, &p) {
+                    app.status = e.to_string();
+                }
+            });
+    } else if save_as && !read_only {
         let index = st.palette;
         let name = app.palette_name(index);
         crate::files::Dialog::new()
@@ -585,7 +874,13 @@ fn swatch_grid(ui: &mut egui::Ui, st: &mut PaletteEditorState, read_only: bool) 
                 let resp = ui.interact(rect, ui.id().with(("pal_swatch", i)), sense);
                 ui.painter()
                     .rect_filled(rect, 2.0, crate::canvas::to_color32(*c));
+                if matches!(c, Color::Spot { .. }) {
+                    crate::ui::palette::spot_mark(ui.painter(), rect, *c);
+                }
                 if st.selected.contains(&i) {
+                    if st.reveal {
+                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                    }
                     ui.painter().rect_stroke(
                         rect,
                         2.0,
@@ -612,6 +907,7 @@ fn swatch_grid(ui: &mut egui::Ui, st: &mut PaletteEditorState, read_only: bool) 
                 }
             }
         });
+    st.reveal = false;
     if let Some(i) = clicked {
         click(
             &mut st.selected,
@@ -652,7 +948,7 @@ fn swatch_grid(ui: &mut egui::Ui, st: &mut PaletteEditorState, read_only: bool) 
 
 /// The selected colour's name, value and spot ink; with several, how
 /// many.
-fn selected_row(ui: &mut egui::Ui, st: &mut PaletteEditorState, read_only: bool) {
+fn selected_row(ui: &mut egui::Ui, st: &mut PaletteEditorState, read_only: bool, document: bool) {
     match st.selected.as_slice() {
         [] => {}
         [i] => {
@@ -662,27 +958,37 @@ fn selected_row(ui: &mut egui::Ui, st: &mut PaletteEditorState, read_only: bool)
             };
             ui.horizontal(|ui| {
                 let mut new_name = name.clone();
+                // In the document palette too a colour is named and made a
+                // spot colour (#2187): a spot colour's name is its ink's,
+                // which OK renames; its value changes with the ink (#2321).
+                let was_spot = matches!(c, Color::Spot { .. });
+                let names = !read_only;
                 let renamed = ui
-                    .add_enabled(!read_only, egui::TextEdit::singleline(&mut new_name))
+                    .add_enabled(names, egui::TextEdit::singleline(&mut new_name))
                     .rich_tip(crate::ui::tips::pair(
                         "dialog.color_name",
                         "dialog.color_name_desc",
                     ))
                     .changed();
-                let was_spot = matches!(c, Color::Spot { .. });
                 let mut edited = c;
-                let changed = crate::ui::tips::tip_over(
-                    ui,
-                    crate::ui::tips::pair("dialog.color_value", "dialog.color_value_desc"),
-                    |ui| crate::ui::color_picker::color_button(ui, &mut edited),
-                );
+                let value_editable = !(document && was_spot);
+                let changed = ui
+                    .add_enabled_ui(value_editable, |ui| {
+                        crate::ui::tips::tip_over(
+                            ui,
+                            crate::ui::tips::pair("dialog.color_value", "dialog.color_value_desc"),
+                            |ui| crate::ui::color_picker::color_button(ui, &mut edited),
+                        )
+                    })
+                    .inner
+                    && value_editable;
                 // A spot colour: a named ink with this colour as its
                 // process stand-in, printed on a plate of its own. A
                 // spot colour given another colour stays one.
                 let mut spot = was_spot;
                 let toggled = ui
                     .add_enabled(
-                        !read_only,
+                        names,
                         egui::Checkbox::new(&mut spot, tr("dialog.spot_color")),
                     )
                     .rich_tip(crate::ui::tips::pair(
@@ -700,7 +1006,13 @@ fn selected_row(ui: &mut egui::Ui, st: &mut PaletteEditorState, read_only: bool)
                     };
                     st.remember(if toggled { None } else { Some(edit) });
                     let base = if changed { edited } else { c };
-                    let value = crate::ui::dialogs::palette_entry_color(&new_name, base, spot);
+                    // A document spot colour renamed keeps its ink: the
+                    // objects that use the ink go by its number.
+                    let value = if document && was_spot && spot {
+                        base
+                    } else {
+                        crate::ui::dialogs::palette_entry_color(&new_name, base, spot)
+                    };
                     if let Some(e) = st.draft.as_mut().and_then(|d| d.colors.get_mut(i)) {
                         *e = (new_name, value);
                     }
@@ -869,6 +1181,241 @@ mod tests {
             .find(|r| !r.document && r.index == i)
             .expect("bar");
         assert_eq!(row.colors.len(), 3);
+    }
+
+    /// The document palette is in the editor's list, first: its colours
+    /// are edited on a copy that Apply gives the drawing as one undo step,
+    /// and Edit Palette on its bar opens it there (#2321).
+    #[test]
+    fn the_document_palette_is_edited_in_the_editor() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        assert!(app.has_document());
+        let blue = Color::rgb8(0, 0, 255);
+        let green = Color::rgb8(0, 160, 0);
+        app.add_to_document_palette(red());
+        app.add_to_document_palette(blue);
+        app.add_to_document_palette(green);
+        app.open_palette_editor(DOCUMENT);
+        frame(&ctx, &mut app, Vec::new());
+        let d = state(&mut app).draft.clone().expect("the document palette");
+        assert_eq!(d.of, DOCUMENT);
+        assert_eq!(d.name, app.document_palette_name());
+        assert_eq!(
+            d.colors.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
+            [red(), blue, green]
+        );
+        assert!(app.editor_takes_colors(DOCUMENT));
+        // Blue out, green up, a grey added: nothing changes before Apply.
+        state(&mut app).selected = vec![1];
+        state(&mut app).delete_selected();
+        state(&mut app).selected = vec![1];
+        assert!(state(&mut app).move_selected(true));
+        state(&mut app).add_color(Color::rgb8(128, 128, 128));
+        frame(&ctx, &mut app, Vec::new());
+        assert_eq!(app.doc().palette, [red(), blue, green]);
+        let steps = app.engine.history_labels().0.len();
+        let d = state(&mut app).draft.clone().expect("draft");
+        assert!(app.apply_palette_draft(&d));
+        assert_eq!(
+            app.doc().palette,
+            [green, red(), Color::rgb8(128, 128, 128)]
+        );
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        // Applied again unchanged: no step.
+        assert!(!app.apply_palette_draft(&d));
+        app.undo();
+        assert_eq!(app.doc().palette, [red(), blue, green]);
+        // A new name goes to the document palette's bar and menu.
+        let mut named = d.clone();
+        named.name = "Job colours".into();
+        assert!(app.apply_palette_draft(&named));
+        assert_eq!(app.document_palette_name(), "Job colours");
+        // With no drawing open the editor does not offer it.
+        app.dialog = Dialog::None;
+        while app.has_document() {
+            app.close_active_document();
+        }
+        app.open_palette_editor(DOCUMENT);
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(app.palette_draft(DOCUMENT).is_none());
+    }
+
+    /// In the document palette a colour is renamed and made a spot colour
+    /// (#2187, the name and Spot colour were greyed there): a process
+    /// colour's name stays with the drawing, a colour made a spot colour
+    /// brings its ink, a spot colour renamed renames its ink (the objects
+    /// using it keep it), all in one undo step.
+    #[test]
+    fn document_colours_are_renamed_and_made_spot_colours() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        let blue = Color::rgb8(0, 0, 255);
+        let green = Color::rgb8(0, 160, 0);
+        app.add_to_document_palette(red());
+        app.add_to_document_palette(blue);
+        app.add_to_document_palette(green);
+        let ink =
+            crate::ui::color_docker::add_ink(&mut app, "Gold".into(), Color::rgb8(200, 160, 0));
+        let gold = app.doc().ink(ink).expect("the ink").color(1.0);
+        app.add_to_document_palette(gold);
+        let mut d = app.palette_draft(DOCUMENT).expect("draft");
+        assert_eq!(d.colors[3].0, "Gold");
+        let steps = app.engine.history_labels().0.len();
+        // Blue named, green made a spot colour, Gold renamed.
+        d.colors[1].0 = "Sky".into();
+        let spot = crate::ui::dialogs::palette_entry_color("Leaf", green, true);
+        d.colors[2] = ("Leaf".into(), spot);
+        d.colors[3].0 = "Old gold".into();
+        assert!(app.apply_palette_draft(&d));
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        assert_eq!(app.doc().palette_name_of(blue), Some("Sky"));
+        assert_eq!(crate::ui::palette::name_of(&app, blue), "Sky");
+        let Color::Spot { ink: leaf, .. } = spot else {
+            panic!("{spot:?}");
+        };
+        assert_eq!(app.doc().ink(leaf).map(|i| i.name.as_str()), Some("Leaf"));
+        assert_eq!(app.doc().palette[2], spot);
+        assert_eq!(
+            app.doc().ink(ink).map(|i| i.name.as_str()),
+            Some("Old gold")
+        );
+        assert_eq!(app.doc().palette[3], gold, "the ink keeps its number");
+        // The editor shows them so, and applied again nothing changes.
+        let again = app.palette_draft(DOCUMENT).expect("draft");
+        let names: Vec<_> = again.colors.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names[1..], ["Sky", "Leaf", "Old gold"]);
+        assert!(!app.apply_palette_draft(&again));
+        // Kept with the drawing.
+        let json = app.doc().to_json().expect("json");
+        let back = tracedraw_core::Document::from_json(&json).expect("reads");
+        assert_eq!(back.palette_name_of(blue), Some("Sky"));
+        // One undo takes it all back.
+        app.undo();
+        assert_eq!(app.doc().palette_name_of(blue), None);
+        assert!(app.doc().ink(leaf).is_none());
+        assert_eq!(app.doc().ink(ink).map(|i| i.name.as_str()), Some("Gold"));
+        assert_eq!(app.doc().palette[2], green);
+    }
+
+    /// A rectangle filled with `fill` and outlined with `line`, selected.
+    fn painted(app: &mut App, fill: Color, line: Color) -> tracedraw_core::ShapeId {
+        let id = app
+            .new_shape(tracedraw_core::ShapeKind::Rect {
+                rect: tracedraw_core::Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("shape");
+        app.select(vec![id]);
+        app.apply_fill(tracedraw_core::Fill::Solid(fill));
+        app.apply_outline_color(Some(line));
+        id
+    }
+
+    fn paint_of(app: &App, id: tracedraw_core::ShapeId) -> (tracedraw_core::Fill, Option<Color>) {
+        let (_, s) = app.doc().shape(id).expect("shape");
+        (s.fill.clone(), s.stroke.as_ref().map(|st| st.color))
+    }
+
+    /// #2580: a colour of the user's palette that objects already use,
+    /// made a spot colour in the editor, paints them with the spot colour
+    /// (fill and outline), its ink joins the drawing and PDF output has
+    /// its separation; one undo puts them back in process inks.
+    #[test]
+    fn a_colour_made_spot_paints_the_objects_that_use_it() {
+        let (mut app, i) = app_with_palette();
+        let white = app.palettes[i].colors[2].1;
+        let other = app.palettes[i].colors[3].1;
+        let id = painted(&mut app, white, other);
+        let lined = painted(&mut app, other, white);
+        let mut d = app.palette_draft(i).expect("draft");
+        let spot = crate::ui::dialogs::palette_entry_color("UV White", white, true);
+        d.colors[2] = ("UV White".into(), spot);
+        let steps = app.engine.history_labels().0.len();
+        assert!(app.apply_palette_draft(&d));
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        assert_eq!(
+            paint_of(&app, id),
+            (tracedraw_core::Fill::Solid(spot), Some(other))
+        );
+        assert_eq!(
+            paint_of(&app, lined),
+            (tracedraw_core::Fill::Solid(other), Some(spot))
+        );
+        let Color::Spot { ink, .. } = spot else {
+            panic!("{spot:?}");
+        };
+        assert_eq!(
+            app.doc().ink(ink).map(|i| i.name.as_str()),
+            Some("UV White")
+        );
+        let pdf = tracedraw_io::pdf::document_to_pdf(app.doc());
+        assert!(String::from_utf8_lossy(&pdf).contains("/Separation /UV#20White"));
+        app.undo();
+        assert_eq!(
+            paint_of(&app, id),
+            (tracedraw_core::Fill::Solid(white), Some(other))
+        );
+        assert!(app.doc().ink(ink).is_none());
+        // Applied again with nothing new, the objects are left alone.
+        app.redo();
+        let again = app.palette_draft(i).expect("draft");
+        assert!(made_spot(
+            &app.palettes[i]
+                .colors
+                .iter()
+                .map(|(_, c)| *c)
+                .collect::<Vec<_>>(),
+            &again.colors
+        )
+        .is_empty());
+    }
+
+    /// #2580 in the document palette: the objects take the spot colour in
+    /// the same undo step as the palette and the ink.
+    #[test]
+    fn a_document_colour_made_spot_paints_the_objects_that_use_it() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        let green = Color::rgb8(0, 160, 0);
+        let id = painted(&mut app, green, red());
+        assert!(app.doc().palette.contains(&green));
+        let at = app
+            .doc()
+            .palette
+            .iter()
+            .position(|c| *c == green)
+            .expect("in the palette");
+        let mut d = app.palette_draft(DOCUMENT).expect("draft");
+        let spot = crate::ui::dialogs::palette_entry_color("Varnish", green, true);
+        d.colors[at] = ("Varnish".into(), spot);
+        let steps = app.engine.history_labels().0.len();
+        assert!(app.apply_palette_draft(&d));
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        assert_eq!(paint_of(&app, id).0, tracedraw_core::Fill::Solid(spot));
+        app.undo();
+        assert_eq!(paint_of(&app, id).0, tracedraw_core::Fill::Solid(green));
+        assert!(app.doc().palette.contains(&green));
+    }
+
+    /// Only colours made spot colours as they are: an entry whose value
+    /// changed too, or a spot colour the palette had, pairs with nothing.
+    #[test]
+    fn made_spot_pairs_only_colours_ticked_as_they_are() {
+        let a = Color::rgb8(10, 20, 30);
+        let b = Color::rgb8(200, 0, 0);
+        let gold = crate::palette::spot_color("Gold", b);
+        let before = [a, b, gold];
+        let spot_a = crate::ui::dialogs::palette_entry_color("A", a, true);
+        let moved = crate::ui::dialogs::palette_entry_color("B", Color::rgb8(0, 0, 200), true);
+        let after = vec![
+            ("Gold".to_string(), gold),
+            ("B".to_string(), moved),
+            ("A".to_string(), spot_a),
+        ];
+        assert_eq!(made_spot(&before, &after), vec![(a, spot_a)]);
     }
 
     /// The editor's own buttons: Move Up and Down, a drag, a rename, and

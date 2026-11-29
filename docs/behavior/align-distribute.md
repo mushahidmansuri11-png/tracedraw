@@ -24,6 +24,11 @@ bottom edges. Under them, what they align to:
   group counts its bounds only.
 - The menu and the keys always align to the active object; P (Center to
   Page) always takes the page's centre.
+- Center to Page Horizontally and Center to Page Vertically (Object >
+  Align and Distribute, #3752): each selected object moves only across,
+  or only down, until its centre is on the page's centre line. They
+  have no key of their own (H and V choose tools); Options >
+  Customization > Commands can give them one.
 - Each Align is one undo step ("Align"); objects already in place are
   left out of it.
 
@@ -37,6 +42,8 @@ are spread:
 |---|---|---|
 | Selection extent (default) | 3 objects | the first and last objects (ordered by the edge or centre distributed; by centre for gaps) stay; the others move so the edges or centres are evenly spaced, or the gaps are equal between the first's low edge and the last's high edge |
 | Page extent | 2 objects | the first object's low edge (left, bottom) touches the page's, the last object's high edge (right, top) touches the page's; edges and centres in between are evenly spaced, or the gaps are equal across the page |
+| Page, even margins | 1 object | the objects, in the order they lie, are spaced along the axis with the same gap at the page's edges as between them, whichever button is used (#3768) |
+| Inside the largest object | 3 objects | the largest selected object stays as the frame; the others are spaced inside it with the same gap at its edges as between them (#3768) |
 
 - With fewer objects the buttons are pale and a line says how many are
   needed.
@@ -53,8 +60,8 @@ are spread:
 - Set spacing (#2005): the first object stays and the others follow it
   the spacing apart, as gaps or between edges or centres. Under the
   spacing box is a slider from 0 to 100 mm (in the ruler unit; the box
-  takes any value), and the wheel over the box steps it by a tenth of the
-  unit. Once a Distribute button has spread the selection with a set
+  takes any value), and the wheel over the box steps it by a whole unit
+  (Ctrl+wheel a tenth, #2705). Once a Distribute button has spread the selection with a set
   spacing (the button and the selection are kept in
   `App::distribute_last`), a new spacing from the box, the wheel or the
   slider spreads the same selection again at once, as a preview on the

@@ -82,6 +82,37 @@ fn uniform_amount(c: tracedraw_core::Color) -> f64 {
     (((1.0 - v) * 100.0).clamp(0.0, 100.0) * 1e4).round() / 1e4
 }
 
+/// Give the gradient mask `f` the kind `kind`. A mask that is still the
+/// plain one, opaque at one end and clear at the other, is made clear at
+/// the centre and opaque at the edge for a kind with a centre (radial,
+/// conical, square: their first stop is the centre) and opaque at the
+/// start for the others, so a radial transparency fades in towards its
+/// centre and its centre node is black (#2377). A mask with other stops
+/// keeps them as they are.
+pub fn set_mask_kind(f: &mut tracedraw_core::Fountain, kind: tracedraw_core::style::FountainKind) {
+    use tracedraw_core::style::FountainKind as K;
+    use tracedraw_core::Color;
+    let centred = |k: K| matches!(k, K::Radial | K::Conical | K::Square);
+    let plain = f.stops.len() == 2
+        && f.stops[0].pos == 0.0
+        && f.stops[1].pos == 1.0
+        && f.stops.iter().all(|s| s.opacity == 1.0)
+        && {
+            let (a, b) = (f.stops[0].color, f.stops[1].color);
+            (a == Color::WHITE && b == Color::BLACK) || (a == Color::BLACK && b == Color::WHITE)
+        };
+    if plain {
+        let (first, last) = if centred(kind) {
+            (Color::BLACK, Color::WHITE)
+        } else {
+            (Color::WHITE, Color::BLACK)
+        };
+        f.stops[0].color = first;
+        f.stops[1].color = last;
+    }
+    f.kind = kind;
+}
+
 /// The transparency effect and the opacity that stand for uniform
 /// transparency of `amount` % with `merge`.
 pub fn uniform_transparency(amount: f64, merge: MergeMode, target: u8) -> (Option<Effect>, f64) {
@@ -242,6 +273,19 @@ impl App {
         None
     }
 
+    /// Whether the painted objects of the selection overprint their fill
+    /// (`fill`) or their outline: `Some(true)` all of them, `Some(false)`
+    /// none, `None` mixed or nothing selected. Read by reference, as the
+    /// status bar asks it every frame.
+    pub fn selection_overprint(&self, fill: bool) -> Option<bool> {
+        let name = if fill {
+            "overprint_fill"
+        } else {
+            "overprint_outline"
+        };
+        *self.from_selection(name, |selected| overprint_of(selected, fill))
+    }
+
     pub fn paint_targets(&self) -> Vec<Shape> {
         let mut out = Vec::new();
         for s in self.selected_rc().iter() {
@@ -252,22 +296,28 @@ impl App {
 
     /// How the outlines of the selection differ.
     pub fn selection_stroke_mix(&self) -> StrokeMix {
-        let selected = self.selected_rc();
-        let mut shapes = Vec::new();
-        for s in selected.iter() {
-            leaf_refs(s, &mut shapes);
-        }
-        stroke_mixed(shapes.iter().map(|s| s.stroke.as_ref()))
+        // Asked by the bars and the status bar every frame.
+        (*self.from_selection("stroke_mix", |selected| {
+            let mut shapes = Vec::new();
+            for s in selected {
+                leaf_refs(s, &mut shapes);
+            }
+            stroke_mixed(shapes.iter().map(|s| s.stroke.as_ref()))
+        }))
+        .clone()
     }
 
     /// How the fills of the selection differ.
     pub fn selection_fill_mix(&self) -> FillMix {
-        let selected = self.selected_rc();
-        let mut shapes = Vec::new();
-        for s in selected.iter() {
-            leaf_refs(s, &mut shapes);
-        }
-        fill_mixed(shapes.iter().map(|s| &s.fill))
+        // Asked by the bars and the status bar every frame.
+        (*self.from_selection("fill_mix", |selected| {
+            let mut shapes = Vec::new();
+            for s in selected {
+                leaf_refs(s, &mut shapes);
+            }
+            fill_mixed(shapes.iter().map(|s| &s.fill))
+        }))
+        .clone()
     }
 
     /// An outline editor showed `old` and the user made it `new`: send the
@@ -306,7 +356,9 @@ impl App {
             }
         }
         let before = self.engine.revision();
+        self.palette_hold = true;
         let color = self.patch_selection_stroke_as(old, new, touched).or(kept);
+        self.palette_hold = false;
         let after = self.engine.revision();
         self.live_stroke = (after != before).then_some((after, color));
     }
@@ -411,6 +463,37 @@ impl App {
         });
     }
 
+    /// The Interactive Fill bar's Reverse (#4274): every selected object
+    /// with a gradient gets its colours the other way round (each its own
+    /// gradient, nodes and midpoints mirrored), one undo step. The number
+    /// of objects changed.
+    pub fn reverse_selection_gradients(&mut self) -> usize {
+        let changes: Vec<(tracedraw_core::ShapeId, Fill)> = self
+            .selected_shapes()
+            .iter()
+            .filter_map(|s| match &s.fill {
+                Fill::Fountain(f) if f.stops.len() > 1 => {
+                    let mut f = f.clone();
+                    crate::ui::edit_fill::reverse(&mut f);
+                    Some((s.id, Fill::Fountain(f)))
+                }
+                _ => None,
+            })
+            .collect();
+        if changes.is_empty() {
+            return 0;
+        }
+        let mark = self.engine.begin_group();
+        for (id, fill) in &changes {
+            self.run(Command::SetFill {
+                shapes: vec![*id],
+                fill: fill.clone(),
+            });
+        }
+        self.engine.end_group(mark, "Reverse Gradient");
+        changes.len()
+    }
+
     /// The transparency of each object the Transparency part changes.
     pub fn selection_transparency(&self) -> Vec<ShapeTransparency> {
         self.selected_shapes()
@@ -438,6 +521,12 @@ impl App {
                 match f {
                     TransparencyField::Kind => {
                         let kind = settings.kind as usize + 1;
+                        // An object with no transparency takes the merge
+                        // mode and target the bar shows (#3581).
+                        if t.kind == 0 {
+                            t.merge = settings.merge;
+                            t.target = settings.target;
+                        }
                         if kind != t.kind {
                             t.kind = kind;
                             t.mask = (kind > 1).then(|| settings.mask.clone());
@@ -460,7 +549,7 @@ impl App {
                                 if *f == TransparencyField::MaskAngle {
                                     m.angle = from.angle;
                                 } else {
-                                    m.kind = from.kind;
+                                    set_mask_kind(m, from.kind);
                                 }
                             }
                             _ => {
@@ -506,7 +595,18 @@ impl App {
                             _ => {}
                         }
                     }
-                    TransparencyField::Merge => t.merge = settings.merge,
+                    TransparencyField::Merge => {
+                        // On an object with no transparency the merge mode
+                        // still mixes it with what is beneath: uniform
+                        // transparency of nothing with that mode (#3581).
+                        if t.kind == 0 && settings.merge != MergeMode::Normal {
+                            t.kind = 1;
+                            t.mask = None;
+                            t.amount = 0.0;
+                            t.target = settings.target;
+                        }
+                        t.merge = settings.merge;
+                    }
                     TransparencyField::Target => t.target = settings.target,
                 }
             }
@@ -583,8 +683,11 @@ impl App {
     /// left, top right, bottom left, bottom right (the radii in `Corners`
     /// order), scaling]`.
     pub fn selection_corner_mix(&self) -> Option<(Corners, [bool; 6])> {
-        let all: Vec<Corners> = self
-            .selected_rc()
+        *self.from_selection("corner_mix", |shapes| self.corner_mix_of(shapes))
+    }
+
+    fn corner_mix_of(&self, shapes: &[Shape]) -> Option<(Corners, [bool; 6])> {
+        let all: Vec<Corners> = shapes
             .iter()
             .filter_map(|s| self.corners_as_seen(s))
             .collect();
@@ -598,6 +701,33 @@ impl App {
             mix[5] |= c.fixed != first.fixed;
         }
         Some((first, mix))
+    }
+}
+
+/// [`App::selection_overprint`] of the objects `selected`.
+fn overprint_of(selected: &[Shape], fill: bool) -> Option<bool> {
+    let mut leaves = Vec::new();
+    for s in selected {
+        leaf_refs(s, &mut leaves);
+    }
+    let count = leaves
+        .iter()
+        .filter(|s| {
+            if fill {
+                s.overprint_fill
+            } else {
+                s.overprint_outline
+            }
+        })
+        .count();
+    if leaves.is_empty() {
+        None
+    } else if count == leaves.len() {
+        Some(true)
+    } else if count == 0 {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -647,6 +777,46 @@ mod tests {
         app.doc().find_shape(id).unwrap().stroke.clone().unwrap()
     }
 
+    /// Reverse on the Interactive Fill bar turns each selected gradient
+    /// round on its own (#4274): blue to white becomes white to blue,
+    /// red to black black to red; an object without a gradient stays as
+    /// it is; one undo step puts all back.
+    #[test]
+    fn reverse_turns_each_selected_gradient_round() {
+        let mut app = App::headless();
+        let (a, b) = two_rects(&mut app);
+        let red = Color::rgb8(255, 0, 0);
+        app.run(Command::SetFill {
+            shapes: vec![a],
+            fill: Fill::linear(BLUE, Color::WHITE, 0.0),
+        });
+        app.run(Command::SetFill {
+            shapes: vec![b],
+            fill: Fill::linear(red, Color::BLACK, 0.0),
+        });
+        let c = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(60.0, 0.0, 80.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .unwrap();
+        let plain = app.doc().find_shape(c).unwrap().fill.clone();
+        app.select(vec![a, b, c]);
+        assert_eq!(app.reverse_selection_gradients(), 2);
+        let ends = |app: &App, id| match &app.doc().find_shape(id).unwrap().fill {
+            Fill::Fountain(f) => (f.stops[0].color, f.stops[f.stops.len() - 1].color),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(ends(&app, a), (Color::WHITE, BLUE));
+        assert_eq!(ends(&app, b), (Color::BLACK, red));
+        assert_eq!(app.doc().find_shape(c).unwrap().fill, plain);
+        assert_eq!(app.engine.undo_label(), Some("Reverse Gradient"));
+        app.undo();
+        assert_eq!(ends(&app, a), (BLUE, Color::WHITE));
+        assert_eq!(ends(&app, b), (red, Color::BLACK));
+    }
+
     #[test]
     fn a_width_change_keeps_each_outline_colour() {
         let mut app = App::headless();
@@ -667,6 +837,36 @@ mod tests {
         let _ = app.engine.undo();
         assert_eq!(stroke_of(&app, a).width, 1.0);
         assert_eq!(stroke_of(&app, b).width, 3.0);
+    }
+
+    /// What the bars show of the selection is worked out once and kept
+    /// with it (50,000 selected objects took a fifth of a second a
+    /// frame), and worked out anew when the selection, the drawing or an
+    /// undo changes it.
+    #[test]
+    fn kept_selection_answers_follow_changes() {
+        let mut app = App::headless();
+        let (a, b) = two_rects(&mut app);
+        let more: Vec<_> = (0..10).map(|_| two_rects(&mut app).0).collect();
+        app.select(vec![a]);
+        assert!(!app.selection_stroke_mix().has(StrokeField::Width));
+        app.select(vec![a, b]);
+        assert!(app.selection_stroke_mix().has(StrokeField::Width));
+        app.select(more.clone());
+        assert!(!app.selection_stroke_mix().has(StrokeField::Width));
+        let mut all = more.clone();
+        all.push(b);
+        app.select(all);
+        assert!(app.selection_stroke_mix().has(StrokeField::Width));
+        assert!(app.selection_stroke_mix().has(StrokeField::Width));
+        let old = Some(stroke_of(&app, b));
+        let mut new = old.clone();
+        new.as_mut().unwrap().width = 1.0;
+        app.patch_selection_stroke(&old, &new, &[StrokeField::Width]);
+        assert!(!app.selection_stroke_mix().has(StrokeField::Width));
+        let _ = app.engine.undo();
+        assert!(app.selection_stroke_mix().has(StrokeField::Width));
+        assert_eq!(app.selection_overprint(true), Some(false));
     }
 
     /// Every outline attribute the panel edits changes only itself: the
@@ -938,5 +1138,156 @@ mod tests {
         app.select(vec![a, b]);
         let (_, mix) = app.selection_corner_mix().unwrap();
         assert!(mix[1] && !mix[0] && !mix[5]);
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use crate::app::App;
+    use crate::effects_ui::TransparencySettings;
+    use crate::mixed::TransparencyField as F;
+    use tracedraw_core::document::ShapeKind;
+    use tracedraw_core::geometry::Rect;
+    use tracedraw_core::live::MergeMode;
+    use tracedraw_core::{Color, Command, Fill};
+
+    /// #3565: a picture (PNG or JPEG) over a red square takes the
+    /// Properties docker's uniform transparency and its merge mode.
+    #[test]
+    fn a_picture_takes_transparency_and_merge_mode() {
+        let mut app = App::headless();
+        let r = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .unwrap();
+        let red = Fill::Solid(Color::rgb8(255, 0, 0));
+        app.run(Command::SetFill {
+            shapes: vec![r],
+            fill: red,
+        });
+        let dir = std::env::temp_dir().join(format!("td-3565-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in ["png", "jpg"] {
+            let path = dir.join(format!("blue.{ext}"));
+            image::RgbImage::from_pixel(100, 100, image::Rgb([0, 0, 255]))
+                .save(&path)
+                .unwrap();
+            app.import_bitmap(&path);
+            let id = app.selection[0];
+            let b = app.doc().find_shape(id).unwrap().bounds();
+            let middle = |app: &App| {
+                let page = app.doc().pages[0].id;
+                let img = tracedraw_render::render_page_image(app.doc(), page, 25.4).unwrap();
+                let y = img.height() as f64 - b.center().y;
+                let c = img
+                    .pixel(b.center().x as u32, y as u32)
+                    .unwrap()
+                    .demultiply();
+                (c.red(), c.blue())
+            };
+            assert!(middle(&app).0 < 5, "{ext}: the picture hides the red");
+            let mut set = TransparencySettings::default();
+            set.set_kind(0);
+            app.patch_transparency(&set, &[F::Kind]);
+            let (r, b2) = middle(&app);
+            assert!(
+                (120..=135).contains(&r) && (120..=135).contains(&b2),
+                "{ext}: half"
+            );
+            set.merge = MergeMode::Multiply;
+            app.patch_transparency(&set, &[F::Merge]);
+            let (r, b2) = middle(&app);
+            assert!(
+                (120..=135).contains(&r) && b2 < 5,
+                "{ext}: blue times red is black"
+            );
+            app.run(Command::DeleteShapes { shapes: vec![id] });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+    use tracedraw_core::geometry::Rect;
+    use tracedraw_core::Color;
+
+    /// A merge mode picked on the bar mixes the object with what is
+    /// beneath (#3581): picked on an object with no transparency it
+    /// applies at once, and picked before the kind it is kept when the
+    /// kind is chosen.
+    #[test]
+    fn a_merge_mode_picked_first_or_alone_mixes_the_object() {
+        let mut app = App::headless();
+        let rect = |app: &mut App, r: Rect, c: Color| {
+            let id = app
+                .new_shape(ShapeKind::Rect {
+                    rect: r,
+                    radius: 0.0,
+                    corners: None,
+                })
+                .unwrap();
+            app.run(Command::SetFill {
+                shapes: vec![id],
+                fill: Fill::Solid(c),
+            });
+            app.run(Command::SetStroke {
+                shapes: vec![id],
+                stroke: None,
+            });
+            id
+        };
+        rect(
+            &mut app,
+            Rect::new(10.0, 10.0, 60.0, 60.0),
+            Color::rgb8(40, 120, 220),
+        );
+        let top = rect(
+            &mut app,
+            Rect::new(20.0, 20.0, 50.0, 50.0),
+            Color::rgb8(240, 200, 40),
+        );
+        let page = app.page;
+        let middle = |app: &App| {
+            let pm = tracedraw_render::render_page_image(app.doc(), page, 25.4).unwrap();
+            let at = |y| pm.pixel(35, y).unwrap().demultiply();
+            let p = if at(35).red() == 255 && at(35).blue() == 255 {
+                at(pm.height() - 35)
+            } else {
+                at(35)
+            };
+            (p.red(), p.green(), p.blue())
+        };
+        assert_eq!(middle(&app), (240, 200, 40));
+        app.select(vec![top]);
+        // Multiply alone: the object multiplies with the blue beneath.
+        let mut set = app.transparency_default.clone();
+        set.merge = MergeMode::Multiply;
+        app.patch_transparency(&set, &[TransparencyField::Merge]);
+        let (r, g, b) = middle(&app);
+        assert!(
+            r < 60 && (88..=100).contains(&g) && b < 50,
+            "{:?}",
+            (r, g, b)
+        );
+        let t = ShapeTransparency::of(app.doc().find_shape(top).unwrap());
+        assert_eq!((t.kind, t.amount, t.merge), (1, 0.0, MergeMode::Multiply));
+        // Normal again: the object as it was.
+        set.merge = MergeMode::Normal;
+        app.patch_transparency(&set, &[TransparencyField::Merge]);
+        assert_eq!(middle(&app), (240, 200, 40));
+        // Picked before the kind: an object with none takes it with the
+        // kind.
+        let other = rect(&mut app, Rect::new(70.0, 10.0, 90.0, 30.0), Color::WHITE);
+        app.select(vec![other]);
+        set.merge = MergeMode::Difference;
+        set.kind = 1;
+        app.patch_transparency(&set, &[TransparencyField::Kind]);
+        let t = ShapeTransparency::of(app.doc().find_shape(other).unwrap());
+        assert_eq!((t.kind, t.merge), (2, MergeMode::Difference));
     }
 }

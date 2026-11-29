@@ -92,6 +92,28 @@ later, and removing the last one gives the original back.
   through the settings states made in the dialog (a slider's drag is
   one step on release, a list, a box, a colour, Reset), and the history
   starts afresh when the dialog opens.
+- Settings only (#2799): a box under Preview. Ticked, every effect
+  dialog opens as a small window (380 x 600 points at first, 320 x 380
+  at least, sized by the user) with the settings alone and no Before and
+  After panes; the effect is seen on the drawing itself (ticking the box
+  ticks Preview). The choice is kept between sessions
+  (`fx_settings_only` in the settings). While any effect dialog is open
+  the wheel over the drawing outside it zooms the drawing, so the result
+  can be looked at closely. Eyedroppers that pick from the panes have
+  nothing to pick from in this window.
+- Show Original (#1129): a button beside Settings only, enabled with
+  Preview. While it is held down the drawing shows the objects without
+  the effect; let go, the preview made before comes back at once, not
+  made again (the last preview's steps are kept until the dialog
+  closes).
+- Presets (#1129): a list above Preview with the presets saved for this
+  effect; choosing one puts its settings in the dialog (the list shows
+  the preset whose settings the dialog holds, "(none)" otherwise). A
+  name box and Save keep the dialog's settings as a preset of the effect
+  (a blank name gets "Preset n", the first n free; the same name
+  replaces that preset's settings), and the cross deletes the preset
+  shown. Presets are kept in the settings (`fx_presets`, at most 300),
+  for every drawing.
 - Editing an effect from the FX section previews from what the effects
   before it made, and the after view also runs the visible effects after
   it; OK changes that effect in place ("Edit Effect").
@@ -119,6 +141,20 @@ later, and removing the last one gives the original back.
   blue to the full range clipping 0.5 % at either end, Display all
   channels draws the other curves thin behind, and Load... and Save keep
   every channel's curve in a JSON file of the settings.
+
+## Blur on the property bar
+
+- Gaussian Blur's dialog opens as the compact settings window (its one
+  value, Reset, presets, OK and Cancel; 360 x 330 at first, at least
+  300 x 260), the blur shown live on the drawing, with no preview panes
+  covering it (#4091, `ui::effect_dialog::compact_effect`).
+- With one object selected that has a Gaussian Blur among its effects,
+  the Pick tool's property bar shows Blur, its radius (0.1 to 250 px, a
+  logarithmic slider). The effect changes when the slider is let go or a
+  value is typed (not at every step of the drag, so a large radius does
+  not make the drag lag), one undo step ("Edit Effect"); the first
+  Gaussian Blur of the list is the one changed (`blur_bar.rs`,
+  `blur_bar::tests::the_bar_changes_the_blur_radius`).
 
 ## Image Adjustments
 
@@ -242,6 +278,7 @@ transparent areas.
 | Deinterlace | Remove: **Even lines**, Odd lines; Replace with: Duplication, **Interpolation** | Even or odd rows are replaced by the row above (Duplication) or the average of the rows above and below (Interpolation). |
 | Invert Colors | none | `255 - v` per channel. |
 | Posterize | Level 4 (2 to 32) | Each channel rounded to Level evenly spaced values. |
+| Broadcast Safe Colors | TV standard: **NTSC**, PAL | Luma limited to 16..235 and chroma (YIQ or YUV) reduced so that luma plus or minus chroma stays inside the signal range. |
 
 ### Correction
 
@@ -278,6 +315,23 @@ transparent areas.
 | Watercolor | Brush size 3 (1 to 10); Granulation 50 (1 to 100); Water 50 (1 to 100); Bleed 50 (1 to 100); Brightness 50 (0 to 100) | Colours washed by a median of Brush size and a blur (Bleed), lightened by Water with darker rims, Granulation noise and Brightness. |
 | Felt Marker | Variation: **Default**, Order, Random; Size 5 (1 to 20); Color variation 20 (0 to 100) | Rectangular marker strokes of Size that multiply where they overlap; Variation sets their angle (fixed, level or random) and Color variation jitters their colours. |
 | Paper Grain | Paint: **Color**, Black and white; Brush pressure 50 (1 to 100) | The image on paper with a wavy grain, stronger with Brush pressure, in colour or black and white. |
+| Paper Layers | Levels 4 (2 to 8); Smoothness 4 (0 to 10); Detail 5 (1 to 10) | The image softened by Smoothness and flattened by a median (smaller with more Detail), each channel then cut into Levels steps: flat shapes of a few colours, like layers of cut paper. |
+| Bristle Paint | Brush size 2 (1 to 10); Detail 8 (0 to 10); Texture 50 (0 to 100); Seed 1 | A median of Brush size flattens the colours (cut into more steps with more Detail); noise stretched along the stroke lightens and darkens it like the bristles of a dry brush, stronger with Texture. |
+| Mural | Brush size 2 (1 to 10); Detail 8 (0 to 10); Texture 50 (0 to 100); Seed 1 | Short thick strokes: a blur and median of Brush size, more contrast, the edges taken toward the darkest nearby colour (less with more Detail) and blotchy wall texture (Texture). |
+| Luminous Wash | Radius 5 (0 to 24); Brightness 15 (0 to 50); Light color (#2BC8FF) | The picture dimmed and the light colour screened over it where it is bright, the glow spread by Radius and stronger with Brightness. |
+| Inked Poster | Edge 2 (0 to 10); Intensity 1 (0 to 10); Levels 3 (2 to 8) | Each channel cut into Levels steps and the edges inked black, thicker with Edge, more of them with Intensity. |
+| Diagonal Smear | Length 4 (0 to 10); Highlights 0 (0 to 20); Intensity 10 (0 to 10) | The dark areas smeared along a 45° diagonal over 2 x Length + 1 pixels (Intensity how much); Highlights lifts the light areas. |
+| Blotted Color | Brush size 2 (0 to 10); Contrast 12 (0 to 25); Smoothness 5 (1 to 15); Seed 1 | Blots of about Brush size, their edges softened by Smoothness, lighten and darken the (median-flattened) colours by Contrast, as if dabbed on. |
+| Primed Canvas | Brush size 6 (0 to 40); Density 16 (0 to 40); Relief 4 (0 to 50); Angle 135° | A muted underlayer (blurred by Brush size, less saturated) shows through the paint as Density falls; the whole lit as a woven canvas from Angle, raised by Relief. |
+| Chalked Edges | Width 2 (1 to 14); Brightness 38 (0 to 50); Smoothness 5 (1 to 15) | The image softened by Smoothness with its edges (widened by Width) drawn over it: whitened like chalk when Brightness is above 25, darkened like ink below it. |
+| Diagonal Hatching | Midpoint 50 (0 to 100); Length 15 (3 to 50); Contrast 3 (0 to 10) | Areas lighter than Midpoint are stroked along 45°, darker ones along -45°, each stroke Length pixels; Contrast sharpens the result. |
+| Pencil Weave | Length 9 (3 to 50); Contrast 6 (0 to 20); Intensity 1 (1 to 3); Seed 1 | Pencil strokes of Length along 45° darken the picture where it is dark, a second set along -45° joins in the darkest areas, more with Intensity; Contrast raises the contrast underneath. |
+| Light and Shadow Strokes | Midpoint 5 (0 to 10); Highlights 2 (0 to 10); Shadows 6 (0 to 10) | Above Midpoint the picture is stroked with long light strokes along -45° (lighter with Highlights); below it with short dark strokes along 45° (darker with Shadows). |
+| Spray Streaks | Length 12 (0 to 20); Radius 7 (0 to 25); Angle 45°; Seed 1 | Each pixel takes the colour from a random point within Radius, then everything is streaked over Length pixels along Angle. |
+| Ink Wash | Brush size 10 (3 to 15); Pressure 2 (0 to 15); Contrast 16 (0 to 40); Paper color (#F4EFE2) | The darkness, softened by Brush size and steepened by Contrast, laid as black ink on the paper colour; Pressure lets the ink bleed outward; faint paper fibres show through. |
+| Copier Toner | Detail 7 (1 to 24); Intensity 8 (1 to 50) | Black toner where a pixel is darker than its surroundings (over Detail pixels, more with Intensity) and in the darkest areas, white elsewhere. |
+| Rubber Print | Threshold 50 (0 to 100); Smoothness 5 (1 to 50); Dark color (#000000); Paper color (#FFFFFF); Seed 1 | The brightness, smoothed by Smoothness, split at Threshold into the dark colour and the paper colour, with specks where the block took no ink. |
+| Wet Fiber Paper | Length 8 (3 to 50); Brightness 60 (0 to 100); Contrast 80 (0 to 100); Seed 1 | Each colour runs Length pixels along the direction of the fibres there (a smooth random field), over visible paper fibres; Brightness and Contrast adjust the result. |
 
 ### Blur
 
@@ -300,8 +354,10 @@ transparent areas.
 |---|---|---|
 | Colorize | Hue 30 (0 to 360); Saturation 50 (0 to 100) | Every pixel takes the hue and saturation, keeping its luminance as the lightness. |
 | Diffuse | Level 20 (1 to 100) | Pixels swapped with neighbours up to `1 + 4 level / 100` pixels away, then softened. |
+| Lens Correction | Distortion 0 (-100 to 100); Fringe 0 (-100 to 100); Corner light 0 (-100 to 100); Scale 100 (50 to 150) | Each pixel samples the picture at `c + v (1 + k r^2) / s` from the centre `c` (`r` the distance over half the diagonal, `k` Distortion / 200, `s` Scale / 100); red samples `1 + Fringe / 10000` farther and blue as much nearer; colours times `1 + Corner light / 100 r^2`. |
 | Photo Filter | Filter color (#EC8A00); Density 25 (1 to 100); Preserve luminosity (on) | `c (1 - d) + 2 c f d` per channel for filter colour `f` and density `d`; Preserve luminosity scales back to the old luminance. |
 | Sepia Toning | Level 50 (0 to 100) | The gray `L` moves toward `(1.07 L + 20 t, 0.87 L + 8 t, 0.6 L)` by Level `t`. |
+| Tilt Shift | Focus position 50 (0 to 100); Focus width 20 (0 to 100); Blur 8 (1 to 50); Angle 0 (0 to 180) | A band across the picture (horizontal at 0 degrees) centred at Focus position, a share of the way across it, Focus width wide, stays sharp; outside it the Gaussian blur of Blur sigma is mixed in, smoothstep over 15 % of the way across. |
 | Vintage Photo | Era: 1839 (daguerreotype), **1876 (albumen print)**, 1925 (sepia), 1945 (black and white), 1955 (cross-process), 1960 (faded print), 1965 (warm color); Intensity 70 (0 to 100) | Each era has its tint, contrast, fading, grain and vignette (1839 the strongest grain and vignette, the 1960s warm and faded), mixed in by Intensity. |
 
 ### Color Transform
@@ -312,6 +368,9 @@ transparent areas.
 | Halftone | Max. dot radius 4 (2 to 20); Cyan angle 105°; Magenta angle 75°; Yellow angle 90°; Black angle 45° | Cyan, magenta, yellow and black screens of round dots in cells of twice Max. dot radius at their angles, printed over one another; a dot's area follows its ink. |
 | Psychedelic | Level 128 (0 to 255) | Each channel shifted by Level (times 1, 2 and 3 for red, green and blue) and folded back. |
 | Solarize | Level 128 (0 to 255) | Levels at or above `255 - Level` are inverted. |
+| Riso Print | Inks: **pink and blue**, orange and teal, red and black, yellow and purple, custom (First ink #FF48B0, Second ink #0078BF); Size 6 (2 to 40); Angle 15°; Distance 3 (0 to 40); Grain 40 (0 to 100); Paper color #F5F0E4; Seed 1 | The picture is split into two inks by a least-squares fit of each pixel's optical density to the inks' densities, so each colour goes to the ink that makes it best; each ink is a screen of round dots (cells of Size pixels, the first at Angle, the second 30° from it) whose area follows its coverage, the second moved by Distance (out of register); Grain lays the ink unevenly (soft blotches, speckles of missing ink) and shows paper fibres; inks multiply over the paper. |
+| Newsprint | Inks: **black**, four colors; Size 5 (2 to 40); Angle 45°; Dot gain 30 (0 to 100); Distance 1 (0 to 20, four colours only); Grain 35 (0 to 100); Paper color #E8E2D2; Seed 1 | Black: the darkness as one screen of round dots at Angle. Four colors: cyan, magenta, yellow and black (black generation from the darkest channel) at Angle - 30°, Angle + 30°, Angle - 45° and Angle, cyan and magenta moved apart by Distance. Dot gain swells the middle tones as ink spreads; Grain shows paper fibres and blotchy ink; inks multiply over the paper. |
+| Grit Screen | Screen: **Fine dots**, Coarse dots, Grain, Short lines, Long lines, Strokes; Seed 1 | Each channel set to full or none by comparing it with a random screen (dots, grain, horizontal lines or diagonal strokes), so the tones become a pattern of pure colours. |
 
 ### Contour
 
@@ -320,6 +379,7 @@ transparent areas.
 | Edge Detect | Background: **White**, Black, Other; Other color (#808080); Sensitivity 5 (1 to 10) | Sobel edges of the brightness times Sensitivity / 5: dark lines on white or the other colour, light lines on black. |
 | Find Edges | Edge type: **Soft**, Solid; Level 50 (0 to 100) | Sobel edges in the pixels' own colours on white; Solid cuts them at 0.3. |
 | Trace Contour | Level 128 (0 to 255); Edge type: **Lower**, Upper | Pixels on the border of the area below (Lower) or above (Upper) Level keep their colour; everything else turns white. |
+| Neon Outline | Width 2 (1 to 14); Brightness 6 (0 to 20); Smoothness 5 (1 to 15) | The colour edges of the image (softened by Smoothness, widened by Width) glow on black, brighter with Brightness. |
 
 ### Creative
 
@@ -389,6 +449,11 @@ transparent areas.
 | Plastic | Highlight 50 (1 to 100); Depth 20 (1 to 100); Smoothness 50 (1 to 100); Light direction 135°; Light color (#FFFFFF) | The image blurred by Smoothness and lit as a glossy surface, with highlights in the light colour. |
 | Relief Sculpture | Detail 50 (1 to 100); Depth 50 (1 to 100); Smoothness 50 (1 to 100); Light direction 135°; Surface color (#C8C0B0) | The image's relief in the surface colour, lit from Light direction; Detail, Depth, Smoothness. |
 | Stone | Detail 50 (1 to 100); Density 50 (1 to 100); Light direction 135° | A fractal stone texture (Detail, Density) lit from Light direction over the image. |
+| Embossed Paper | Threshold 50 (0 to 100); Grain 10 (0 to 20); Relief 11 (0 to 25); Paper color (#EDEAE0) | Parts darker than Threshold are pressed up out of the paper colour (slightly darker), the sheet grainy with Grain and lit from the upper left by Relief. |
+| Gypsum Cast | Threshold 40 (0 to 100); Smoothness 2 (1 to 15); Angle 135°; Paper color (#F2F0EA) | Parts darker than Threshold are raised, rounded by Smoothness, and the cast in the paper colour is lit from Angle. |
+| Film Clumping | Density 12 (0 to 50); Black point 40 (0 to 50); White point 5 (0 to 50); Seed 1 | Gray grain that clumps where the picture is dark and opens where it is light, coarser with Density; Black point and White point lift the darkest and lower the lightest tones. |
+| Cracked Surface | Spacing 15 (2 to 100); Depth 6 (0 to 10); Brightness 9 (0 to 10); Seed 1 | Fine cracks between random cells about Spacing pixels across, darker and deeper with Depth, over the picture lit as a raised surface; Brightness sets its lightness. |
+| Quilt Squares | Size 8 (2 to 20); Relief 8 (0 to 25); Seed 1 | Squares of Size pixels, each in the colour at its centre, raised by random amounts with dark seams between them, lit by Relief. |
 
 ### Tone Curve settings
 
@@ -408,6 +473,9 @@ through the master curve, then its channel's curve.
 - Third-party plug-in filters are not supported.
 
 ## Checks
+
+- `fx::preview::tests::show_original_and_the_settings_only_window`
+- `ui::effect_dialog::tests::effect_presets_are_saved_by_effect_and_name`
 
 - Given any effect, when it runs with its defaults, its maximums or its
   minimums, then the image keeps its size and every name, setting and

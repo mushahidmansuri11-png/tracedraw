@@ -28,8 +28,19 @@ curve with a thick outline takes its segment anywhere the outline
 shows, out to its edge and the pick distance beyond (#1935,
 `pick_drag_tests::nodes_and_handles_are_taken_on_their_whole_marker`,
 `pick_drag_tests::a_thick_outline_takes_a_press_on_its_segment_out_to_its_edge`).
-The arrow showing the curve's direction is off by default (Options >
-Nodes and Handles).
+The curve's direction shows on its end nodes (Options > Nodes and
+Handles > Show curve direction, on by default): the first node of every
+part is a triangle pointing the way the curve leaves it, and the last
+node of an open part a triangle pointing the way it arrives, both turned
+along the curve, straight or curved; off, the first node is an upright
+triangle and the last an ordinary node. Small arrow heads in the
+secondary colour beside the end nodes showed it before (#3038, #2578,
+`canvas::tests::the_end_nodes_point_along_the_curve`).
+Options > Nodes and Handles > Colour nodes by type (off by default,
+#3000) outlines each node in a colour for its type besides its shape:
+cusp orange, smooth green, symmetrical purple, each colour set beside
+the box; a chosen node keeps the main colour's fill
+(`canvas::node_look_tests::nodes_are_coloured_by_type_when_asked`).
 
 With several objects selected, the one picked last shows its outline in
 the node colour and the others in the secondary node colour (red by
@@ -92,6 +103,21 @@ dragged the mark stays. Over the handles framing the selected nodes
 tool's: resize arrows, or the turning arrow at the corners and the slant
 arrows at the sides, also while they are dragged.
 
+## Bulge
+
+The property bar's Bulge (after To Curve) bows the segments ending at
+the chosen nodes into arcs on any curve, a rectangle converted to curves,
+a polygon, a freehand or Bezier curve alike, as a live rectangle's Edge
+Bulge bows its sides (#3335). The field sets how much, -100 to 100 %
+(50 at first): 100 % is a quarter circle through the segment's two nodes,
+so a converted square bulged all round is the circle through its
+corners; a negative value bows inward. On a closed curve it bows outward,
+on an open one to the left of the way the curve runs. Straight segments
+and the closing line become curves first; the nodes stay where they are;
+one undo step ("Bulge") for all the chosen segments
+(`nodes::tests::bulged_segments_bow_into_quarter_circles`,
+`shape_tool::bulge_tests::a_converted_rectangle_bulges_like_a_live_one`).
+
 ## Right click
 
 A right click on a node chooses it (unless it is chosen already), on a
@@ -110,7 +136,7 @@ chosen it deletes the selected object, as the Delete key does (#1982).
 | Ctrl+click node | adds it to the node selection, or takes it out |
 | Shift+click node | selects the run of nodes from the last selected one to it, along the subpath (the shorter way round on a closed one); Shift+clicking the run's end again selects the other way round; on another subpath it adds the node |
 | Tab, Shift+Tab | the next or previous node of the curve, wrapping round |
-| Marquee | Rectangular (default) or Freehand, picked in the property bar's Selection mode list; both are drawn as the Pick tool's marquee, selection blue dashes on a white line, so they show on blue artwork too (#1849, `pick_drag_tests::the_node_marquee_is_dashed_blue_on_white`); a freehand marquee selects the nodes inside the loop drawn (even-odd); Alt+drag draws a freehand marquee whatever the mode, also starting over a curve, and Alt+Shift adds its nodes to the chosen ones (#1341, `pick_drag_tests::alt_drag_with_the_shape_tool_is_a_freehand_node_marquee`). A marquee keeps the selected objects, also when it starts over another object (the one behind the curve, or the group holding it), so the curve being edited stays the one edited; only with nothing selected does a drag that starts over an object select it first (#1594, `pick_drag_tests::a_node_marquee_over_another_object_keeps_the_curve_being_edited`) |
+| Marquee | Rectangular (default) or Freehand, picked in the property bar's Selection mode list; both are drawn as the Pick tool's marquee, selection blue dashes on a white line, so they show on blue artwork too (#1849, `pick_drag_tests::the_node_marquee_is_dashed_blue_on_white`); a freehand marquee selects the nodes inside the loop drawn (even-odd); Alt+drag draws a freehand marquee whatever the mode, also starting over a curve, and Alt+Shift adds its nodes to the chosen ones (#1341, `pick_drag_tests::alt_drag_with_the_shape_tool_is_a_freehand_node_marquee`). Any node marquee, rectangular or freehand, with Shift held adds the nodes, rectangle corners and text characters inside to the chosen ones instead of replacing them (#2331, `pick_drag_tests::shift_marquee_adds_character_nodes`). A marquee keeps the selected objects, also when it starts over another object (the one behind the curve, or the group holding it), so the curve being edited stays the one edited; only with nothing selected does a drag that starts over an object select it first (#1594, `pick_drag_tests::a_node_marquee_over_another_object_keeps_the_curve_being_edited`) |
 | Right click during a marquee or freehand marquee | ignored, as with the Pick tool: the marquee goes on with the pointer while the left button is held and chooses the nodes inside when it goes up, whichever button is released first; no node menu opens and nothing of the marquee stays on the canvas (#1848, `pick_drag_tests::a_right_press_during_a_shape_tool_selection_box_opens_no_menu`) |
 | Ctrl+A, Select all nodes button | every node of the selected curves |
 
@@ -127,6 +153,7 @@ chosen it deletes the selected object, as the Delete key does (#1982).
 | Double-click node | delete |
 | Double-click a rectangle, ellipse or polygon | it becomes a curve; pictures, text, groups and clip frames stay as they are |
 | Drag a picture's corner | the picture goes into a clip frame of its rectangle (Crop Bitmap) and the corner moves as a node of that frame; a clip frame's frame shows its nodes and edits like any curve, so a cropped picture can be reshaped further |
+| Drag a picture's edge (away from its corners) | the picture goes into a clip frame of its rectangle as for a corner, and the edge's two corner nodes are chosen and move together, so the picture is cropped from that side and not stretched; Ctrl keeps the move to one axis (#3532, `shape_tool::bitmap_node_tests::an_edge_of_a_picture_drags_to_crop_it`) |
 | Delete, Backspace, Edit > Delete, the node menu's Delete, the toolbar's Delete button | with a segment chosen by a click: deletes that segment, its nodes staying (an open curve splits there or loses its end, a closed one opens there, a curve left with no segment is deleted; one undo step, Delete Segment); otherwise deletes the selected nodes; when a deleted node sat between segments and either side was a curve, one cubic is refitted from the segment before to the segment after (least squares with the old end tangents held, Graphics Gems), so the curve is kept rather than collapsing to the far handles; the first node of a closed curve too, its last and first segments refitted into one (#472, `nodes::tests::deleting_the_start_of_a_closed_curve_keeps_the_shape`); a node between two straight segments leaves a straight join; two or more neighbouring nodes deleted together become one curve between the nodes either side, fitted by least squares to the old segments, so the outline keeps its general shape even when they were all lines: at an end where the run's segment or the kept node's other segment is a curve the old tangent is held (only the handle's length is fitted, so a smooth node stays smooth), and between lines the handle is free in both directions; a closed curve left with one node is that node alone; the whole deletion is one pass over the curve, however many nodes go (#675, `nodes::tests::neighbouring_line_nodes_deleted_together_become_a_curve`, `a_run_between_curves_keeps_the_kept_nodes_smooth`, `a_run_holds_the_tangent_where_a_curve_meets_it`, `lone_nodes_go_as_delete_node_takes_them`, `deleting_many_nodes_of_a_long_curve_is_one_pass`, `pick_drag_tests::deleting_two_neighbouring_line_nodes_leaves_a_curve`). Every route takes the chosen nodes and never the object they belong to: Edit > Delete removed the whole object while nodes were chosen (#1982, `pick_drag_tests::the_delete_key_with_a_chosen_node_takes_the_node_not_the_object`, `edit_delete_with_a_chosen_node_takes_the_node_not_the_object`, `the_node_menus_delete_with_a_chosen_node_takes_the_node_not_the_object`). With no node chosen, each of them deletes the selected object, one undo step bringing it back (`delete_with_the_shape_tool_and_no_node_chosen_removes_the_object`) |
 | + / - | with nodes chosen: a node in the middle of each segment ending at them (for the start node of a closed curve, its closing segment), the chosen nodes staying chosen together with the new ones, so each press halves those segments again (a square with every node chosen: 4, 8, 16 nodes; #1326, `node_edit::tests::add_nodes_again_keeps_doubling`) / delete them (without chosen nodes they zoom) |
 | C, S, Y (with nodes chosen) | C makes them cusp, S smooth and Y symmetrical, each key one type whatever the nodes were (C used to turn a cusp node smooth and S to make nodes symmetrical, so neither gave the type it stands for, #2210, `pick_drag_tests::node_keys_in_the_shape_tool`); while nodes are chosen these letters do not align objects or pick tools. The type chosen is kept with the curve (saved in `.tdraw`), so a cusp node may keep aligned handles and its handles still move apart; nodes never given a type read as their handles do (aligned: smooth; aligned and of equal length: symmetrical), and a curve that gains or loses nodes goes back to that |
@@ -134,7 +161,7 @@ chosen it deletes the selected object, as the Delete key does (#1982).
 | Home, End (with nodes chosen) | the first or last node of the curve |
 | Arrow keys (with nodes chosen) | move the chosen nodes by the nudge distance (Shift: super nudge, Ctrl: micro nudge), one undo step per press |
 | To Line, To Curve (property bar, node menu) | the segment ending at each chosen node becomes a straight line or a curve with its handles at thirds; for the start node of a closed curve that is its closing segment, the last one back onto the start or the closing line the close itself draws, which becomes a curve of its own before the close (#1618, `nodes::tests::to_curve_and_to_line_take_the_closing_segment_through_the_start_node`, `shape_tool::bitmap_node_tests::to_curve_takes_the_closing_segment_through_the_start_node`) |
-| Break (property bar) | split the subpath at the node; at the start node of a closed curve (or its chosen closing segment) the curve opens there, a closing line the close drew staying as a line (#1618, `nodes::tests::breaking_at_the_start_of_a_closed_subpath_opens_it_there`) |
+| Break (property bar) | split the subpath at the node; a closed curve opens there instead, as one open curve that starts and ends at the node, its other nodes (its first node too) staying joined and a closing line the close drew staying as a line; with several nodes of a closed curve chosen it opens at one and splits at the others (#1618, #2314, `nodes::tests::breaking_at_the_start_of_a_closed_subpath_opens_it_there`, `nodes::tests::breaking_a_closed_curve_at_a_middle_node_opens_it_there`, `nodes::tests::breaking_a_closed_curve_at_two_nodes_gives_two_pieces`) |
 | Join (property bar) | join two selected end nodes of one curve into one node halfway between them, their handles moving along and no segment added: the two ends of one open subpath close it there, ends of two subpaths make one subpath; one undo step (Join Nodes). End nodes of two objects are not joined: the status bar says to combine them first (Object > Combine, Ctrl+L), after which they are two subpaths of one curve (#1007, `pick_drag_tests::join_takes_end_nodes_of_one_object_only`) |
 | Drop an end node on another | dragging one end node and letting go within the pick distance of another end node of the same curve joins the two as Join does; on an end node of another object it only snaps there (#1007) |
 | Extend Curve to Close | two selected end nodes are joined by a straight segment: the ends of one subpath close it, ends of two subpaths make one |
@@ -217,7 +244,9 @@ round their corners with their own handles either way.
   (`r = d / (1 / sin(theta / 2) - 1)` for a corner of angle `theta`), at
   most the largest radius every rounded corner still fits (a side two
   rounded corners share is split between them). Dragging back takes the
-  rounding back off. The status bar shows the radius. With a curved
+  rounding back off. The status bar shows the radius, and so does a
+  small dark tag beside the pointer while it drags ("Radius: 3.00 mm",
+  "Distance" for a scallop or chamfer), where the eye is (#1147). With a curved
   side the arc is the circle of that radius tangent to both sides (see
   `corners-and-joins.md`), so its middle lies nearer the corner or
   further than the pointer, and the largest radius is the largest
@@ -275,7 +304,25 @@ round their corners with their own handles either way.
   nodes' corners when it is one of them, or with Shift every corner of
   the curve (sharp or rounded) takes the new radius (a rounded corner is
   chosen by any node of its arc). Dragging back past the corner makes it sharp. Scallops
-  and chamfers are not found again.
+  and chamfers are found again only right after they were cut (below).
+- Rounded corners follow node edits (#3265): Options > Nodes and
+  Handles > Rounded corners follow node edits (on at first, under the
+  rings option, which it needs). Moving nodes (a drag, the arrow keys,
+  the node transform handles) or bending a segment of a curve with
+  rounded corners makes the edit on the curve with those corners taken
+  back to their sharp corners, then rounds each of them again with the
+  radius it had, so a rounded corner beside a moved node or a bent side
+  stays a circular arc tangent to its sides where they now run, and
+  keeps its widget. A rounded corner whose arc nodes are all among the
+  moved ones moves as its sharp corner; one with only some of its arc
+  nodes moved, or whose own arc is bent, is left as curve, as before. A
+  corner whose sides no longer take its radius gets the largest radius
+  they take; one whose sides come into line stays sharp. Looked for on
+  curves of up to 4000 elements. Off, the arc stays as it was drawn and
+  loses its widget once its sides move, as before
+  (`tracedraw_core` `corner_cut::tests::rounded_corners_stay_round_when_nodes_move`,
+  `corner_cut::tests::rounded_corners_stay_round_when_a_side_bends`,
+  `pick_drag_tests::rounded_corners_stay_round_when_a_node_beside_them_moves`).
 - On a stretched or skewed curve corners round on the page, so a new
   rounding is round, also on a curve stretched after other corners were
   rounded. A corner rounded before the stretch keeps its stretched arc
@@ -306,9 +353,19 @@ round their corners with their own handles either way.
   the Corners docker does (`corner_cut::cut_corners`), the value being
   the distance along each side; a distance some corner cannot take is
   cut down by tenths until every one of them takes it. One undo step
-  ("Scallop", "Chamfer"); a cut corner is no longer a corner of its
-  own, so it leaves the chosen corners and shows no ring. Clear
-  Rounding takes back round corners only.
+  ("Scallop", "Chamfer"). The curve as it was before the cut is kept
+  while the curve stays as the cut made it (#2336,
+  `corner_widgets::tests::scalloped_and_chamfered_corners_stay_editable`):
+  the field then shows the distance, a new distance (typed or scrolled)
+  or the other kind cuts that curve again at the same corners, so the
+  nodes of one cut stay (before, each try cut the cuts and a rectangle
+  grew to 120 and more nodes), 0 or Clear Rounding gives that curve
+  back, and each corner cut keeps one ring in the middle of its cut
+  (the corners the cut made have none). Dragging a ring makes the
+  bar's kind of corner: round, or scalloped or chamfered with the cut's
+  middle under the pointer, cut down as the field cuts it. Any other
+  change of the curve ends this: its cut corners are then corners like
+  any other.
 - Checked by `pick_drag_tests::corner_widgets_round_every_corner_or_the_chosen_ones`,
   `pick_drag_tests::corner_widgets_follow_their_preference_off_by_default`,
   `pick_drag_tests::rounded_corners_keep_their_widgets_and_round_again`,
@@ -326,6 +383,8 @@ round their corners with their own handles either way.
 | Click a corner node; Shift+click or Ctrl+click; marquee or freehand marquee over corner nodes | chooses that corner alone; adds the corner to the chosen ones or takes it out; chooses the corners with a node inside (on every selected rectangle). Chosen corners' nodes are filled (#671) |
 | Drag a chosen corner node | the chosen corners only, all by the same amount, so two or three corners round together and the others keep theirs (#671) |
 | Drag an ellipse node | pie when the pointer is inside the ellipse, arc outside; a whole ellipse's node starts at the top and the way it turns picks which end it becomes; with Ctrl held (at the press or later) the angle goes in steps of the constrain angle (15 degrees at first; a whole ellipse's node counts its turn from the top) (#1340). An arc is an open curve: with the document's Fill open curves off it draws no fill on screen, in SVG and PDF, and is picked on its outline only; a pie keeps its fill (a live test of 0.41, `kind_nodes::tests::an_ellipse_made_an_arc_draws_no_fill_unless_open_curves_are_filled`) |
+| Double-click an edge of a polygon or star | it becomes a curve and a node goes in at the spot, so no Convert to Curves is needed first (#2451, `pick_drag_tests::double_click_on_a_polygon_edge_adds_a_node`) |
+| Drag an edge of a polygon or star | every side bends alike, so the shape keeps its symmetry and stays a polygon or star (its nodes, sharpness and turn still edit as before): the side grabbed bows out or in with the pointer, its middle following it across, and the others take the same curve (the bend, `ShapeKind::Polygon::bend`, is a part of each side's length, up to 2 either way; near straight it snaps straight again). Changing the points or the sharpness on the property bar or dragging the nodes keeps the bend. One undo step "Bend Sides" a drag; a plain click changes nothing. It used to turn the shape into a curve and bend the one edge only, which the reporter asked to follow on every side; a complex star still does that. Convert to Curves first for sides of their own (#2451, `pick_drag_tests::dragging_a_polygon_edge_bends_it`, `geometry::tests::bent_polygon_sides_all_take_the_same_curve`) |
 | Drag a polygon node | its mirrored nodes follow: a vertex moves every vertex in or out (the points between them stay, and keep their turn); a point between two vertices moves all of those: in or out sharpens the star, and through the centre it comes out on the far side, an inverted star (negative sharpness, down to -0.99; dragged back through the centre it is a plain star again). The pointer's turn is read on the near or the far side of the centre, whichever is nearer the turn the points had at the press, so a drag straight through inverts the star rather than turning its points half a turn; with Ctrl the side is the one the pointer is on along the kept turn. It used to stop short of the centre, sharpness held to 0.001..0.999 (#1331, `kind_nodes::tests::inner_nodes_cross_the_centre_into_an_inverted_star`). Around the centre turns them (a twisted star; within 1 degree of straight it stays untwisted; Ctrl keeps the turn they have, held at the press or later; it was read at the press for rectangle corners only, so it did nothing on a star, #1331) |
 
 Rectangles, ellipses and polygons show these nodes and the property bar

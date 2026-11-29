@@ -14,12 +14,12 @@ kept in every mode.
 
 | Item | Result |
 |---|---|
-| Black and White (1-bit)... | dialog below |
-| Grayscale (8-bit) | luminance `0.299 R + 0.587 G + 0.114 B` |
+| Black and White (1-bit)... | dialog below; the result is stored as a 1-bit grey PNG (a grey PNG with alpha marked by a `tEXt` chunk "TraceDraw color mode" = "BlackWhite" when some pixels are see-through), so the status line names it Black and White (1-bit) and the item is ticked while every selected bitmap is; it is no longer CMYK nor keeps ink channels. Up to 0.47 the result stayed an RGB picture. A see-through bitmap goes onto white first, so it is a true 1-bit bitmap (a 1-bit file holds no transparency; it was stored as grayscale, #3539, `bitmap_file::tests::image_modes_of_see_through_and_lab_pictures_stay_in_their_mode`). Drawn larger than its pixels it keeps their hard edges, black or white, with no grey rims; a PDF takes it as one grey channel, so it prints with black ink only (#2922, `ops2::tests::image_mode_black_and_white_stores_a_one_bit_bitmap`, `bitmap_fx::tests::black_and_white_bitmaps_are_one_bit_pngs`). Convert to Bitmap in Black and White stores the same kind of bitmap |
+| Grayscale (8-bit) | luminance `0.299 R + 0.587 G + 0.114 B`, stored as an 8-bit grayscale PNG (with alpha when the bitmap has transparency); the bitmap is no longer CMYK nor keeps ink channels, so the status line names it Grayscale. Ticked while every selected bitmap is grayscale (#2330, `ops2::tests::image_mode_grayscale_converts_the_bitmap`) |
 | Duotone (8-bit)... | dialog below |
-| Indexed (8-bit)... | dialog below |
-| RGB Color (24-bit) | the bitmap's colour mode becomes RGB (`Shape::cmyk_bitmap` off); pixels unchanged. Ticked while every selected bitmap is RGB |
-| Lab Color (24-bit) | each pixel through CIE Lab (D65) and back, unchanged within one level |
+| Indexed (8-bit)... | dialog below; the result is stored as an indexed PNG (a palette of up to 256 colours with their opacity), so the status line names it Indexed and the item is ticked while every selected bitmap is indexed; a bitmap with more than 256 colours and opacities (the soft edge of a see-through one) has its see-through pixels made clear or opaque at half, and more than 255 colours left are taken to a palette of 255, so it is still an indexed bitmap; it stayed RGB before (#3539). It is no longer CMYK nor keeps ink channels (#2607, `ops2::tests::image_mode_lab_and_indexed_convert_the_bitmap`) |
+| RGB Color (24-bit) | the bitmap's colour mode becomes RGB (`Shape::cmyk_bitmap` off); pixels unchanged, a grayscale bitmap stored with three channels again. Ticked while every selected bitmap is RGB (neither CMYK nor grayscale) |
+| Lab Color (24-bit) | each pixel through CIE Lab (D65) and back, unchanged within one level; the bitmap's colour mode becomes Lab, marked in its PNG (a `tEXt` chunk "TraceDraw color mode" = "Lab"), so the status line names it Lab and the item is ticked while every selected bitmap is Lab; no longer CMYK nor keeping ink channels. RGB Color stores it unmarked again (#2605). Edit Bitmap and Save Bitmap As write it as a CIE Lab TIFF (8 bits a channel, with alpha when see-through), which PNG cannot hold; a Lab TIFF read back or imported is a Lab bitmap (#3539) |
 | CMYK Color (32-bit) | the colour mode becomes CMYK and the pixels show as the inks print them (through the colour management profiles and back), as Tools > Convert Colors does (#1254, `colour-management.md`). Ticked while every selected bitmap is CMYK |
 
 ## Black and White (1-bit)
@@ -31,8 +31,17 @@ Conversion methods:
 - Ordered: an 8 x 8 Bayer matrix.
 - Halftone (default): a screen of Round, Line or Square dots at Angle
   (default 45°) and Lines per inch (default 60) at the bitmap's
-  resolution; the threshold field of round dots is
-  `(cos u + cos v) / 4 + 0.5` in the screen's rotated cell coordinates.
+  resolution. Each pixel's place in its cell of the turned screen (u, v
+  from -1 to 1) gives a spot value: round dots `1 - (u² + v²) / 2` while
+  `|u| + |v| <= 1`, else `((1 - |u|)² + (1 - |v|)²) / 2` (circles that
+  touch as squares at half tone and leave round white holes beyond it);
+  square dots `1 - max(|u|, |v|)`; lines `1 - |v|`. The pixel is black
+  while the share of the cell with a higher spot value is below the
+  tone's darkness, so every grey covers its share of the paper (20 %
+  black is a fifth of it in dots). Up to 0.47 the threshold field was
+  `(cos u + cos v) / 4 + 0.5`, whose coverage did not follow the tone (60
+  % came out as a checkerboard) and whose dots were notched squares
+  (#2922, `bitmap_modes::tests::halftone_dots_cover_as_much_as_the_tone_is_dark`).
 - Cardinality-Distribution: a fixed per-pixel random threshold (a
   textured look).
 - Jarvis, Stucki, Floyd-Steinberg: error diffusion with those kernels
@@ -74,8 +83,7 @@ before the conversion, so higher is lighter.
 - Nearest colours are looked up through a 32 x 32 x 32 cache.
 
 Not yet: an Overprint tab, range sensitivity and saved
-conversion presets; the current mode of a bitmap is not tracked, so it
-is not greyed out in the menu.
+conversion presets.
 
 ## Convert to Bitmap
 
@@ -86,13 +94,21 @@ selection into one bitmap in one undo step:
   (36 to 2400, default 300).
 - Color mode: Black and White (1-bit), Grayscale (8-bit), Indexed
   (8-bit), RGB Color (24-bit, default), CMYK Color (32-bit). The result
-  is a bitmap in that colour mode, which the status line shows (#1777):
+  is a bitmap in that colour mode, which the status line shows (#1777;
+  Indexed an indexed PNG, #2607, also with a transparent background, whose soft edges are made clear or opaque, #3504):
   Grayscale stores the luminance `0.299 R + 0.587 G + 0.114 B` as an
   8-bit grayscale PNG (with an alpha channel when the background is
   transparent), and a bitmap whose PNG is grayscale is in the Grayscale
-  mode; CMYK marks the bitmap CMYK (`Shape::cmyk_bitmap`) and takes its
-  pixels through the colour management profiles and back, so it shows as
-  the inks print it, as Image > Mode > CMYK Color does (#1254). Black and
+  mode; CMYK marks the bitmap CMYK (`Shape::cmyk_bitmap`) and keeps the
+  inks the objects print with (`Shape::picture_inks`, each process plate
+  drawn as the coverage of its ink, edge pixels taken to their full
+  opacity), and its pixels are the colours of those inks, so it shows as
+  the inks print it (#1254) and a colour given in CMYK keeps its values
+  and its look: the Color Eyedropper reads C0 M100 Y100 K0 back from a
+  red of C0 M100 Y100 K0, not the C2 M99 Y96 of the screen pixels
+  converted back. Past 65536 different inks the pixels go through the
+  colour management profiles and back instead (#2381,
+  `ops2::tests::convert_to_cmyk_bitmap_keeps_the_cmyk_values`). Black and
   white uses a 50 % threshold, or Floyd-Steinberg when Dithered; Indexed
   an optimized 256-colour palette, dithered by Floyd-Steinberg or not;
   both stay RGB pictures. A `.cdr` save still writes every picture's
@@ -104,6 +120,16 @@ selection into one bitmap in one undo step:
 - Anti-aliasing (on): smooth edges; off renders hard pixel edges.
 - Transparent background (on); off puts the selection on white.
 - The uncompressed size is shown: `ceil(width x bits / 8) x height`.
+- The bitmap covers all the selection draws: its box grown by the drop
+  shadows of its objects (and of the objects in its groups), feathering
+  included, so a shadow reaching past an object is kept whole rather
+  than cut at the object's box (#2351,
+  `ops2::tests::convert_to_bitmap_keeps_the_whole_drop_shadow`); and by
+  the outlines as they are drawn (half the width beyond the path, all of
+  it for an outline outside, mitred corners and arrowheads), so a thick
+  outline is not cut (#2369,
+  `ops2::tests::convert_to_bitmap_keeps_the_whole_thick_outline`).
+  The size shown in the dialog is worked out from this same area.
 
 ## Monochrome bitmaps
 

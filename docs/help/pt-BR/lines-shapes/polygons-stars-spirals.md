@@ -77,12 +77,26 @@ história em quadrinhos: um grupo de **linhas** (2 a 500, 12 de início)
 **paralelas** (de início) ou **radiais**. Os comprimentos variam, mas a mesma
 caixa sempre dá as mesmas linhas.
 
+## Balão de fala {#speech-balloons}
+
+[[tool.balloon]]: Desenha balões de fala para quadrinhos: corpo e rabicho numa só curva, o rabicho arrastado para apontar para qualquer um.
+
+1. Escolha o estilo na barra de propriedades: Fala, Pensamento, Sussurro, Grito ou Legenda.
+2. Arraste uma caixa: o balão a preenche, com o rabicho soldado numa só curva.
+3. Arraste o losango na ponta do rabicho para apontá-lo para alguém; ajuste a largura e a curva na barra.
+
 ## Papel milimetrado {#graph-paper}
 
 A ferramenta [[tool.graph_paper]] (<kbd>D</kbd>) desenha uma grade de células:
 um grupo de retângulos que preenchem exatamente a caixa. Defina as **linhas** e
 **colunas** (4 por 3 de início) na barra de propriedades. Mantenha
 <kbd>Ctrl</kbd> pressionado para células quadradas.
+
+Escolha **Radial** na barra de propriedades (**Células** volta) para uma grade
+radial: **Anéis** (5 de início) com o mesmo espaço entre eles, do centro até a
+borda da caixa, cortados por **Raios** (8 de início) do centro até o anel de
+fora, o primeiro apontando para cima. É um grupo de elipses e linhas, o anel
+de fora atrás; mantenha <kbd>Ctrl</kbd> pressionado para anéis redondos.
 
 Os valores padrão de pontas, voltas, linhas e colunas também estão nas páginas
 de ferramentas das opções; veja [Opções das ferramentas](../customize/tool-options.md).

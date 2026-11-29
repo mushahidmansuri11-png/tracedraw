@@ -14,32 +14,109 @@ use tracedraw_core::{
     Command, Document, ShapeId, TextSpan,
 };
 
+/// Document limited to the selection, sized to what it covers, and that
+/// box. Empty selection: the page, as it was.
+///
+/// One reading of what "the selection" means for an export, used by the
+/// Export dialog and by the MCP server's `export` with `selection`, so the
+/// two cannot come out different.
+pub(crate) fn selection_document(app: &App) -> (Document, Rect) {
+    let doc = app.engine.document();
+    let bounds = selection_export_bounds(app).unwrap_or(app.page_rect());
+    let mut tmp = Document::new(
+        doc.title.clone(),
+        Size::new(bounds.width().max(0.1), bounds.height().max(0.1)),
+    );
+    tmp.symbols = doc.symbols.clone();
+    // The drawing's spot inks and colour profile go along: without
+    // its ink, a spot colour exports as its process stand-in.
+    tmp.inks = doc.inks.clone();
+    tmp.cmyk_profile = doc.cmyk_profile.clone();
+    tmp.color_styles = doc.color_styles.clone();
+    let l = tmp.pages[0].layers[0].id;
+    for s in app.selected_shapes() {
+        let mut c = s.clone();
+        let shift = Affine::translate((-bounds.x0, -bounds.y0));
+        c.transform_by(shift);
+        carry_blend_ends(&mut c, shift);
+        if let Ok(layer) = tmp.layer_mut(l) {
+            layer.shapes.push(c);
+        }
+    }
+    (tmp, bounds)
+}
+
+/// A slice: the area `area` of the current page as a page of its own,
+/// with every shown object of the page's shown layers in
+/// their order, moved so the area's corner is the page's; what reaches
+/// past the area is cut off by the page's edge.
+pub(crate) fn area_document(app: &App, area: Rect) -> (Document, Rect) {
+    let doc = app.engine.document();
+    let mut tmp = Document::new(
+        doc.title.clone(),
+        Size::new(area.width().max(0.1), area.height().max(0.1)),
+    );
+    tmp.symbols = doc.symbols.clone();
+    tmp.inks = doc.inks.clone();
+    tmp.cmyk_profile = doc.cmyk_profile.clone();
+    tmp.color_styles = doc.color_styles.clone();
+    let l = tmp.pages[0].layers[0].id;
+    let shift = Affine::translate((-area.x0, -area.y0));
+    let shapes: Vec<tracedraw_core::Shape> = doc
+        .page(app.page)
+        .map(|p| {
+            p.layers
+                .iter()
+                .filter(|l| l.visible)
+                .flat_map(|l| l.shapes.iter().filter(|s| s.visible).cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+    for mut c in shapes {
+        c.transform_by(shift);
+        carry_blend_ends(&mut c, shift);
+        if let Ok(layer) = tmp.layer_mut(l) {
+            layer.shapes.push(c);
+        }
+    }
+    (tmp, area)
+}
+
+/// The box a selection exported alone is sized to: what each selected
+/// object draws, its outline included. The selection's own box leaves the
+/// outline out (an outline straddles the path), so a selected rectangle
+/// came out of an SVG, PDF or PNG export with half its outline cut off at
+/// every edge (#2290).
+fn selection_export_bounds(app: &App) -> Option<Rect> {
+    app.selected_shapes()
+        .iter()
+        .map(|s| {
+            let r = outline_reach_within(s, s.transform);
+            app.own_visual_bounds(s).inflate(r, r)
+        })
+        .reduce(|a, b| a.union(b))
+}
+
+/// How far the outline of `s`, or of any object inside it (a group's),
+/// reaches past its path on the page ([`crate::interaction::outline_reach`]).
+fn outline_reach_within(s: &tracedraw_core::Shape, to_page: Affine) -> f64 {
+    let own = crate::interaction::outline_reach(s, to_page);
+    match &s.kind {
+        ShapeKind::Group { children } => children
+            .iter()
+            .map(|c| outline_reach_within(c, to_page * c.transform))
+            .fold(own, f64::max),
+        _ => own,
+    }
+}
+
 /// Document limited to the selection or the current page, for exports.
 pub(crate) fn export_document(app: &App, st: &ExportState) -> (Document, Rect) {
     let doc = app.engine.document();
-    if st.selection_only {
-        let bounds = app.selection_bounds().unwrap_or(app.page_rect());
-        let mut tmp = Document::new(
-            doc.title.clone(),
-            Size::new(bounds.width().max(0.1), bounds.height().max(0.1)),
-        );
-        tmp.symbols = doc.symbols.clone();
-        // The drawing's spot inks and colour profile go along: without
-        // its ink, a spot colour exports as its process stand-in.
-        tmp.inks = doc.inks.clone();
-        tmp.cmyk_profile = doc.cmyk_profile.clone();
-        tmp.color_styles = doc.color_styles.clone();
-        let l = tmp.pages[0].layers[0].id;
-        for s in app.selected_shapes() {
-            let mut c = s.clone();
-            let shift = Affine::translate((-bounds.x0, -bounds.y0));
-            c.transform_by(shift);
-            carry_blend_ends(&mut c, shift);
-            if let Ok(layer) = tmp.layer_mut(l) {
-                layer.shapes.push(c);
-            }
-        }
-        (tmp, bounds)
+    if let Some(area) = st.area {
+        area_document(app, area)
+    } else if st.selection_only {
+        selection_document(app)
     } else {
         // Facing pages (#1972): each spread as one page, or each page
         // with what its facing page holds across the spine (and in the
@@ -52,11 +129,15 @@ pub(crate) fn export_document(app: &App, st: &ExportState) -> (Document, Rect) {
         }
         // The pages chosen, in the order chosen (#1382).
         let mut tmp = doc.with_spread_overhangs(st.bleed_mm.max(doc.metadata.bleed));
+        let indexes = export_page_indexes(app, st);
+        if tmp.master.iter().any(|l| l.page_range.is_some()) {
+            return (tmp.with_master_layers_on_pages(&indexes), app.page_rect());
+        }
         let mut all: Vec<_> = std::mem::take(&mut tmp.pages)
             .into_iter()
             .map(Some)
             .collect();
-        tmp.pages = export_page_indexes(app, st)
+        tmp.pages = indexes
             .into_iter()
             .filter_map(|i| all.get_mut(i).and_then(Option::take))
             .collect();
@@ -90,23 +171,40 @@ pub fn numbered_path(path: &Path, number: usize, ext: &str) -> std::path::PathBu
 }
 
 pub fn export(app: &mut App, path: &Path, st: &ExportState) -> Result<String, String> {
+    prepare_export(app, path, st).run(&std::sync::atomic::AtomicUsize::new(0))
+}
+
+/// An export made ready on the interface's thread: the pages to write
+/// and everything of the program they need, so that the files can be
+/// made and written on a worker thread ([`ExportWork::run`]).
+pub struct ExportWork {
+    doc: Document,
+    ext: &'static str,
+    st: ExportState,
+    pub path: std::path::PathBuf,
+    /// The drawing's title, for the formats that carry one.
+    title: String,
+    /// The output profile and condition of a PDF/X file.
+    profile: Option<Vec<u8>>,
+    condition: String,
+    /// The profile a CMYK bitmap carries (#1763).
+    icc: Option<Vec<u8>>,
+    /// The number each page's file gets when there are several (#1382).
+    numbers: Vec<usize>,
+}
+
+/// The export of `st` to `path`, ready to run.
+pub fn prepare_export(app: &mut App, path: &Path, st: &ExportState) -> ExportWork {
     let (_, ext) = EXPORT_FORMATS[st.format];
     let (mut doc, _) = export_document(app, st);
+    let title = if st.title.trim().is_empty() {
+        app.document_title().trim_end_matches('*').to_string()
+    } else {
+        st.title.trim().to_string()
+    };
     if ext == "ai" && st.classic_ai() {
         // The classic AI file's `%%Title`, as the PDF-compatible one's.
-        doc.title = if st.title.trim().is_empty() {
-            app.document_title().trim_end_matches('*').to_string()
-        } else {
-            st.title.trim().to_string()
-        };
-    }
-    if st.one_file_holds_the_pages(ext) {
-        let bytes = document_file(app, &doc, ext, st)?;
-        crate::files::write(path, bytes).map_err(|e| e.to_string())?;
-        return Ok(trf(
-            "status.exported",
-            &[("path", &path.display().to_string())],
-        ));
+        doc.title = title.clone();
     }
     // The other formats hold one page: one file per page, numbered by
     // the page it shows when there are several (#1382).
@@ -118,71 +216,165 @@ pub fn export(app: &mut App, path: &Path, st: &ExportState) -> Result<String, St
             .map(|i| i + 1)
             .collect()
     };
-    let many = doc.pages.len() > 1;
-    let mut written = Vec::with_capacity(doc.pages.len());
     // A CMYK bitmap carries the profile its inks are in (#1763).
     let icc = (st.color_mode_for(ext) == ExportColorMode::Cmyk)
         .then(|| export_cmyk_profile(app))
         .flatten();
-    for k in 0..doc.pages.len() {
-        let bytes = page_file(&doc, k, ext, st, icc.as_deref())?;
-        let target = if many {
-            numbered_path(path, numbers.get(k).copied().unwrap_or(k + 1), ext)
-        } else {
-            path.to_path_buf()
-        };
-        crate::files::write(&target, bytes).map_err(|e| e.to_string())?;
-        written.push(target);
+    ExportWork {
+        profile: pdfx_profile(app, pdf_standard(ext, st)),
+        condition: output_condition(app, &st.output_condition),
+        doc,
+        ext,
+        st: st.clone(),
+        path: path.to_path_buf(),
+        title,
+        icc,
+        numbers,
     }
-    Ok(match (written.first(), written.last()) {
-        (Some(first), Some(last)) if many => trf(
-            "status.exported_pages",
-            &[
-                ("count", &written.len().to_string()),
-                ("first", &first.display().to_string()),
-                ("last", &last.display().to_string()),
-            ],
-        ),
-        _ => trf("status.exported", &[("path", &path.display().to_string())]),
-    })
+}
+
+impl ExportWork {
+    /// How many steps the export has: the files of a format that holds
+    /// one page each, one for a format that holds them all.
+    pub fn steps(&self) -> usize {
+        if self.st.one_file_holds_the_pages(self.ext) {
+            1
+        } else {
+            self.doc.pages.len()
+        }
+    }
+
+    /// Make the files and write them, counting each one done in `done`;
+    /// the status line's words.
+    pub fn run(self, done: &std::sync::atomic::AtomicUsize) -> Result<String, String> {
+        let (doc, ext, st, path) = (&self.doc, self.ext, &self.st, self.path.as_path());
+        if st.one_file_holds_the_pages(ext) {
+            let bytes =
+                document_file_with(doc, ext, st, &self.title, self.profile, self.condition)?;
+            crate::files::write(path, bytes).map_err(|e| e.to_string())?;
+            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(trf(
+                "status.exported",
+                &[("path", &path.display().to_string())],
+            ));
+        }
+        let many = doc.pages.len() > 1;
+        let mut written = Vec::with_capacity(doc.pages.len());
+        for k in 0..doc.pages.len() {
+            let bytes = page_file(doc, k, ext, st, self.icc.as_deref())?;
+            let target = if many {
+                numbered_path(path, self.numbers.get(k).copied().unwrap_or(k + 1), ext)
+            } else {
+                path.to_path_buf()
+            };
+            crate::files::write(&target, bytes).map_err(|e| e.to_string())?;
+            written.push(target);
+            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(match (written.first(), written.last()) {
+            (Some(first), Some(last)) if many => trf(
+                "status.exported_pages",
+                &[
+                    ("count", &written.len().to_string()),
+                    ("first", &first.display().to_string()),
+                    ("last", &last.display().to_string()),
+                ],
+            ),
+            _ => trf("status.exported", &[("path", &path.display().to_string())]),
+        })
+    }
+}
+
+/// The PDF/X standard `st` asks of a file of format `ext`.
+fn pdf_standard(ext: &str, st: &ExportState) -> tracedraw_io::pdf::PdfStandard {
+    use tracedraw_io::pdf::PdfStandard;
+    match (ext, st.pdf_standard) {
+        ("pdf", 1) => PdfStandard::X1a,
+        ("pdf", 2) => PdfStandard::X3,
+        ("pdf", 3) => PdfStandard::X4,
+        _ => PdfStandard::None,
+    }
 }
 
 /// The file of a format that holds every page (PDF, AI, PostScript, PRN,
 /// HTML) for the pages of `doc`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn document_file(
     app: &App,
     doc: &Document,
     ext: &str,
     st: &ExportState,
 ) -> Result<Vec<u8>, String> {
+    let title = if st.title.trim().is_empty() {
+        app.document_title().trim_end_matches('*').to_string()
+    } else {
+        st.title.trim().to_string()
+    };
+    document_file_with(
+        doc,
+        ext,
+        st,
+        &title,
+        pdfx_profile(app, pdf_standard(ext, st)),
+        output_condition(app, &st.output_condition),
+    )
+}
+
+/// The Export dialog's PDF picture compression (#4265): JPEG at the
+/// chosen quality when Compress is ticked.
+fn pdf_images(ext: &str, st: &ExportState) -> tracedraw_io::pdf::PdfImages {
+    let mut images = tracedraw_io::pdf::PdfImages::default();
+    if ext == "pdf" && st.pdf_compress {
+        images.jpeg = true;
+        images.jpeg_quality = st.pdf_quality.clamp(1, 100);
+    }
+    images
+}
+
+/// The Export dialog's PDF target file size in bytes (#4265).
+fn pdf_target(ext: &str, st: &ExportState) -> Option<usize> {
+    let b = crate::ui::publish_pdf::BitmapPrefs {
+        target_size: ext == "pdf" && st.pdf_target,
+        target_mb: st.pdf_target_mb,
+        ..Default::default()
+    };
+    b.target_bytes()
+}
+
+/// [`document_file`] with what it takes from the program given: the
+/// title, and the output profile and condition of a PDF/X file.
+fn document_file_with(
+    doc: &Document,
+    ext: &str,
+    st: &ExportState,
+    title: &str,
+    output_profile: Option<Vec<u8>>,
+    output_condition: String,
+) -> Result<Vec<u8>, String> {
+    let output = tracedraw_io::for_output(doc);
+    let doc = output.as_ref();
     Ok(match ext {
         "pdf" | "ai" => {
-            use tracedraw_io::pdf::{PdfOptions, PdfStandard};
-            let standard = match (ext, st.pdf_standard) {
-                ("pdf", 1) => PdfStandard::X1a,
-                ("pdf", 2) => PdfStandard::X3,
-                ("pdf", 3) => PdfStandard::X4,
-                _ => PdfStandard::None,
-            };
+            use tracedraw_io::pdf::PdfOptions;
             let opts = PdfOptions {
-                standard,
-                output_profile: pdfx_profile(app, standard),
-                output_condition: st.output_condition.clone(),
+                standard: pdf_standard(ext, st),
+                output_profile,
+                output_condition,
                 bleed_mm: if ext == "pdf" { st.bleed_mm } else { 0.0 },
-                title: Some(if st.title.trim().is_empty() {
-                    app.document_title().trim_end_matches('*').to_string()
-                } else {
-                    st.title.trim().to_string()
-                }),
+                title: Some(title.to_string()),
                 keywords: (!st.tags.trim().is_empty()).then(|| st.tags.trim().to_string()),
                 flatten_dpi: st.dpi.max(72.0),
                 text: tracedraw_io::pdf::PdfText {
                     as_curves: ext == "pdf" && st.text_as_curves,
                     ..Default::default()
                 },
+                images: pdf_images(ext, st),
                 ..Default::default()
             };
-            tracedraw_io::pdf::document_to_pdf_with(doc, &opts)
+            match pdf_target(ext, st) {
+                Some(target) => crate::ui::publish_pdf::pdf_within(doc, &opts, target).0,
+                None => tracedraw_io::pdf::document_to_pdf_with(doc, &opts),
+            }
         }
         // Every exported page; a print file is the same PostScript.
         "ps" | "prn" => tracedraw_io::eps::document_to_ps(doc).into_bytes(),
@@ -200,15 +392,17 @@ fn page_file(
     st: &ExportState,
     icc: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
+    let output = tracedraw_io::for_output(doc);
+    let doc = output.as_ref();
     Ok(match ext {
-        "svg" => tracedraw_io::svg::page_to_svg(doc, k).into_bytes(),
+        "svg" => tracedraw_io::svg::page_to_svg_with(doc, k, &st.svg_options()).into_bytes(),
         "eps" => tracedraw_io::eps::page_to_eps(doc, k).into_bytes(),
         // The classic AI file: one artboard, so one page per file (#1728).
         "ai" if st.classic_ai() => tracedraw_io::ai::page_to_ai8(doc, k).into_bytes(),
-        "dxf" => tracedraw_io::dxf::page_to_dxf(doc, k).into_bytes(),
+        "dxf" => tracedraw_io::dxf::page_to_dxf_with(doc, k, &st.dxf_options()).into_bytes(),
         "emf" => tracedraw_io::emf::page_to_emf(doc, k),
-        "wmf" => tracedraw_io::emf::page_to_wmf(doc, k),
-        "plt" => tracedraw_io::plt::page_to_plt(doc, k).into_bytes(),
+        "wmf" => tracedraw_io::emf::page_to_wmf_with(doc, k, &st.wmf_options()),
+        "plt" => tracedraw_io::plt::page_to_plt_with(doc, k, &st.plt_options()).into_bytes(),
         "psd" => tracedraw_io::psd::page_to_psd(doc, k, st.render_dpi()).ok_or("render failed")?,
         _ => {
             let pid = doc.pages.get(k).ok_or("no page")?.id;
@@ -216,8 +410,8 @@ fn page_file(
                 // The inks of the page, as its separations print them
                 // (#1763).
                 ExportColorMode::Cmyk => {
-                    let (w, h, ink) =
-                        cmyk_pixels(doc, pid, st.render_dpi()).ok_or("render failed")?;
+                    let (w, h, ink) = cmyk_pixels(doc, pid, st.render_dpi(), st.anti_alias)
+                        .ok_or("render failed")?;
                     let bytes = if ext == "jpg" {
                         tracedraw_io::cmyk_bitmap::cmyk_jpeg(w, h, &ink, st.quality, st.dpi, icc)
                     } else {
@@ -225,47 +419,265 @@ fn page_file(
                     };
                     return bytes.ok_or_else(|| "CMYK encoding failed".to_string());
                 }
-                ExportColorMode::Gray => {
-                    let pm = tracedraw_render::render_page_image(doc, pid, st.render_dpi())
-                        .ok_or("render failed")?;
+                ExportColorMode::Gray if ext != "png" => {
+                    let pm = tracedraw_render::render_page_export_image_aa(
+                        doc,
+                        pid,
+                        st.render_dpi(),
+                        st.anti_alias,
+                    )
+                    .ok_or("render failed")?;
                     let bytes =
                         encode_gray(&on_white(&pm).ok_or("render failed")?, ext, st.quality)?;
                     return Ok(record_dpi(bytes, ext, st.dpi));
                 }
-                ExportColorMode::Rgb => {}
+                // A PNG in grey, indexed or black and white is drawn as in
+                // RGB and written in its mode below (#4314).
+                _ => {}
             }
-            let mut pm = tracedraw_render::render_page_image(doc, pid, st.render_dpi())
-                .ok_or("render failed")?;
-            if st.transparent && matches!(ext, "png" | "webp" | "gif") {
+            let p = doc.page(pid).map_err(|e| e.to_string())?;
+            let fit = tracedraw_render::ViewTransform::whole_page(
+                p.size.width,
+                p.size.height,
+                st.render_dpi() / 25.4,
+            );
+            let pixels = u64::from(fit.0) * u64::from(fit.1);
+            // A large picture is drawn and written a strip at a time, so
+            // it is never whole in memory (#3039).
+            if matches!(ext, "png" | "tif") && pixels > STREAMED_PIXELS {
+                let transparent = st.transparent && ext == "png";
+                return streamed_picture(
+                    doc,
+                    pid,
+                    fit,
+                    ext,
+                    transparent,
+                    (st.dpi, st.anti_alias),
+                    STRIP_PIXELS,
+                );
+            }
+            // A format with a cap on its sides says so before the page is
+            // drawn: a 180 ft banner at 50 dpi took gigabytes of memory
+            // to be drawn whole, and then the JPEG writer turned it down
+            // for being wider than 65535 pixels (#3803).
+            if fit.0.max(fit.1) > max_side(ext) || pixels > tracedraw_render::MAX_PIXELS {
+                return Err(too_large(fit.0, fit.1));
+            }
+            let mut pm = tracedraw_render::render_page_export_image_aa(
+                doc,
+                pid,
+                st.render_dpi(),
+                st.anti_alias,
+            )
+            .ok_or("render failed")?;
+            if st.transparent && matches!(ext, "png" | "webp" | "gif" | "jxl") {
                 // Re-render on a transparent background.
                 let p = doc.page(pid).map_err(|e| e.to_string())?;
-                let zoom = st.render_dpi() / 25.4;
-                let w = (p.size.width * zoom).ceil() as u32;
-                let h = (p.size.height * zoom).ceil() as u32;
+                let (w, h, view) = tracedraw_render::ViewTransform::whole_page(
+                    p.size.width,
+                    p.size.height,
+                    st.render_dpi() / 25.4,
+                );
                 pm = tracedraw_render::render_page(
                     doc,
                     pid,
                     &tracedraw_render::RenderOptions {
                         width: w,
                         height: h,
-                        view: tracedraw_render::ViewTransform {
-                            zoom,
-                            origin_x: 0.0,
-                            origin_y: h as f64,
-                        },
+                        view,
                         preview: None,
                         wireframe: false,
+                        anti_alias: st.anti_alias,
                         ..tracedraw_render::RenderOptions::default()
                     },
                 )
                 .ok_or("render failed")?;
             }
-            let bytes = encode_raster_with(&pm, ext, st.quality, st.webp_lossless)?;
+            let bytes = match st.color_mode_for(ext) {
+                mode @ (ExportColorMode::Gray
+                | ExportColorMode::Paletted
+                | ExportColorMode::BlackWhite)
+                    if ext == "png" =>
+                {
+                    encode_png_in_mode(&pm, mode).ok_or("PNG encoding failed")?
+                }
+                _ => encode_raster_with(&pm, ext, st.quality, st.webp_lossless)?,
+            };
             // The file says its resolution, so it opens at the size
             // chosen in the dialog (#617).
             record_dpi(bytes, ext, st.dpi)
         }
     })
+}
+
+/// A PNG of `pm` in a colour mode of its own (#4314): one channel of
+/// grey, a palette of at most 256 colours, or 1-bit black and white. A
+/// see-through background stays see-through.
+fn encode_png_in_mode(pm: &tiny_skia::Pixmap, mode: ExportColorMode) -> Option<Vec<u8>> {
+    let mut img = image::RgbaImage::new(pm.width(), pm.height());
+    for (out, p) in img.pixels_mut().zip(pm.pixels()) {
+        let c = p.demultiply();
+        *out = image::Rgba([c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    match mode {
+        ExportColorMode::Gray => crate::bitmap_fx::encode_gray(&img),
+        ExportColorMode::Paletted => crate::bitmap_fx::encode_indexed_fitted(&img),
+        ExportColorMode::BlackWhite => crate::bitmap_fx::encode_bw(&img),
+        _ => None,
+    }
+}
+
+/// Pages of more pixels than this are exported as PNG or TIFF a strip at
+/// a time (#3039).
+const STREAMED_PIXELS: u64 = 1 << 26;
+
+/// The most pixels of one strip of a picture written a strip at a time
+/// (64 MB of RGBA).
+const STRIP_PIXELS: u64 = 1 << 24;
+
+/// The longest side, in pixels, a picture of format `ext` can have: JPEG
+/// and GIF store their sides in 16 bits, WebP in 14.
+fn max_side(ext: &str) -> u32 {
+    match ext {
+        "jpg" | "gif" => 65_535,
+        "webp" => 16_383,
+        _ => u32::MAX,
+    }
+}
+
+/// Why a picture of `w` x `h` pixels was not made.
+fn too_large(w: u32, h: u32) -> String {
+    format!(
+        "The picture ({w} x {h} pixels) is too large for this format: \
+         export it as PNG or TIFF, or at a lower resolution"
+    )
+}
+
+/// The page `pid` as a PNG or TIFF (`ext`) file of `w` x `h` pixels drawn
+/// through `view`, saying it was made at `dpi`: drawn and encoded strips
+/// of at most `strip_pixels` pixels at a time, the same pixels as the page
+/// drawn whole, on white or (`transparent`, PNG only) on nothing. The
+/// page drawn whole took four times the picture's size in memory and
+/// failed above a billion pixels, so a banner of 180 ft exported at 50 or
+/// 72 dpi was not made (#3039). A TIFF of more than 4 GB is a BigTIFF.
+fn streamed_picture(
+    doc: &Document,
+    pid: tracedraw_core::PageId,
+    (w, h, view): (u32, u32, tracedraw_render::ViewTransform),
+    ext: &str,
+    transparent: bool,
+    (dpi, anti_alias): (f64, bool),
+    strip_pixels: u64,
+) -> Result<Vec<u8>, String> {
+    let opts = tracedraw_render::RenderOptions {
+        width: w,
+        height: h,
+        view,
+        anti_alias,
+        ..Default::default()
+    };
+    // Whole multiples of 16 rows, as the coarse grid of procedural fills.
+    let rows =
+        ((strip_pixels / u64::from(w)) / 16 * 16).clamp(16, u64::from(h).div_ceil(16) * 16) as u32;
+    let channels: usize = if transparent { 4 } else { 3 };
+    // Each strip's pixels, demultiplied, `channels` bytes each.
+    let strip = |y0: u32| -> Result<Vec<u8>, String> {
+        let band = rows.min(h - y0);
+        let objects = tracedraw_render::render_page_rows(doc, pid, &opts, y0, y0 + band)
+            .ok_or_else(|| too_large(w, h))?;
+        let pm = if transparent {
+            objects
+        } else {
+            let mut pm = tiny_skia::Pixmap::new(w, band).ok_or_else(|| too_large(w, h))?;
+            pm.fill(tiny_skia::Color::WHITE);
+            pm.draw_pixmap(
+                0,
+                0,
+                objects.as_ref(),
+                &Default::default(),
+                tiny_skia::Transform::identity(),
+                None,
+            );
+            pm
+        };
+        let mut out = Vec::with_capacity(pm.pixels().len() * channels);
+        for p in pm.pixels() {
+            let d = p.demultiply();
+            out.extend_from_slice(&[d.red(), d.green(), d.blue(), d.alpha()][..channels]);
+        }
+        Ok(out)
+    };
+    let dpi = if dpi.is_finite() && dpi >= 1.0 {
+        dpi
+    } else {
+        96.0
+    };
+    let mut file = std::io::Cursor::new(Vec::new());
+    if ext == "png" {
+        let mut enc = png::Encoder::new(&mut file, w, h);
+        enc.set_color(if transparent {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        });
+        enc.set_depth(png::BitDepth::Eight);
+        let per_metre = (dpi / 0.0254).round().min(f64::from(i32::MAX)) as u32;
+        enc.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: per_metre,
+            yppu: per_metre,
+            unit: png::Unit::Meter,
+        }));
+        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
+        let mut y0 = 0;
+        while y0 < h {
+            std::io::Write::write_all(&mut stream, &strip(y0)?).map_err(|e| e.to_string())?;
+            y0 += rows;
+        }
+        stream.finish().map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+    } else {
+        use tiff::encoder::{colortype, Rational, TiffEncoder, TiffKind};
+        fn write<K: TiffKind>(
+            mut enc: TiffEncoder<&mut std::io::Cursor<Vec<u8>>, K>,
+            (w, h, rows, dpi): (u32, u32, u32, f64),
+            strip: &dyn Fn(u32) -> Result<Vec<u8>, String>,
+        ) -> Result<(), String> {
+            let mut image = enc
+                .new_image::<colortype::RGB8>(w, h)
+                .map_err(|e| e.to_string())?;
+            image.resolution(
+                tiff::tags::ResolutionUnit::Inch,
+                Rational {
+                    n: (dpi * 100.0).round() as u32,
+                    d: 100,
+                },
+            );
+            image.rows_per_strip(rows).map_err(|e| e.to_string())?;
+            let mut y0 = 0;
+            while y0 < h {
+                image.write_strip(&strip(y0)?).map_err(|e| e.to_string())?;
+                y0 += rows;
+            }
+            image.finish().map_err(|e| e.to_string())
+        }
+        let dims = (w, h, rows, dpi);
+        // Classic TIFF counts its bytes in 32 bits.
+        if u64::from(w) * u64::from(h) * 3 > u64::from(u32::MAX) - (1 << 20) {
+            write(
+                TiffEncoder::new_big(&mut file).map_err(|e| e.to_string())?,
+                dims,
+                &strip,
+            )?;
+        } else {
+            write(
+                TiffEncoder::new(&mut file).map_err(|e| e.to_string())?,
+                dims,
+                &strip,
+            )?;
+        }
+    }
+    Ok(file.into_inner())
 }
 
 /// The output intent's profile for a PDF/X file: the CMYK profile picked
@@ -278,6 +690,41 @@ pub(crate) fn pdfx_profile(app: &App, standard: tracedraw_io::pdf::PdfStandard) 
     (!p.is_empty())
         .then(|| crate::files::read(&p).ok())
         .flatten()
+}
+
+/// The printing condition a PDF/X file is made for when none is typed
+/// (#3829): the CMYK profile embedded as its output intent, the one
+/// picked under Colour Management, else the drawing's own CMYK profile,
+/// the one its CMYK colours were chosen in (File > New's colour settings,
+/// or the profile a `.cdr` carries). It was "FOGRA39" whatever the
+/// drawing's profile.
+pub(crate) fn drawing_output_condition(app: &App) -> String {
+    let c = &app.settings.color;
+    let picked = c.cmyk_profile.trim();
+    if !c.cmyk_profile_path.trim().is_empty() && !picked.is_empty() {
+        return picked.to_string();
+    }
+    let doc = app.doc();
+    [
+        doc.cmyk_profile.as_ref().map(|p| p.name.trim()).unwrap_or(""),
+        doc.metadata.cmyk_profile.trim(),
+        picked,
+    ]
+    .into_iter()
+    .find(|n| !n.is_empty())
+    .unwrap_or("")
+    .to_string()
+}
+
+/// The output condition typed, else the one the drawing stands for
+/// ([`drawing_output_condition`]).
+pub(crate) fn output_condition(app: &App, typed: &str) -> String {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        drawing_output_condition(app)
+    } else {
+        typed.to_string()
+    }
 }
 
 /// The CMYK profile a CMYK bitmap export carries (#1763): the one the
@@ -321,19 +768,29 @@ pub(crate) fn cmyk_pixels(
     doc: &Document,
     pid: tracedraw_core::PageId,
     dpi: f64,
+    anti_alias: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let mut page = doc.page(pid).ok()?.clone();
+    let mut one = if doc.master.iter().any(|l| l.page_range.is_some()) {
+        let index = doc.pages.iter().position(|p| p.id == pid)?;
+        doc.with_master_layers_on_pages(&[index])
+    } else {
+        let mut one = doc.clone();
+        one.pages.retain(|p| p.id == pid);
+        one
+    };
+    let mut page = one.page(pid).ok()?.clone();
     for layer in page.layers.iter_mut() {
         for s in layer.shapes.iter_mut() {
             map_colors(s, &spot_as_cmyk);
+            crate::picture_plates::fit_pictures_to(s, dpi);
         }
     }
-    let mut one = doc.clone();
-    one.pages.retain(|p| p.id == pid);
     let mut out: Option<(u32, u32, Vec<u8>)> = None;
     for ink in 0..4 {
         *one.pages.first_mut()? = plate_page(&page, Plate::Process(ink));
-        let pm = on_white(&tracedraw_render::render_page_image(&one, pid, dpi)?)?;
+        let pm = on_white(&tracedraw_render::render_page_export_image_aa(
+            &one, pid, dpi, anti_alias,
+        )?)?;
         let (w, h) = (pm.width(), pm.height());
         let (ow, oh, buf) =
             out.get_or_insert_with(|| (w, h, vec![0u8; w as usize * h as usize * 4]));
@@ -480,7 +937,7 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// True when the export format `ext` keeps transparency.
 pub fn keeps_alpha(ext: &str) -> bool {
-    matches!(ext, "png" | "webp" | "gif")
+    matches!(ext, "png" | "webp" | "gif" | "jxl")
 }
 
 /// What the export will look like: the page (or the selection) of `st`
@@ -492,19 +949,15 @@ pub fn preview(app: &App, st: &ExportState, max_px: u32) -> Option<tiny_skia::Pi
     let page = doc.pages.first()?;
     let longest = page.size.width.max(page.size.height).max(0.1);
     let zoom = max_px.max(16) as f64 / longest;
-    let w = (page.size.width * zoom).ceil().max(1.0) as u32;
-    let h = (page.size.height * zoom).ceil().max(1.0) as u32;
+    let (w, h, view) =
+        tracedraw_render::ViewTransform::whole_page(page.size.width, page.size.height, zoom);
     let mut pm = tracedraw_render::render_page(
         &doc,
         page.id,
         &tracedraw_render::RenderOptions {
             width: w,
             height: h,
-            view: tracedraw_render::ViewTransform {
-                zoom,
-                origin_x: 0.0,
-                origin_y: h as f64,
-            },
+            view,
             preview: None,
             wireframe: false,
             ..tracedraw_render::RenderOptions::default()
@@ -544,6 +997,15 @@ pub fn preview(app: &App, st: &ExportState, max_px: u32) -> Option<tiny_skia::Pi
                 *p = tiny_skia::PremultipliedColorU8::from_rgba(v, v, v, 255)?;
             }
         }
+        // Black and white shows each pixel black or white (#4314).
+        ExportColorMode::BlackWhite => {
+            let grey = gray_pixels(&pm);
+            for (p, v) in pm.pixels_mut().iter_mut().zip(grey) {
+                let v = if v >= 128 { 255 } else { 0 };
+                *p = tiny_skia::PremultipliedColorU8::from_rgba(v, v, v, 255)?;
+            }
+        }
+        ExportColorMode::Paletted => {}
     }
     Some(pm)
 }
@@ -563,14 +1025,24 @@ pub fn estimated_size(app: &App, st: &ExportState, preview: &tiny_skia::Pixmap) 
         "ps" | "prn" => Some(tracedraw_io::eps::document_to_ps(&doc).len()),
         "ai" if st.classic_ai() => Some(tracedraw_io::ai::page_to_ai8(&doc, 0).len() * pages),
         "pdf" | "ai" => Some(tracedraw_io::pdf::document_to_pdf(&doc).len()),
-        "png" | "jpg" | "bmp" | "tif" | "webp" | "gif" | "psd" => {
+        "png" | "jpg" | "bmp" | "tif" | "webp" | "gif" | "psd" | "jxl" => {
             let enc = if ext == "psd" { "tif" } else { ext };
             let (w, h) = (preview.width(), preview.height());
             let bytes = match st.color_mode_for(ext) {
                 ExportColorMode::Rgb => {
                     encode_raster_with(preview, enc, st.quality, st.webp_lossless).ok()?
                 }
+                mode @ (ExportColorMode::Gray
+                | ExportColorMode::Paletted
+                | ExportColorMode::BlackWhite)
+                    if ext == "png" =>
+                {
+                    encode_png_in_mode(preview, mode)?
+                }
                 ExportColorMode::Gray => encode_gray(preview, ext, st.quality).ok()?,
+                ExportColorMode::Paletted | ExportColorMode::BlackWhite => {
+                    encode_raster_with(preview, enc, st.quality, st.webp_lossless).ok()?
+                }
                 ExportColorMode::Cmyk if ext == "jpg" => tracedraw_io::cmyk_bitmap::cmyk_jpeg(
                     w,
                     h,
@@ -684,6 +1156,40 @@ fn webp_lossy_pure(img: &image::RgbaImage, quality: u8) -> Option<Vec<u8>> {
     }
 }
 
+/// A JPEG XL file of `img`, lossless (#3063): RGB when it is opaque,
+/// RGBA otherwise. The encoder takes no picture of one pixel across or
+/// down, so such a picture is widened to two by repeating it.
+pub fn encode_jxl(img: &image::RgbaImage) -> Result<Vec<u8>, String> {
+    use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
+    let img = if img.width() < 2 || img.height() < 2 {
+        image::imageops::resize(
+            img,
+            img.width().max(2),
+            img.height().max(2),
+            image::imageops::FilterType::Nearest,
+        )
+    } else {
+        img.clone()
+    };
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let opaque = img.pixels().all(|p| p.0[3] == 255);
+    let (data, space) = if opaque {
+        let rgb: Vec<u8> = img
+            .pixels()
+            .flat_map(|p| [p.0[0], p.0[1], p.0[2]])
+            .collect();
+        (rgb, ColorSpace::RGB)
+    } else {
+        (img.into_raw(), ColorSpace::RGBA)
+    };
+    let options = EncoderOptions::new(w, h, space, BitDepth::Eight);
+    let mut out = Vec::new();
+    zune_jpegxl::JxlSimpleEncoder::new(&data, options)
+        .encode(&mut out)
+        .map_err(|e| format!("JPEG XL: {e:?}"))?;
+    Ok(out)
+}
+
 /// Encode a rendered page in the bitmap format `ext`; WebP lossless
 /// (`lossless`, colours rounded below quality 100) or lossy at the
 /// quality (#592).
@@ -700,6 +1206,9 @@ fn encode_raster_with(
         rgba.extend_from_slice(&[d.red(), d.green(), d.blue(), d.alpha()]);
     }
     let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("image buffer")?;
+    if ext == "jxl" {
+        return encode_jxl(&img);
+    }
     let dynimg = image::DynamicImage::ImageRgba8(img);
     let format = match ext {
         "png" => image::ImageFormat::Png,
@@ -743,13 +1252,121 @@ fn encode_raster_with(
     Ok(out.into_inner())
 }
 
+/// Keeps the sheet at `n` alone (the last one when `n` is past the end).
+pub fn keep_one_sheet(doc: &mut Document, n: usize) {
+    if doc.pages.is_empty() {
+        return;
+    }
+    let n = n.min(doc.pages.len() - 1);
+    let page = doc.pages.swap_remove(n);
+    doc.pages = vec![page];
+}
+
 /// Print: build a PDF with the print options and send it to the chosen
 /// system printer, or open it in the system viewer, which owns the
 /// printer dialog.
 pub fn print(app: &mut App, st: &PrintState) -> Result<String, String> {
+    if st.manual_duplex {
+        return print_duplex_side(app, st, false);
+    }
+    print_sheet(app, st, None)
+}
+
+/// The sheets of one side of a manual two-sided print of `n` sheets, in
+/// printing order: the fronts are the odd sheets (1, 3, 5...), the backs
+/// the even ones. Backs in reverse order run from the last; then an odd
+/// count's last front, which has no back, gets a blank one first
+/// (`None`), so each back meets its front in the turned stack.
+pub fn duplex_sides(n: usize, back: bool, reverse: bool) -> Vec<Option<usize>> {
+    if !back {
+        return (0..n).step_by(2).map(Some).collect();
+    }
+    let mut v: Vec<Option<usize>> = (1..n).step_by(2).map(Some).collect();
+    if reverse {
+        if n % 2 == 1 {
+            v.push(None);
+        }
+        v.reverse();
+    }
+    v
+}
+
+/// Keeps the sheets `picked` of `doc` in that order, a blank sheet of the
+/// first one's size for each `None`.
+pub fn keep_sheets(doc: &mut Document, picked: &[Option<usize>]) {
+    let pages = std::mem::take(&mut doc.pages);
+    let blank = |like: &tracedraw_core::document::Page| {
+        let mut p = like.clone();
+        p.background = None;
+        for l in p.layers.iter_mut() {
+            l.shapes.clear();
+        }
+        p
+    };
+    doc.pages = picked
+        .iter()
+        .filter_map(|i| match i {
+            Some(i) => pages.get(*i).cloned(),
+            None => pages.first().map(blank),
+        })
+        .collect();
+}
+
+/// Manual two-sided printing: the fronts (`back` false), after which the
+/// prompt to turn the stack over waits (`App::duplex_backs`), or the
+/// backs. One sheet alone prints as it is.
+pub fn print_duplex_side(app: &mut App, st: &PrintState, back: bool) -> Result<String, String> {
+    let n = print_sheets(app, st).pages.len();
+    if n < 2 {
+        return print_sheet(app, st, None);
+    }
+    let picked = duplex_sides(n, back, st.duplex_reverse);
+    // The sides set their own order; Reverse order would undo it.
+    let side = PrintState {
+        reverse_order: false,
+        ..st.clone()
+    };
+    let r = print_picked(app, &side, &picked);
+    if !back && r.is_ok() {
+        app.duplex_backs = Some(st.clone());
+    }
+    r
+}
+
+/// File > Print with `only` set to one sheet's index: that sheet alone
+/// (with its plates, under separations) goes out, as Print Preview's
+/// Print this sheet sends it; `None` prints every sheet.
+pub fn print_sheet(app: &mut App, st: &PrintState, only: Option<usize>) -> Result<String, String> {
     let mut doc = print_sheets(app, st);
+    if let Some(n) = only {
+        keep_one_sheet(&mut doc, n);
+    }
+    print_doc(app, st, doc)
+}
+
+/// File > Print with only the sheets `picked` (in that order, `None` a
+/// blank sheet): one side of a manual two-sided print.
+fn print_picked(
+    app: &mut App,
+    st: &PrintState,
+    picked: &[Option<usize>],
+) -> Result<String, String> {
+    let mut doc = print_sheets(app, st);
+    keep_sheets(&mut doc, picked);
+    print_doc(app, st, doc)
+}
+
+/// The sheets `doc` printed as `st` asks: separations, copies, and the
+/// destination.
+fn print_doc(app: &mut App, st: &PrintState, mut doc: Document) -> Result<String, String> {
+    // Each plate in a file of its own, named after its ink, beside the
+    // name chosen.
+    if st.separations && st.plate_files && matches!(st.destination, 1 | 2) {
+        return print_plate_files(app, st, &doc);
+    }
+    let plate_names: Vec<String> = plates(&doc).into_iter().map(|(_, n)| n).collect();
     if st.separations {
-        doc = separations_doc_without(&doc, &st.plates_off);
+        doc = separations_doc_without(&doc, &st.plates_off, st.skip_empty_plates);
     }
     let stem = app.document_title().trim_end_matches('*').to_string();
     // Files get their copies inside; the printer (lp) or the system
@@ -766,7 +1383,11 @@ pub fn print(app: &mut App, st: &PrintState) -> Result<String, String> {
                 ("pdf", "PDF")
             };
             let bytes = if ps {
-                postscript_level(tracedraw_io::eps::document_to_ps(&doc), st.ps_level).into_bytes()
+                let mut out = tracedraw_io::eps::document_to_ps(&doc);
+                if st.separations && st.screens {
+                    out = with_screens(&out, &page_screens(&doc, &plate_names, st));
+                }
+                postscript_level(out, st.ps_level).into_bytes()
             } else {
                 tracedraw_io::pdf::document_to_pdf(&doc)
             };
@@ -791,11 +1412,40 @@ pub fn print(app: &mut App, st: &PrintState) -> Result<String, String> {
                 // Print as bitmap: the sheets are already pictures of
                 // that resolution, sent as they are.
                 let bitmap_dpi = st.as_bitmap.then(|| st.bitmap_dpi.clamp(36.0, 1200.0));
+                // A PostScript printer on Windows can take the sheets as
+                // PostScript, its colours as written in CMYK (#4052); the
+                // job then holds its copies.
+                let postscript = (cfg!(target_os = "windows") && st.ps_to_printer && !st.as_bitmap)
+                    .then(|| {
+                        let mut ps_doc = doc.clone();
+                        if copies > 1 {
+                            repeat_copies(&mut ps_doc, copies.min(999) as usize, collate);
+                        }
+                        let mut out = tracedraw_io::eps::document_to_ps(&ps_doc);
+                        if st.separations && st.screens {
+                            out = with_screens(&out, &page_screens(&ps_doc, &plate_names, st));
+                        }
+                        postscript_level(out, st.ps_level).into_bytes()
+                    });
                 let msg = trf("status.printing_to", &[("name", &printer)]);
+                let progress = app.print_progress.clone();
+                progress.clear();
                 app.start_print_job(move || {
-                    print_on(&printer, &name, &doc, copies, collate, &stem, bitmap_dpi)
+                    let r = print_on(
+                        &printer, &name, &doc, copies, collate, &stem, bitmap_dpi, &progress,
+                        postscript,
+                    );
+                    progress.clear();
+                    r
                 });
                 return Ok(msg);
+            }
+            // Android's print service, its Save as PDF and the printers'
+            // plugins draw the PDF on a transparent bitmap, and some drop
+            // its alpha: what the sheet leaves unpainted came out black
+            // (#2663). The sheets go out on white paper.
+            if cfg!(target_os = "android") {
+                on_white_paper(&mut doc);
             }
             let pdf = tracedraw_io::pdf::document_to_pdf(&doc);
             if crate::files::WEB {
@@ -809,9 +1459,166 @@ pub fn print(app: &mut App, st: &PrintState) -> Result<String, String> {
     }
 }
 
+/// Each sheet of `doc` without a background of its own on opaque white
+/// paper: a reader that draws the PDF on a transparent bitmap and drops
+/// its alpha shows white, not black, where nothing is drawn (#2663).
+fn on_white_paper(doc: &mut Document) {
+    for page in doc.pages.iter_mut().filter(|p| p.background.is_none()) {
+        page.background = Some(tracedraw_core::Fill::Solid(tracedraw_core::Color::WHITE));
+    }
+}
+
+/// Separations with each plate in a file of its own (PDF or PostScript):
+/// the file name chosen gives each its name, the ink's name after it
+/// ("poster - Cyan.pdf").
+fn print_plate_files(app: &mut App, st: &PrintState, sheets: &Document) -> Result<String, String> {
+    let ps = st.destination == 2;
+    let (ext, filter) = if ps {
+        ("ps", "PostScript")
+    } else {
+        ("pdf", "PDF")
+    };
+    let names: Vec<String> = plates(sheets).into_iter().map(|(_, n)| n).collect();
+    let files: Vec<(String, Vec<u8>)> = plate_files(sheets, st)
+        .into_iter()
+        .map(|(name, mut doc)| {
+            if st.copies > 1 {
+                repeat_copies(&mut doc, st.copies.min(999) as usize, st.collate);
+            }
+            let bytes = if ps {
+                let mut out = tracedraw_io::eps::document_to_ps(&doc);
+                if st.screens {
+                    out = with_screens(&out, &page_screens(&doc, &names, st));
+                }
+                postscript_level(out, st.ps_level).into_bytes()
+            } else {
+                tracedraw_io::pdf::document_to_pdf(&doc)
+            };
+            (name, bytes)
+        })
+        .collect();
+    let stem = app.document_title().trim_end_matches('*').to_string();
+    crate::files::Dialog::new()
+        .add_filter(filter, &[ext])
+        .set_file_name(format!("{stem}.{ext}"))
+        .save_file(app, move |app, path| {
+            let mut written = Vec::new();
+            for (name, bytes) in files {
+                let to = plate_file_path(&path, &name);
+                if let Err(e) = crate::files::write(&to, bytes) {
+                    app.status = format!("{}: {e}", tr("dialog.print_failed"));
+                    return;
+                }
+                written.push(to.display().to_string());
+            }
+            app.status = trf("status.exported", &[("path", &written.join(", "))]);
+        });
+    Ok(String::new())
+}
+
+/// The plates of `sheets` as documents of their own, each named after
+/// its ink, in [`plates`] order: the plates unticked in Print Preview
+/// left out, and with Leave out empty plates each plate no sheet puts
+/// ink on. A sheet with no ink on a plate kept prints blank on it, so
+/// every file keeps the sheets in step.
+pub fn plate_files(sheets: &Document, st: &PrintState) -> Vec<(String, Document)> {
+    let all = plates(sheets);
+    let mut out = Vec::new();
+    for (i, (plate, name)) in all.iter().enumerate() {
+        if st.plates_off.contains(&i) {
+            continue;
+        }
+        if st.skip_empty_plates && !sheets.pages.iter().any(|p| plate_has_ink(p, *plate)) {
+            continue;
+        }
+        let others: Vec<usize> = (0..all.len()).filter(|&j| j != i).collect();
+        let mut doc = separations_doc_without(sheets, &others, false);
+        doc.title = format!("{} {name}", sheets.title);
+        out.push((name.clone(), doc));
+    }
+    out
+}
+
+/// The file of the plate `ink` beside `chosen`: its name with the ink's
+/// after it ("poster.pdf" and Cyan give "poster - Cyan.pdf").
+pub fn plate_file_path(chosen: &std::path::Path, ink: &str) -> std::path::PathBuf {
+    let stem = chosen
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ext = chosen
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    chosen.with_file_name(shared_file_name(&format!("{stem} - {ink}{ext}")))
+}
+
+/// The usual screen angle of plate `i` of [`plates`]: cyan 15°, magenta
+/// 75°, yellow 0°, black and the spot inks 45°, angles 30° apart for
+/// the strong inks so their dots make no moiré.
+pub fn default_screen_angle(i: usize) -> f64 {
+    match i {
+        0 => 15.0,
+        1 => 75.0,
+        2 => 0.0,
+        _ => 45.0,
+    }
+}
+
+/// The screen angle of plate `i`, named `name`: the one set by hand in
+/// the Print dialog, or its usual one.
+pub fn screen_angle(st: &PrintState, i: usize, name: &str) -> f64 {
+    st.screen_angles
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, a)| *a)
+        .unwrap_or_else(|| default_screen_angle(i))
+}
+
+/// The halftone screen (lines per inch, angle) of each page of the
+/// separations `sep`, whose pages are named after their ink (see
+/// `separations_doc_without`); `names` are the ink names of [`plates`].
+/// A page of no ink known gets none.
+pub fn page_screens(sep: &Document, names: &[String], st: &PrintState) -> Vec<Option<(f64, f64)>> {
+    let lpi = st.screen_lpi.clamp(10.0, 600.0);
+    sep.pages
+        .iter()
+        .map(|p| {
+            names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| p.name == **n || p.name.ends_with(&format!(" {n}")))
+                .max_by_key(|(_, n)| n.len())
+                .map(|(i, n)| (lpi, screen_angle(st, i, n)))
+        })
+        .collect()
+}
+
+/// PostScript `ps` with the halftone screen of each page set at its
+/// start, a round dot at the frequency and angle given.
+pub fn with_screens(ps: &str, screens: &[Option<(f64, f64)>]) -> String {
+    const MARK: &str = "%%EndPageSetup\n";
+    let mut out = String::with_capacity(ps.len() + screens.len() * 80);
+    let mut rest = ps;
+    let mut n = 0;
+    while let Some(i) = rest.find(MARK) {
+        out.push_str(&rest[..i + MARK.len()]);
+        rest = &rest[i + MARK.len()..];
+        if let Some(Some((lpi, angle))) = screens.get(n) {
+            out.push_str(&format!(
+                "{lpi} {angle} {{dup mul exch dup mul add 1 exch sub}} setscreen\n"
+            ));
+        }
+        n += 1;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The print PDF sent to the system printer `printer` (`lp`), with the
 /// copies the dialog asked for.
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 fn print_on(
     printer: &str,
     name: &str,
@@ -820,6 +1627,8 @@ fn print_on(
     collate: bool,
     title: &str,
     _bitmap_dpi: Option<f64>,
+    _progress: &crate::printers::PrintProgress,
+    _postscript: Option<Vec<u8>>,
 ) -> Result<String, String> {
     let pdf = tracedraw_io::pdf::document_to_pdf(doc);
     let dir = std::env::temp_dir().join("tracedraw-print");
@@ -838,6 +1647,7 @@ fn print_on(
 /// the job (#1404); `bitmap_dpi` (Print as bitmap) sends that resolution
 /// instead.
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn print_on(
     printer: &str,
     _name: &str,
@@ -846,20 +1656,112 @@ fn print_on(
     collate: bool,
     title: &str,
     bitmap_dpi: Option<f64>,
+    progress: &crate::printers::PrintProgress,
+    postscript: Option<Vec<u8>>,
 ) -> Result<String, String> {
+    // PostScript to a PostScript printer (#4052); any other printer
+    // takes the pictures below.
+    if let Some(ps) = postscript {
+        if crate::printers::print_postscript_windows(printer, &ps, title)? {
+            return Ok(trf("status.print_sent_printer", &[("name", printer)]));
+        }
+    }
     let dpi = bitmap_dpi
         .unwrap_or_else(|| windows_print_dpi(crate::printers::printer_resolution_windows(printer)));
-    let sheets: Vec<crate::printers::Sheet> = doc
-        .pages
-        .iter()
-        .map(|p| crate::printers::Sheet {
-            width: p.size.width,
-            height: p.size.height,
-            tiles: sheet_tiles(doc, p.id, dpi, PRINT_TILE_PIXELS).unwrap_or_default(),
-        })
-        .collect();
-    crate::printers::print_sheets_windows(printer, &sheets, dpi, copies, collate, title)?;
+    let dir = std::env::temp_dir().join("tracedraw-print");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let sheets = draw_sheets_to(&dir, doc, dpi, PRINT_TILE_PIXELS, progress)?;
+    crate::printers::print_sheets_windows(
+        printer, &dir, &sheets, dpi, copies, collate, title, progress,
+    )?;
     Ok(trf("status.print_sent_printer", &[("name", printer)]))
+}
+
+/// Every sheet of `doc` drawn at `dpi` into picture files in `dir`
+/// ([`sheet_tiles`]), in sheet order: each sheet's width and height in mm
+/// and its files. Each sheet's pictures are written as soon as it is
+/// drawn, so only the sheets being drawn are in memory however many
+/// there are (a print merge of 2000 sheets held them all), and several
+/// sheets are drawn at a time, sharing the `max_pixels` drawn at once.
+/// `progress` is told of each sheet drawn. On an error the files written
+/// are removed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn draw_sheets_to(
+    dir: &std::path::Path,
+    doc: &Document,
+    dpi: f64,
+    max_pixels: u64,
+    progress: &crate::printers::PrintProgress,
+) -> Result<Vec<(f64, f64, Vec<crate::printers::TileFile>)>, String> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    type Drawn = Option<(f64, f64, Vec<crate::printers::TileFile>)>;
+    let n = doc.pages.len();
+    progress.start(crate::printers::PrintProgress::DRAWING, n);
+    let workers = std::thread::available_parallelism()
+        .map(|c| c.get())
+        .unwrap_or(1)
+        .clamp(1, 4)
+        .min(n.max(1));
+    let each = (max_pixels / workers as u64).max(1);
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let drawn: std::sync::Mutex<Vec<Drawn>> = std::sync::Mutex::new((0..n).map(|_| None).collect());
+    let error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let work = || {
+        while !failed.load(Ordering::Relaxed) {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(page) = doc.pages.get(k) else {
+                break;
+            };
+            let mut files = Vec::new();
+            let mut wrote = Ok(());
+            for (t, tile) in sheet_tiles(doc, page.id, dpi, each)
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+            {
+                let path = dir.join(format!("sheet-{}-{}.png", k + 1, t + 1));
+                wrote = std::fs::write(&path, &tile.png);
+                files.push(crate::printers::TileFile {
+                    path,
+                    x: tile.x,
+                    y: tile.y,
+                    width: tile.width,
+                    height: tile.height,
+                });
+                if wrote.is_err() {
+                    break;
+                }
+            }
+            if let Ok(mut d) = drawn.lock() {
+                d[k] = Some((page.size.width, page.size.height, files));
+            }
+            if let Err(e) = wrote {
+                failed.store(true, Ordering::Relaxed);
+                if let Ok(mut slot) = error.lock() {
+                    slot.get_or_insert(e.to_string());
+                }
+                break;
+            }
+            progress.one_more();
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            s.spawn(work);
+        }
+        work();
+    });
+    let drawn = drawn.into_inner().map_err(|e| e.to_string())?;
+    if let Some(e) = error.into_inner().ok().flatten() {
+        for (_, _, files) in drawn.iter().flatten() {
+            for f in files {
+                let _ = std::fs::remove_file(&f.path);
+            }
+        }
+        return Err(e);
+    }
+    Ok(drawn.into_iter().flatten().collect())
 }
 
 /// The resolution sheets are drawn at for a Windows printer that says
@@ -902,6 +1804,7 @@ fn sheet_tiles(
             zoom,
             origin_x: 0.0,
             origin_y: h as f64,
+            stretch_y: 1.0,
         },
         ..Default::default()
     };
@@ -1136,25 +2039,20 @@ pub fn print_area<'a>(shapes: impl Iterator<Item = &'a tracedraw_core::Shape>) -
     ))
 }
 
-/// The copies of their end objects that the blends of `s` (and of the
-/// objects inside it) keep, in page space, moved by `t` along with `s`:
-/// a page-space transformation of the start object alone, with no end
-/// object to bring the copy up to date from (the end was not exported
-/// with the start), would otherwise leave the steps running to where the
-/// end used to be (#1541).
+/// The copies of their end objects that the blends of `s` keep, in the
+/// space `s` lies in (the page, for an object on a layer), moved by `t`
+/// along with `s`: a page-space transformation of the start object alone,
+/// with no end object to bring the copy up to date from (the end was not
+/// exported with the start), would otherwise leave the steps running to
+/// where the end used to be (#1541). The blends of the objects inside a
+/// group or a clip frame lie in its space and moved with it: moving their
+/// ends too sent their steps off by `t` again, so a blend in a clip frame
+/// exported as the selection came out as a staircase of steps (#3832).
 fn carry_blend_ends(s: &mut tracedraw_core::Shape, t: Affine) {
     for e in s.effects.iter_mut() {
         if let tracedraw_core::live::Effect::Blend { end, .. } = e {
             end.transform_by(t);
         }
-    }
-    match &mut s.kind {
-        ShapeKind::Group { children } => children.iter_mut().for_each(|c| carry_blend_ends(c, t)),
-        ShapeKind::ClipFrame { frame, contents } => {
-            carry_blend_ends(frame, t);
-            contents.iter_mut().for_each(|c| carry_blend_ends(c, t));
-        }
-        _ => {}
     }
 }
 
@@ -1270,18 +2168,24 @@ pub fn print_sheets(app: &App, st: &PrintState) -> Document {
     let src = app.engine.document();
     // Facing pages: each page printed with what its facing page holds
     // across the spine and in the bleed beside it (#1972); not for the
-    // selection alone, nor when Fit to page shrinks what runs off.
-    let mut doc = if (st.range == 3 && !app.selection.is_empty()) || st.fit_to_page {
+    // selection alone.
+    let selection = st.range == 3 && !app.selection.is_empty();
+    let mut doc = if selection {
         src.clone()
     } else {
         src.with_spread_overhangs(src.metadata.bleed)
     };
     let keep = printed_pages(app, st);
-    let mut i = 0;
-    doc.pages.retain(|_| {
-        i += 1;
-        keep.contains(&(i - 1))
-    });
+    if doc.master.iter().any(|l| l.page_range.is_some()) {
+        let indexes: Vec<_> = (0..doc.pages.len()).filter(|i| keep.contains(i)).collect();
+        doc = doc.with_master_layers_on_pages(&indexes);
+    } else {
+        let mut i = 0;
+        doc.pages.retain(|_| {
+            i += 1;
+            keep.contains(&(i - 1))
+        });
+    }
     // Selection: only the selected objects of the current page (none of
     // the master layers' others, no page background), and the area they
     // cover is the page printed: the layout, the sheet the size of the
@@ -1296,7 +2200,12 @@ pub fn print_sheets(app: &App, st: &PrintState) -> Document {
             for layer in page.layers.iter_mut() {
                 layer.shapes.retain(picked);
             }
-            selection_as_page(page, &mut doc.master);
+            // On the drawing's page (#3806): the objects stay where they
+            // stand on a page of its size, so they print in their place
+            // on the paper.
+            if !st.selection_on_page {
+                selection_as_page(page, &mut doc.master);
+            }
         }
     }
     // The pages' background colour stays on screen when it is not to be
@@ -1306,26 +2215,42 @@ pub fn print_sheets(app: &App, st: &PrintState) -> Document {
             page.background = None;
         }
     }
-    // Fit to page: objects running off the page (the selection, when
-    // that is printed) shrink to fit inside it, centred, rather than
-    // being cut at its edge (#534).
-    if st.fit_to_page {
+    // Fit to page with the selection printed: the selection shrinks to
+    // fit the page, centred, rather than being cut at its edge (#534).
+    // Printing pages, Fit to page scales the page itself to the paper
+    // (`imposition::Options::fit`) and what runs off a page stays cut at
+    // its edge, as on screen: pulling it in shrank the page's own objects
+    // and moved them off their place (#2678).
+    if st.fit_to_page && selection && !st.selection_on_page {
         for page in doc.pages.iter_mut() {
-            fit_contents_to_page(page, st.range == 3);
+            fit_contents_to_page(page, true);
         }
     }
-    for page in doc.pages.iter_mut() {
-        for layer in page.layers.iter_mut() {
-            for s in layer.shapes.iter_mut() {
-                if st.spot_to_cmyk {
-                    map_colors(s, &spot_as_cmyk);
-                }
-                if st.text_black {
-                    text_in_black(s);
-                }
-                if st.overprint_black {
-                    overprint_black(s);
-                }
+    // The master layers' objects print on the pages too, and the pages'
+    // backgrounds: they were left out, so a spot ink there stayed a spot
+    // ink and text there kept its colour.
+    if st.spot_to_cmyk {
+        for page in doc.pages.iter_mut() {
+            if let Some(bg) = &mut page.background {
+                map_fill_colors(bg, &spot_as_cmyk);
+            }
+        }
+    }
+    let layers = doc
+        .pages
+        .iter_mut()
+        .flat_map(|p| p.layers.iter_mut())
+        .chain(doc.master.iter_mut());
+    for layer in layers {
+        for s in layer.shapes.iter_mut() {
+            if st.spot_to_cmyk {
+                map_colors(s, &spot_as_cmyk);
+            }
+            if st.text_black {
+                text_in_black(s);
+            }
+            if st.overprint_black {
+                overprint_black(s);
             }
         }
     }
@@ -1380,6 +2305,23 @@ pub fn print_sheets(app: &App, st: &PrintState) -> Document {
     if st.grayscale && !st.separations {
         grayscale_doc(&mut doc);
     }
+    // The printer's colour profile (#3374): composite colours and
+    // pictures as the printer needs them, for printers whose colour the
+    // driver does not manage (sublimation, for one).
+    if !st.grayscale && !st.separations {
+        if let Some(t) = st
+            .output_profile
+            .as_deref()
+            .and_then(|p| printer_transform(p, st.output_intent))
+        {
+            printer_profile_doc(&mut doc, &t);
+        }
+    }
+    // Tile: each sheet (fitted to the pages, mirrored or inverted as a
+    // whole) cut into tiles of the paper, a poster.
+    if st.tile {
+        doc = crate::imposition::tile_sheets(&doc, &st.tiling());
+    }
     // Reverse order (#1394, #1571): the last sheet first, so a stack
     // printed face up, or the backs of printed sheets, come out in order.
     if st.reverse_order {
@@ -1415,10 +2357,28 @@ fn gray_of(c: tracedraw_core::Color) -> tracedraw_core::Color {
 /// pixels). The colours are found wherever the document keeps one, by
 /// walking the objects' serialized form, so no kind of object is missed.
 pub fn grayscale_doc(doc: &mut Document) {
-    fn walk(v: &mut serde_json::Value) {
+    map_doc_colors(doc, &gray_of, &|img| crate::bitmap_fx::encode_gray(img));
+}
+
+/// Every colour the sheets hold (fills, outlines, text, gradients,
+/// meshes, patterns, effects, shadows and lenses) through `color`, and
+/// every picture through `picture` (its new PNG; `None` leaves it). A
+/// CMYK picture's own inks are left out, so it prints from the new
+/// pixels. The colours are found wherever the document keeps one, by
+/// walking the objects' serialized form, so no kind of object is missed.
+pub fn map_doc_colors(
+    doc: &mut Document,
+    color: &dyn Fn(tracedraw_core::Color) -> tracedraw_core::Color,
+    picture: &dyn Fn(&image::RgbaImage) -> Option<Vec<u8>>,
+) {
+    type Maps<'a> = (
+        &'a dyn Fn(tracedraw_core::Color) -> tracedraw_core::Color,
+        &'a dyn Fn(&image::RgbaImage) -> Option<Vec<u8>>,
+    );
+    fn walk(v: &mut serde_json::Value, f: Maps) {
         use serde_json::Value;
         match v {
-            Value::Array(a) => a.iter_mut().for_each(walk),
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, f)),
             Value::Object(m) => {
                 if m.get("model").is_some_and(Value::is_string) {
                     if let Ok(c) =
@@ -1427,13 +2387,13 @@ pub fn grayscale_doc(doc: &mut Document) {
                         // A colour can share its object with the tag of
                         // what holds it (a solid fill is `{"fill":
                         // "solid", "model": ...}`): only its own keys go.
-                        if let (Ok(Value::Object(was)), Ok(Value::Object(gray))) =
-                            (serde_json::to_value(c), serde_json::to_value(gray_of(c)))
+                        if let (Ok(Value::Object(was)), Ok(Value::Object(new))) =
+                            (serde_json::to_value(c), serde_json::to_value((f.0)(c)))
                         {
                             for k in was.keys() {
                                 m.remove(k);
                             }
-                            m.extend(gray);
+                            m.extend(new);
                         }
                         return;
                     }
@@ -1443,37 +2403,127 @@ pub fn grayscale_doc(doc: &mut Document) {
                 if let Some(Value::String(b64)) = m.get_mut("png") {
                     use base64::Engine;
                     let engine = base64::engine::general_purpose::STANDARD;
-                    let gray = engine
+                    let new = engine
                         .decode(b64.as_bytes())
                         .ok()
                         .and_then(|png| crate::bitmap_fx::decode(&png))
-                        .and_then(|img| crate::bitmap_fx::encode_gray(&img));
-                    if let Some(gray) = gray {
-                        *b64 = engine.encode(gray);
+                        .and_then(|img| (f.1)(&img));
+                    if let Some(new) = new {
+                        *b64 = engine.encode(new);
                         // The picture's effects stay as printed, not
-                        // worked out again from the colour original.
+                        // worked out again from the original.
                         m.remove("fx");
                     }
                 }
-                m.values_mut().for_each(walk);
+                m.values_mut().for_each(|x| walk(x, f));
             }
             _ => {}
         }
     }
-    fn gray<T: serde::Serialize + serde::de::DeserializeOwned>(x: &mut T) {
+    fn map<T: serde::Serialize + serde::de::DeserializeOwned>(x: &mut T, f: Maps) {
         let Ok(mut v) = serde_json::to_value(&*x) else {
             return;
         };
-        walk(&mut v);
+        walk(&mut v, f);
         match serde_json::from_value(v) {
             Ok(back) => *x = back,
-            Err(e) => log::warn!("grayscale print: {e}"),
+            Err(e) => log::warn!("print colours: {e}"),
         }
     }
     for page in doc.pages.iter_mut() {
-        gray(page);
+        map(page, (color, picture));
     }
-    gray(&mut doc.master);
+    map(&mut doc.master, (color, picture));
+}
+
+/// The colour profile of the printer the composite output is converted
+/// to (#3374): from the drawing's colours, as sRGB, to the device values
+/// of the RGB or CMYK profile at `path`. `None` when the file is not a
+/// profile that can be printed to.
+pub fn printer_transform(
+    path: &str,
+    intent: tracedraw_core::icc::Intent,
+) -> Option<tracedraw_core::icc::Transform> {
+    use tracedraw_core::icc::{ColorSpace, Profile, Transform};
+    let bytes = std::fs::read(path).ok()?;
+    let dst = Profile::parse(&bytes).ok()?;
+    if !matches!(dst.color_space(), ColorSpace::Rgb | ColorSpace::Cmyk) {
+        return None;
+    }
+    Transform::new(&Profile::srgb(), &dst, intent, true)
+}
+
+/// Every colour and picture of the sheets converted through the
+/// printer's profile `t` (#3374): a colour becomes the RGB or CMYK
+/// values the printer needs for it; pictures go through it pixel by
+/// pixel with an RGB profile (with a CMYK one they go as RGB, back from
+/// the printer's CMYK, so they print as the profile would have them).
+/// The registration colour stays: it prints on every plate.
+pub fn printer_profile_doc(doc: &mut Document, t: &tracedraw_core::icc::Transform) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use tracedraw_core::icc::ColorSpace;
+    use tracedraw_core::Color;
+    let cmyk = t.output_space() == ColorSpace::Cmyk;
+    let device = |rgb: [u8; 3]| -> Vec<f32> {
+        t.transform(&rgb.map(|v| f32::from(v) / 255.0))
+            .into_iter()
+            .map(|v| v.clamp(0.0, 1.0))
+            .collect()
+    };
+    let color = |c: Color| -> Color {
+        if matches!(c, Color::Registration) {
+            return c;
+        }
+        let d = device(c.to_rgb8());
+        match (cmyk, d.as_slice()) {
+            (true, [c, m, y, k, ..]) => Color::Cmyk {
+                c: *c,
+                m: *m,
+                y: *y,
+                k: *k,
+            },
+            (false, [r, g, b, ..]) => {
+                let v = |x: f32| (x * 255.0).round() as u8;
+                Color::rgb8(v(*r), v(*g), v(*b))
+            }
+            _ => c,
+        }
+    };
+    // A picture's pixels, each colour worked out once.
+    let seen: RefCell<HashMap<[u8; 3], [u8; 3]>> = RefCell::new(HashMap::new());
+    let pixel = |rgb: [u8; 3]| -> [u8; 3] {
+        if let Some(out) = seen.borrow().get(&rgb) {
+            return *out;
+        }
+        let d = device(rgb);
+        let v = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let out = match (cmyk, d.as_slice()) {
+            (false, [r, g, b, ..]) => [v(*r), v(*g), v(*b)],
+            (true, [c, m, y, k, ..]) => {
+                let [r, g, b] = Color::Cmyk {
+                    c: *c,
+                    m: *m,
+                    y: *y,
+                    k: *k,
+                }
+                .to_rgb8();
+                [r, g, b]
+            }
+            _ => rgb,
+        };
+        seen.borrow_mut().insert(rgb, out);
+        out
+    };
+    let picture = |img: &image::RgbaImage| -> Option<Vec<u8>> {
+        let mut out = img.clone();
+        for p in out.pixels_mut() {
+            let [r, g, b] = pixel([p[0], p[1], p[2]]);
+            p.0 = [r, g, b, p[3]];
+        }
+        crate::bitmap_fx::encode(&out)
+    };
+    map_doc_colors(doc, &color, &picture);
 }
 
 /// A spot ink's colour as its CMYK mix at the tint.
@@ -1506,6 +2556,10 @@ fn text_in_black(s: &mut tracedraw_core::Shape) {
             for sp in spans.iter_mut() {
                 if sp.fill.is_some() {
                     sp.fill = Some(Fill::Solid(Color::BLACK));
+                }
+                // A character's own outline too: it kept its colour.
+                if let Some(st) = &mut sp.outline {
+                    st.color = Color::BLACK;
                 }
             }
         }
@@ -1552,7 +2606,7 @@ fn sheet_pixels(
     id: tracedraw_core::PageId,
     dpi: f64,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    let pm = tracedraw_render::render_page_image(doc, id, dpi)?;
+    let pm = tracedraw_render::render_page_export_image(doc, id, dpi)?;
     let mut white = tiny_skia::Pixmap::new(pm.width(), pm.height())?;
     white.fill(tiny_skia::Color::WHITE);
     white.draw_pixmap(
@@ -1724,6 +2778,31 @@ pub fn inks_page(
     p
 }
 
+/// How far the printable objects on the pages run past their page's
+/// edges (#4071), in mm, up to the 50 mm a bleed can take: a background
+/// made larger than its page to bleed. Objects that don't touch their
+/// page (beside it on the desktop) don't count.
+pub fn page_overhang(doc: &Document) -> f64 {
+    let mut most: f64 = 0.0;
+    for page in &doc.pages {
+        let r = Rect::from_origin_size((0.0, 0.0), page.size);
+        for layer in page.layers.iter().filter(|l| l.visible && l.printable) {
+            for sh in &layer.shapes {
+                let b = sh.bounds();
+                if !b.is_finite() || b.intersect(r).area() <= 0.0 {
+                    continue;
+                }
+                let past = (r.x0 - b.x0)
+                    .max(r.y0 - b.y0)
+                    .max(b.x1 - r.x1)
+                    .max(b.y1 - r.y1);
+                most = most.max(past);
+            }
+        }
+    }
+    (most.clamp(0.0, 50.0) * 10.0).round() / 10.0
+}
+
 /// The print layout for the Print dialog's settings: the imposition, the
 /// sheet, the bleed and the marks.
 pub fn print_layout(app: &App, st: &PrintState, doc: &Document) -> crate::imposition::Options {
@@ -1740,7 +2819,13 @@ pub fn print_layout(app: &App, st: &PrintState, doc: &Document) -> crate::imposi
     let tz = crate::time_tracker::local_zone();
     crate::imposition::Options {
         layout: st.layout(),
-        sheet: st.sheet_size_for(first),
+        // Tiled, the sheet fits the pages and the paper's size and
+        // margins go to the tiles.
+        sheet: if st.tile {
+            None
+        } else {
+            st.sheet_size_for(first)
+        },
         gutter: st.gutter.max(0.0),
         gutter_y: Some(st.gutter_y.max(0.0)),
         order: crate::imposition::PageOrder::from_index(st.page_order),
@@ -1753,20 +2838,31 @@ pub fn print_layout(app: &App, st: &PrintState, doc: &Document) -> crate::imposi
         back_side: st.back_side,
         keep_size: st.keep_size,
         info_offset: st.info_offset,
-        paper_margins: st.margins,
+        paper_margins: if st.tile { [0.0; 4] } else { st.margins },
         // Moved and stretched in Print Preview, the whole page with its
         // clip, clear of the printer's margins (#536, #595).
         page_offset: st.art_offset,
         page_stretch: st.art_stretch,
+        page_rotation: st.art_rotation,
+        cell_rotation: st.cell_rotation.clone(),
+        cell_order: st.cell_order.clone(),
         stretch_fit: st.stretch_fit,
+        fit: st.fit_to_page,
         booklet: st.booklet(),
         marks: crate::imposition::Marks {
             crop: st.crop_marks,
+            bleed: false,
             registration: st.registration_marks,
             color_bars: st.color_bars,
             densitometer: st.densitometer,
             page_info: st.page_info,
             page_numbers: st.page_numbers,
+        },
+        crop: crate::imposition::CropStyle {
+            length: st.crop_length,
+            offset: st.crop_offset,
+            width: st.crop_width,
+            between: st.crop_between,
         },
         title: if st.info_text.trim().is_empty() {
             app.document_name()
@@ -1783,32 +2879,27 @@ pub fn map_colors(
     s: &mut tracedraw_core::Shape,
     f: &dyn Fn(tracedraw_core::Color) -> tracedraw_core::Color,
 ) {
-    fn fill(
-        x: &mut tracedraw_core::Fill,
-        f: &dyn Fn(tracedraw_core::Color) -> tracedraw_core::Color,
-    ) {
-        use tracedraw_core::{Fill, Pattern};
-        match x {
-            Fill::Solid(c) => *c = f(*c),
-            Fill::Fountain(g) => g.stops.iter_mut().for_each(|s| s.color = f(s.color)),
-            Fill::Mesh(m) => m.nodes.iter_mut().for_each(|n| n.color = f(n.color)),
-            Fill::Pattern(Pattern::TwoColor { front, back, .. }) => {
-                *front = f(*front);
-                *back = f(*back);
-            }
-            _ => {}
-        }
-    }
+    let fill = map_fill_colors;
     fill(&mut s.fill, f);
     if let Some(st) = &mut s.stroke {
         st.color = f(st.color);
     }
     // The copy of its end object a blend keeps: the steps run to the
-    // end's colour as mapped (#1541).
+    // end's colour as mapped (#1541). The colours of the other effects
+    // (a contour's last step, an extrusion's shades, glows, shadows and
+    // the rest) and of the drop shadow go too: they were left as they
+    // were, so a contour or a shadow printed in colour on every plate of
+    // the separations and kept its spot ink with Convert spot colours to
+    // CMYK.
     for e in s.effects.iter_mut() {
         if let tracedraw_core::live::Effect::Blend { end, .. } = e {
             map_colors(end, f);
+        } else {
+            map_colors_within(e, f);
         }
+    }
+    if let Some(sh) = &mut s.shadow {
+        sh.color = f(sh.color);
     }
     match &mut s.kind {
         ShapeKind::Group { children } => children.iter_mut().for_each(|c| map_colors(c, f)),
@@ -1821,9 +2912,77 @@ pub fn map_colors(
                 if let Some(x) = &mut sp.fill {
                     fill(x, f);
                 }
+                if let Some(x) = &mut sp.background {
+                    fill(x, f);
+                }
+                if let Some(st) = &mut sp.outline {
+                    st.color = f(st.color);
+                }
             }
         }
         _ => {}
+    }
+}
+
+/// The colours of a fill mapped through `f`.
+fn map_fill_colors(
+    x: &mut tracedraw_core::Fill,
+    f: &dyn Fn(tracedraw_core::Color) -> tracedraw_core::Color,
+) {
+    use tracedraw_core::{Fill, Pattern};
+    match x {
+        Fill::Solid(c) => *c = f(*c),
+        Fill::Fountain(g) => g.stops.iter_mut().for_each(|s| s.color = f(s.color)),
+        Fill::Mesh(m) => m.nodes.iter_mut().for_each(|n| n.color = f(n.color)),
+        Fill::Pattern(Pattern::TwoColor { front, back, .. }) => {
+            *front = f(*front);
+            *back = f(*back);
+        }
+        _ => {}
+    }
+}
+
+/// Every colour `x` holds, wherever it keeps one, mapped through `f`,
+/// found by walking its serialized form (as `grayscale_doc` does), so no
+/// effect's colour is missed.
+fn map_colors_within<T: serde::Serialize + serde::de::DeserializeOwned>(
+    x: &mut T,
+    f: &dyn Fn(tracedraw_core::Color) -> tracedraw_core::Color,
+) {
+    fn walk(v: &mut serde_json::Value, f: &dyn Fn(tracedraw_core::Color) -> tracedraw_core::Color) {
+        use serde_json::Value;
+        match v {
+            Value::Array(a) => a.iter_mut().for_each(|v| walk(v, f)),
+            Value::Object(m) => {
+                if m.get("model").is_some_and(Value::is_string) {
+                    if let Ok(c) =
+                        serde_json::from_value::<tracedraw_core::Color>(Value::Object(m.clone()))
+                    {
+                        // Only the colour's own keys go: it can share its
+                        // object with the tag of what holds it.
+                        if let (Ok(Value::Object(was)), Ok(Value::Object(new))) =
+                            (serde_json::to_value(c), serde_json::to_value(f(c)))
+                        {
+                            for k in was.keys() {
+                                m.remove(k);
+                            }
+                            m.extend(new);
+                        }
+                        return;
+                    }
+                }
+                m.values_mut().for_each(|v| walk(v, f));
+            }
+            _ => {}
+        }
+    }
+    let Ok(mut v) = serde_json::to_value(&*x) else {
+        return;
+    };
+    walk(&mut v, f);
+    match serde_json::from_value(v) {
+        Ok(back) => *x = back,
+        Err(e) => log::warn!("colours of an effect: {e}"),
     }
 }
 
@@ -1838,15 +2997,72 @@ fn invert_colors(s: &mut tracedraw_core::Shape) {
 /// Colour separations with every plate.
 #[cfg(test)]
 fn separations_doc(doc: &Document) -> Document {
-    separations_doc_without(doc, &[])
+    separations_doc_without(doc, &[], false)
+}
+
+/// Whether `plate` of `page` takes any ink: a colour with coverage on
+/// that plate, or a picture (its inks not looked into, so it counts on
+/// every plate); the registration colour the marks are drawn in does not
+/// count.
+pub fn plate_has_ink(page: &tracedraw_core::document::Page, plate: Plate) -> bool {
+    use tracedraw_core::{Color, Fill};
+    let inked = std::cell::Cell::new(false);
+    let look = |c: Color| -> Color {
+        let v = match (plate, c) {
+            (_, Color::Registration) => 0.0,
+            (Plate::Spot(id), Color::Spot { ink, tint, .. }) if ink == id => tint,
+            (Plate::Spot(_), _) | (Plate::Process(_), Color::Spot { .. }) => 0.0,
+            (Plate::Process(i), _) => match c.convert_to("CMYK") {
+                Color::Cmyk { c, m, y, k } => [c, m, y, k].get(i).copied().unwrap_or(0.0),
+                _ => 0.0,
+            },
+        };
+        if v > 1e-6 {
+            inked.set(true);
+        }
+        c
+    };
+    fn has_picture(s: &tracedraw_core::Shape) -> bool {
+        match &s.kind {
+            ShapeKind::Bitmap { .. } => true,
+            ShapeKind::Group { children } => children.iter().any(has_picture),
+            ShapeKind::ClipFrame { frame, contents } => {
+                has_picture(frame) || contents.iter().any(has_picture)
+            }
+            _ => false,
+        }
+    }
+    for layer in &page.layers {
+        for s in &layer.shapes {
+            if has_picture(s) {
+                return true;
+            }
+            let mut s = s.clone();
+            if matches!(
+                s.fill,
+                Fill::Texture(_) | Fill::Pattern(_) | Fill::Procedural(_)
+            ) {
+                if let Some(c) = s.fill.preview_color() {
+                    s.fill = Fill::Solid(c);
+                }
+            }
+            map_colors(&mut s, &look);
+            if inked.get() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Colour separations: one grey page per sheet and plate (the four
 /// process inks, then each spot ink), each the grey of that ink's
 /// coverage; a spot colour prints on its own plate only, at its tint.
 /// The plates at the indices `off` (in [`plates`] order), those unticked
-/// in Print Preview, are left out (#846).
-fn separations_doc_without(doc: &Document, off: &[usize]) -> Document {
+/// in Print Preview, are left out (#846); with `skip_empty` so is each
+/// sheet's plate that takes no ink ([`plate_has_ink`]), a sheet with no
+/// ink at all keeping its first plate.
+fn separations_doc_without(doc: &Document, off: &[usize], skip_empty: bool) -> Document {
     let size = doc
         .pages
         .first()
@@ -1862,7 +3078,15 @@ fn separations_doc_without(doc: &Document, off: &[usize]) -> Document {
         .map(|(_, p)| p)
         .collect();
     for page in &doc.pages {
-        for (plate, name) in &plates {
+        let inked: Vec<bool> = plates
+            .iter()
+            .map(|(plate, _)| !skip_empty || plate_has_ink(page, *plate))
+            .collect();
+        let any = inked.iter().any(|i| *i);
+        for (n, (plate, name)) in plates.iter().enumerate() {
+            if !inked[n] && (any || n > 0) {
+                continue;
+            }
             let mut p = plate_page(page, *plate);
             p.name = format!("{} {}", page.name, name);
             let mut ids = sep.ids().clone();
@@ -2144,9 +3368,11 @@ fn user_dir(env: &str, name: &str) -> Option<std::path::PathBuf> {
 // ----- print merge ---------------------------------------------------------------
 
 /// The text of a data file as spreadsheets save it: UTF-8 (with or
-/// without the byte order mark), UTF-16 with its mark (Excel's Unicode
-/// Text), else code page 1252 (Excel's CSV on Windows), which failed to
-/// read as UTF-8 (#495).
+/// without the byte order mark), UTF-16 with its mark (Unicode Text), or
+/// the legacy Windows/CJK code page that matches the byte patterns and
+/// active language (CP1251 for Cyrillic, GBK/Shift-JIS/Big5/EUC-KR for
+/// CJK, CP1250..1258/874 for European/Middle-Eastern/Thai CSVs, and
+/// CP1252 by default, #495).
 pub fn decode_text(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(rest).into_owned();
@@ -2170,13 +3396,78 @@ pub fn decode_text(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         return utf16(rest, false);
     }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => bytes
-            .iter()
-            .map(|&b| crate::ui::glyphs_docker::from_cp1252(b).unwrap_or('\u{FFFD}'))
-            .collect(),
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
     }
+    decode_legacy_csv_bytes(bytes)
+}
+
+fn decode_legacy_csv_bytes(bytes: &[u8]) -> String {
+    use encoding_rs::*;
+    let cp1252_hole = |b: u8| matches!(b, 0x81 | 0x8D | 0x8F | 0x90 | 0x9D);
+    let is_cyr = |b: u8| b >= 0xC0 || b == 0xA8 || b == 0xB8;
+    let mut pure_cyr_words = 0usize;
+    let mut mixed_words = 0usize;
+    for word in bytes.split(|&b| b.is_ascii_whitespace() || b.is_ascii_punctuation()) {
+        let cyr = word.iter().filter(|&&b| is_cyr(b)).count();
+        if cyr == 0 {
+            continue;
+        }
+        let asc = word.iter().filter(|&&b| b.is_ascii_alphabetic()).count();
+        if asc > 0 {
+            mixed_words += 1;
+        } else if cyr >= 2 {
+            pure_cyr_words += 1;
+        }
+    }
+    let has_holes = bytes.iter().any(|&b| cp1252_hole(b));
+    let lang = crate::i18n::language();
+
+    // Language-preferred multibyte or single-byte encoding when it decodes
+    // without replacement errors and the input is not mixed-Latin CP1252.
+    if mixed_words == 0 {
+        let lang_enc: Option<&'static Encoding> = match lang.as_str() {
+            "ru" if pure_cyr_words > 0 || has_holes => Some(WINDOWS_1251),
+            "zh-CN" => Some(GBK),
+            "zh-TW" => Some(BIG5),
+            "ja" => Some(SHIFT_JIS),
+            "cs" | "pl" if has_holes => Some(WINDOWS_1250),
+            "tr" if has_holes => Some(WINDOWS_1254),
+            "vi" if has_holes => Some(WINDOWS_1258),
+            "ar" if has_holes => Some(WINDOWS_1256),
+            _ => None,
+        };
+        if let Some(enc) = lang_enc {
+            let (cow, _, had_errors) = enc.decode(bytes);
+            if !had_errors {
+                return cow.into_owned();
+            }
+        }
+    }
+
+    // Multibyte CJK without replacement errors when CP1252 has holes or
+    // dense C1 bytes (`0x81..=0x9F` outside `0x80` Euro).
+    let c1_non_euro = bytes
+        .iter()
+        .filter(|&&b| (0x81..=0x9F).contains(&b))
+        .count();
+    if has_holes || (c1_non_euro >= 2 && mixed_words == 0) {
+        for enc in [SHIFT_JIS, GBK, EUC_KR, BIG5] {
+            let (cow, _, had_errors) = enc.decode(bytes);
+            if !had_errors {
+                return cow.into_owned();
+            }
+        }
+    }
+
+    if pure_cyr_words > 0 && pure_cyr_words > mixed_words {
+        return WINDOWS_1251.decode_without_bom_handling(bytes).0.into_owned();
+    }
+
+    bytes
+        .iter()
+        .map(|&b| crate::ui::glyphs_docker::from_cp1252(b).unwrap_or('\u{FFFD}'))
+        .collect()
 }
 
 /// Records of a CSV text: the first row names the fields; the separator
@@ -2207,19 +3498,118 @@ pub fn parse_csv(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
 
 // ----- find and replace ----------------------------------------------------------
 
-fn matches_text(hay: &str, needle: &str, match_case: bool, whole_word: bool) -> bool {
-    if needle.is_empty() {
-        return false;
+pub(crate) fn matches_text(hay: &str, needle: &str, match_case: bool, whole_word: bool) -> bool {
+    let want = find_codes(needle);
+    let letters: Vec<char> = hay.chars().collect();
+    !find_matches(&letters, &want, match_case, whole_word).is_empty()
+}
+
+/// One thing a Find looks for: a letter, or a run of two or more spaces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Want {
+    Char(char),
+    /// `^w`: two or more spaces in a row, all of them (#3679).
+    Spaces,
+}
+
+/// What a Find field asks for, its special characters read (#3679):
+/// `^p` a paragraph break (Enter), `^l` a line break (Shift+Enter), `^t`
+/// a tab, `^s` a non-breaking space, `^w` two or more spaces in a row and
+/// `^^` a caret. Any other caret stays as typed.
+pub(crate) fn find_codes(s: &str) -> Vec<Want> {
+    let mut out = Vec::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '^' {
+            out.push(Want::Char(c));
+            continue;
+        }
+        let code = match it.peek() {
+            Some('p') => Want::Char('\n'),
+            Some('l') => Want::Char('\u{2028}'),
+            Some('t') => Want::Char('\t'),
+            Some('s') => Want::Char('\u{00A0}'),
+            Some('w') => Want::Spaces,
+            Some('^') => Want::Char('^'),
+            _ => {
+                out.push(Want::Char('^'));
+                continue;
+            }
+        };
+        it.next();
+        out.push(code);
     }
-    let (h, n) = if match_case {
-        (hay.to_string(), needle.to_string())
-    } else {
-        (hay.to_lowercase(), needle.to_lowercase())
+    out
+}
+
+/// A Replace field with its special characters read as in
+/// [`find_codes`]; `^w` puts one space (#3679).
+pub(crate) fn replace_codes(s: &str) -> String {
+    find_codes(s)
+        .into_iter()
+        .map(|w| match w {
+            Want::Char(c) => c,
+            Want::Spaces => ' ',
+        })
+        .collect()
+}
+
+/// Where `want` is found in `letters`, first letter and length, each
+/// match after the one before it. Letters match one for one, ignoring
+/// case unless `match_case`; with `whole_word` a match has no letter or
+/// digit right before or after it.
+pub(crate) fn find_matches(
+    letters: &[char],
+    want: &[Want],
+    match_case: bool,
+    whole_word: bool,
+) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    if want.is_empty() {
+        return found;
+    }
+    let same = |a: char, b: char| a == b || (!match_case && a.to_lowercase().eq(b.to_lowercase()));
+    let word = |at: Option<&char>| at.is_some_and(|c| c.is_alphanumeric());
+    let length_at = |i: usize| -> Option<usize> {
+        let mut j = i;
+        for w in want {
+            match *w {
+                Want::Char(c) => {
+                    if j < letters.len() && same(letters[j], c) {
+                        j += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                Want::Spaces => {
+                    let from = j;
+                    while j < letters.len() && letters[j] == ' ' {
+                        j += 1;
+                    }
+                    if j - from < 2 {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(j - i)
     };
-    if !whole_word {
-        return h.contains(&n);
+    let mut i = 0;
+    while i < letters.len() {
+        let hit = length_at(i).filter(|n| {
+            !(whole_word
+                && (word(i.checked_sub(1).and_then(|p| letters.get(p)))
+                    || word(letters.get(i + n))))
+        });
+        match hit {
+            Some(n) => {
+                found.push((i, n));
+                i += n;
+            }
+            None => i += 1,
+        }
     }
-    h.split(|c: char| !c.is_alphanumeric()).any(|w| w == n)
+    found
 }
 
 /// Find text objects containing `needle` (kind 0) or objects whose kind or
@@ -2271,11 +3661,16 @@ pub fn find_shapes(
             _ => {}
         }
     }
+    // Only top-level objects are selectable: a text found inside a group
+    // or a frame selects the object it is in (it was left out, so Find
+    // found no grouped text).
     for s in page.layers.iter().flat_map(|l| &l.shapes) {
-        walk(s, needle, kind, match_case, whole_word, &mut out);
+        let mut hits = Vec::new();
+        walk(s, needle, kind, match_case, whole_word, &mut hits);
+        if !hits.is_empty() {
+            out.push(s.id);
+        }
     }
-    // Only top-level ids are selectable; keep those.
-    out.retain(|id| app.doc().shape(*id).is_ok());
     out
 }
 
@@ -2287,46 +3682,61 @@ pub fn replace_text(
     whole_word: bool,
     all: bool,
 ) {
-    let ids = find_shapes(app, needle, 0, match_case, whole_word);
-    let ids: Vec<ShapeId> = if all {
-        ids
-    } else {
-        ids.into_iter().take(1).collect()
+    let Ok(page) = app.doc().page(app.page) else {
+        return;
     };
-    let mut cmds = Vec::new();
-    for id in ids {
-        let Some(s) = app.doc().find_shape(id).cloned() else {
-            continue;
-        };
-        if let ShapeKind::Text {
-            spans,
-            origin,
-            frame,
-            align,
-            para,
-            on_path,
-        } = s.kind
-        {
-            let new_spans: Vec<TextSpan> = spans
-                .into_iter()
-                .map(|sp| TextSpan {
-                    text: replace_in(&sp.text, needle, replacement, match_case, whole_word),
-                    ..sp
-                })
-                .collect();
-            cmds.push(Command::SetShapeKind {
-                shape: id,
-                kind: ShapeKind::Text {
-                    spans: new_spans,
-                    origin,
-                    frame,
-                    align,
-                    para,
-                    on_path,
-                },
-            });
+    // The texts that hold `needle`, inside groups and frames too, each
+    // with its runs changed: Find and Replace found the texts of a group
+    // and replaced nothing in them.
+    let mut changed: Vec<(ShapeId, ShapeKind)> = Vec::new();
+    fn walk(
+        s: &tracedraw_core::Shape,
+        find: &dyn Fn(&[TextSpan]) -> Option<Vec<TextSpan>>,
+        out: &mut Vec<(ShapeId, ShapeKind)>,
+    ) {
+        match &s.kind {
+            ShapeKind::Text {
+                spans,
+                origin,
+                frame,
+                align,
+                para,
+                on_path,
+            } => {
+                if let Some(spans) = find(spans) {
+                    out.push((
+                        s.id,
+                        ShapeKind::Text {
+                            spans,
+                            origin: *origin,
+                            frame: *frame,
+                            align: *align,
+                            para: para.clone(),
+                            on_path: on_path.clone(),
+                        },
+                    ));
+                }
+            }
+            ShapeKind::Group { children } => children.iter().for_each(|c| walk(c, find, out)),
+            ShapeKind::ClipFrame { frame, contents } => {
+                walk(frame, find, out);
+                contents.iter().for_each(|c| walk(c, find, out));
+            }
+            _ => {}
         }
     }
+    let find =
+        |spans: &[TextSpan]| replace_in_spans(spans, needle, replacement, match_case, whole_word);
+    for s in page.layers.iter().flat_map(|l| &l.shapes) {
+        walk(s, &find, &mut changed);
+    }
+    if !all {
+        changed.truncate(1);
+    }
+    let cmds: Vec<Command> = changed
+        .into_iter()
+        .map(|(shape, kind)| Command::SetShapeKind { shape, kind })
+        .collect();
     if !cmds.is_empty() {
         if let Err(e) = app.engine.run_batch("Replace", &cmds) {
             app.status = e.to_string();
@@ -2334,6 +3744,8 @@ pub fn replace_text(
     }
 }
 
+/// `text` with `needle` replaced (see [`replace_in_spans`]).
+#[cfg(test)]
 fn replace_in(
     text: &str,
     needle: &str,
@@ -2341,48 +3753,69 @@ fn replace_in(
     match_case: bool,
     whole_word: bool,
 ) -> String {
-    if needle.is_empty() {
-        return text.to_string();
+    let span = [TextSpan::new(text, "", 12.0)];
+    match replace_in_spans(&span, needle, replacement, match_case, whole_word) {
+        Some(mut spans) => spans.pop().map(|s| s.text).unwrap_or_default(),
+        None => text.to_string(),
     }
-    if whole_word {
-        let mut out = String::new();
-        let mut word = String::new();
-        let flush = |word: &mut String, out: &mut String| {
-            if !word.is_empty() {
-                let eq = if match_case {
-                    word == needle
-                } else {
-                    word.to_lowercase() == needle.to_lowercase()
-                };
-                out.push_str(if eq { replacement } else { word });
-                word.clear();
-            }
-        };
-        for c in text.chars() {
-            if c.is_alphanumeric() {
-                word.push(c);
-            } else {
-                flush(&mut word, &mut out);
-                out.push(c);
-            }
-        }
-        flush(&mut word, &mut out);
-        return out;
+}
+
+/// The runs of a text with every `needle` in them replaced, `None` when
+/// there is none. The runs are searched as one text, so a word in two
+/// looks (half of it bold) is found and replaced too; the replacement
+/// takes the look of the run its match starts in, and a run left with no
+/// letters goes. Letters match one for one, ignoring case unless
+/// `match_case`; with `whole_word` a match has no letter or digit right
+/// before or after it. The positions were taken from the text made lower
+/// case, which can be longer or shorter than the text ("İ" is three bytes
+/// lower case and two as typed), so a Turkish "İ" before a match cut the
+/// text in the wrong place, or past its end, which closed TraceDraw.
+pub(crate) fn replace_in_spans(
+    spans: &[TextSpan],
+    needle: &str,
+    replacement: &str,
+    match_case: bool,
+    whole_word: bool,
+) -> Option<Vec<TextSpan>> {
+    let want = find_codes(needle);
+    let replacement = replace_codes(replacement);
+    // Every letter of the text with the run it is in.
+    let letters: Vec<(char, usize)> = spans
+        .iter()
+        .enumerate()
+        .flat_map(|(k, sp)| sp.text.chars().map(move |c| (c, k)))
+        .collect();
+    let chars: Vec<char> = letters.iter().map(|(c, _)| *c).collect();
+    let found = find_matches(&chars, &want, match_case, whole_word);
+    if found.is_empty() {
+        return None;
     }
-    if match_case {
-        return text.replace(needle, replacement);
-    }
-    let lower = text.to_lowercase();
-    let nl = needle.to_lowercase();
-    let mut out = String::new();
+    let mut texts: Vec<String> = vec![String::new(); spans.len()];
+    let mut next = found.into_iter().peekable();
     let mut i = 0;
-    while let Some(pos) = lower[i..].find(&nl) {
-        out.push_str(&text[i..i + pos]);
-        out.push_str(replacement);
-        i += pos + nl.len();
+    while i < letters.len() {
+        if let Some((_, n)) = next.next_if(|(at, _)| *at == i) {
+            texts[letters[i].1].push_str(&replacement);
+            i += n;
+        } else {
+            texts[letters[i].1].push(letters[i].0);
+            i += 1;
+        }
     }
-    out.push_str(&text[i..]);
-    out
+    let mut out: Vec<TextSpan> = spans
+        .iter()
+        .zip(texts)
+        .filter(|(sp, t)| !t.is_empty() || sp.text.is_empty())
+        .map(|(sp, text)| TextSpan { text, ..sp.clone() })
+        .collect();
+    if out.is_empty() {
+        // All of it replaced by nothing: the first run stays, empty.
+        out.extend(spans.first().map(|sp| TextSpan {
+            text: String::new(),
+            ..sp.clone()
+        }));
+    }
+    Some(out)
 }
 
 // ----- find and replace by properties -----------------------------------------
@@ -2420,6 +3853,8 @@ impl PropertyFind {
             outline: self.set_outline.then_some(self.new_outline),
             outline_width: self.set_width.then_some(self.new_width),
             font: (self.set_font && !font.is_empty()).then(|| font.to_string()),
+            font_chars: self.font_chars,
+            western_digits: self.western_digits,
         }
     }
 
@@ -2554,6 +3989,89 @@ pub fn replace_properties(app: &mut App, st: &mut FindReplaceState) -> usize {
 mod tests {
     use super::{is_address, shared_file_name, why_not_send_to, SendTarget};
 
+    /// A card's background made 2.5 mm larger than its page all round
+    /// runs past the page by 2.5 mm, what Print Preview offers to print
+    /// as the bleed (#4071); objects beside the page don't count.
+    #[test]
+    fn the_overhang_is_how_far_objects_run_past_their_page() {
+        use crate::app::App;
+        use tracedraw_core::geometry::Rect;
+        use tracedraw_core::ShapeKind;
+        let mut app = App::headless();
+        app.engine
+            .run(&tracedraw_core::Command::ResizePage {
+                page: app.doc().pages[0].id,
+                size: tracedraw_core::geometry::Size::new(90.0, 50.0),
+            })
+            .expect("card");
+        assert_eq!(super::page_overhang(app.doc()), 0.0);
+        let rect = |r: Rect| ShapeKind::Rect {
+            rect: r,
+            radius: 0.0,
+            corners: None,
+        };
+        app.new_shape(rect(Rect::new(10.0, 10.0, 20.0, 20.0)))
+            .expect("inside");
+        assert_eq!(super::page_overhang(app.doc()), 0.0);
+        app.new_shape(rect(Rect::new(300.0, 0.0, 400.0, 100.0)))
+            .expect("beside");
+        assert_eq!(super::page_overhang(app.doc()), 0.0);
+        app.new_shape(rect(Rect::new(-2.5, -2.5, 92.5, 52.5)))
+            .expect("background");
+        assert_eq!(super::page_overhang(app.doc()), 2.5);
+    }
+
+    /// A 180 ft x 10 ft banner at 50 dpi as JPEG: wider than a JPEG can
+    /// be, so it is turned down at once with a word on what to use,
+    /// before gigabytes go into drawing it whole (#3803).
+    #[test]
+    fn a_banner_too_wide_for_jpeg_is_turned_down_before_it_is_drawn() {
+        use super::{page_file, ExportState};
+        let doc = tracedraw_core::Document::new(
+            "banner",
+            tracedraw_core::geometry::Size::new(180.0 * 304.8, 10.0 * 304.8),
+        );
+        let st = ExportState {
+            dpi: 50.0,
+            ..ExportState::default()
+        };
+        let t = std::time::Instant::now();
+        let err = page_file(&doc, 0, "jpg", &st, None).expect_err("too wide for JPEG");
+        assert!(err.contains("PNG or TIFF"), "{err}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn page_exports_omit_excluded_layer_contents_without_changing_the_drawing() {
+        use tracedraw_core::{Color, Document, Fill, Rect, Shape, ShapeKind, Size};
+        let mut doc = Document::new("Excluded", Size::new(10.0, 10.0));
+        let mut shape = Shape::new(
+            doc.ids_mut().shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(1.0, 1.0, 4.0, 4.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        shape.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+        shape.stroke = None;
+        doc.pages[0].layers[0].shapes.push(shape);
+        doc.pages[0].layers[0].printable = false;
+        let before = doc.to_json().unwrap();
+        let st = super::ExportState {
+            dpi: 25.4,
+            transparent: false,
+            ..Default::default()
+        };
+        let png = super::page_file(&doc, 0, "png", &st, None).unwrap();
+        let pm = tiny_skia::Pixmap::decode_png(&png).unwrap();
+        let p = pm.pixel(2, 8).unwrap();
+        assert_eq!((p.red(), p.green(), p.blue()), (255, 255, 255));
+        let svg = super::page_file(&doc, 0, "svg", &st, None).unwrap();
+        assert!(!String::from_utf8(svg).unwrap().contains("#ff0000"));
+        assert_eq!(doc.to_json().unwrap(), before);
+    }
+
     /// Android (#1398): Send To has no desktop folder there (the row is
     /// greyed with the reason), while Documents and Mail stay; every
     /// destination works elsewhere. The file handed to another app keeps
@@ -2646,6 +4164,337 @@ mod tests {
 
     use super::*;
 
+    /// #3832: a blend inside a clip frame (or a group) exported as the
+    /// selection keeps its steps where the drawing shows them. The frame
+    /// is moved to the exported page's corner, its contents with it; the
+    /// end copy of the blend inside was moved once more, and its steps ran
+    /// off in a staircase. A blend on the layer still has its end carried.
+    #[test]
+    fn a_clipped_blend_exported_as_the_selection_keeps_its_steps() {
+        use tracedraw_core::geometry::Rect;
+        use tracedraw_core::live::Effect;
+        let mut app = App::headless();
+        let rect = |app: &mut App, r: Rect| {
+            app.new_shape(ShapeKind::Rect {
+                rect: r,
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let a = rect(&mut app, Rect::new(10.0, 100.0, 20.0, 120.0));
+        let b = rect(&mut app, Rect::new(150.0, 100.0, 190.0, 120.0));
+        app.select(vec![a, b]);
+        app.blend_selection(20, 0.0, 0.0, 0.0);
+        let c = rect(&mut app, Rect::new(10.0, 10.0, 20.0, 30.0));
+        let d = rect(&mut app, Rect::new(60.0, 10.0, 70.0, 30.0));
+        app.select(vec![c, d]);
+        app.blend_selection(5, 0.0, 0.0, 0.0);
+        let frame = rect(&mut app, Rect::new(5.0, 95.0, 195.0, 125.0));
+        app.place_inside(vec![a, b], frame);
+        let end_of = |s: &tracedraw_core::Shape| {
+            s.effects.iter().find_map(|e| match e {
+                Effect::Blend { end, .. } => Some(end.bounds()),
+                _ => None,
+            })
+        };
+        fn find(s: &tracedraw_core::Shape, id: ShapeId) -> Option<&tracedraw_core::Shape> {
+            if s.id == id {
+                return Some(s);
+            }
+            match &s.kind {
+                ShapeKind::ClipFrame { contents, .. } => contents.iter().find_map(|c| find(c, id)),
+                ShapeKind::Group { children } => children.iter().find_map(|c| find(c, id)),
+                _ => None,
+            }
+        }
+        let start_in = |doc: &Document, id: ShapeId| {
+            doc.pages[0].layers[0]
+                .shapes
+                .iter()
+                .find_map(|s| find(s, id))
+                .cloned()
+                .expect("start")
+        };
+        let inside = end_of(&start_in(app.doc(), a)).expect("blend");
+        app.select(vec![frame]);
+        let (doc, bounds) = selection_document(&app);
+        let moved = end_of(&start_in(&doc, a)).expect("blend");
+        assert_eq!(moved, inside, "the frame carried it: not moved again");
+        // On the layer, the end is carried with the start.
+        let on_layer = end_of(app.doc().find_shape(c).expect("c")).expect("blend");
+        app.select(vec![c]);
+        let (doc, b2) = selection_document(&app);
+        let carried = end_of(&doc.pages[0].layers[0].shapes[0]).expect("blend");
+        assert!((carried.x0 - (on_layer.x0 - b2.x0)).abs() < 1e-9, "{carried:?}");
+        assert!(bounds.width() > 0.0);
+    }
+
+    /// #3829: a PDF/X file is made for the drawing's CMYK profile, not for
+    /// "FOGRA39" whatever the drawing's colour settings: a drawing made in
+    /// "U.S. Web Coated (SWOP) v2" goes out for that press (its registered
+    /// name, "CGATS TR 001"). A condition typed in the dialog stays.
+    #[test]
+    fn a_pdfx_export_is_made_for_the_drawings_cmyk_profile() {
+        let mut app = App::headless();
+        app.settings.color.cmyk_profile_path.clear();
+        let settings = crate::new_document::NewDocSettings {
+            cmyk_profile: "U.S. Web Coated (SWOP) v2".into(),
+            ..Default::default()
+        };
+        app.engine.replace(settings.build("Press".into()));
+        let st = ExportState {
+            pdf_standard: 1,
+            ..ExportState::default()
+        };
+        assert!(st.output_condition.is_empty(), "the drawing's by default");
+        assert_eq!(drawing_output_condition(&app), "U.S. Web Coated (SWOP) v2");
+        let pdf = |app: &App, st: &ExportState| {
+            let bytes = document_file(app, app.doc(), "pdf", st).expect("pdf");
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let text = pdf(&app, &st);
+        assert!(text.contains("/OutputConditionIdentifier (CGATS TR 001)"));
+        assert!(text.contains("/OutputCondition (U.S. Web Coated \\(SWOP\\) v2)"));
+        assert!(!text.contains("FOGRA39"));
+        let typed = ExportState {
+            output_condition: "FOGRA51".into(),
+            ..st
+        };
+        assert!(pdf(&app, &typed).contains("/OutputConditionIdentifier (FOGRA51)"));
+        // Publish to PDF goes by the drawing too.
+        assert!(crate::ui::publish_pdf::PublishPrefs::default()
+            .output_condition
+            .is_empty());
+    }
+
+    fn range_export_drawing() -> (App, ShapeId) {
+        use tracedraw_core::{Color, Fill, Layer, MasterScope, Page, PageRanges, Shape};
+        let mut doc = Document::new("range book", Size::new(100.0, 200.0));
+        doc.pages[0].name = "1".into();
+        for number in 2..=3 {
+            let page = Page {
+                id: doc.ids_mut().page(),
+                name: number.to_string(),
+                size: Size::new(100.0, 200.0),
+                layers: vec![Layer::new(doc.ids_mut().layer(), "Page")],
+                guides: Vec::new(),
+                background: None,
+            };
+            doc.pages.push(page);
+        }
+        let mut layer = Layer::master(doc.ids_mut().layer(), "Range", MasterScope::All);
+        layer.page_range = Some(PageRanges::parse("2-3").expect("range"));
+        let mut shape = Shape::new(
+            doc.ids_mut().shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(50.0, 1.0, 60.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        shape.name = Some("range-marker".into());
+        shape.stroke = None;
+        shape.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+        let marker = shape.id;
+        layer.shapes.push(shape);
+        doc.master.push(layer);
+        let mut app = App::headless();
+        app.page = doc.pages[2].id;
+        app.engine = tracedraw_core::Engine::new(doc);
+        (app, marker)
+    }
+
+    fn range_markers(page: &tracedraw_core::Page) -> usize {
+        fn count(shape: &tracedraw_core::Shape) -> usize {
+            usize::from(shape.name.as_deref() == Some("range-marker"))
+                + match &shape.kind {
+                    ShapeKind::Group { children } => children.iter().map(count).sum(),
+                    ShapeKind::ClipFrame { contents, .. } => contents.iter().map(count).sum(),
+                    _ => 0,
+                }
+        }
+        page.layers.iter().flat_map(|l| &l.shapes).map(count).sum()
+    }
+
+    #[test]
+    fn range_layers_keep_their_source_pages_in_reordered_exports() {
+        let (app, _) = range_export_drawing();
+        let state = ExportState {
+            all_pages: true,
+            page_list: true,
+            pages: "3, 1, 2".into(),
+            ..Default::default()
+        };
+        let (out, _) = export_document(&app, &state);
+        assert_eq!(
+            out.pages
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["3", "1", "2"]
+        );
+        assert_eq!(
+            out.pages.iter().map(range_markers).collect::<Vec<_>>(),
+            [1, 0, 1]
+        );
+        assert!(out.master.is_empty());
+        assert!(app.doc().master[0].page_range.is_some());
+    }
+
+    #[test]
+    fn range_layers_keep_their_source_pages_in_subset_prints() {
+        let (app, marker) = range_export_drawing();
+        let state = PrintState {
+            range: 2,
+            pages: "3, 1".into(),
+            ..Default::default()
+        };
+        let out = print_sheets(&app, &state);
+        assert_eq!(out.pages.len(), 2);
+        assert_eq!(
+            out.pages.iter().map(range_markers).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        let mut app = app;
+        app.selection = vec![marker];
+        let selection = print_sheets(
+            &app,
+            &PrintState {
+                range: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(selection.pages.len(), 1);
+        assert_eq!(range_markers(&selection.pages[0]), 1);
+    }
+
+    #[test]
+    fn range_layers_reach_cmyk_subpage_renders() {
+        let (app, _) = range_export_drawing();
+        let (w, h, pixels) =
+            cmyk_pixels(app.doc(), app.doc().pages[1].id, 25.4, true).expect("CMYK page");
+        let pixel = ((h - 5) * w + 55) as usize * 4;
+        assert!(pixels[pixel..pixel + 4].iter().any(|ink| *ink > 0));
+    }
+
+    /// Separations to files: each plate in a document of its own named
+    /// after its ink, every sheet on it; the empty ones left out when asked.
+    #[test]
+    fn each_plate_goes_to_a_file_of_its_own() {
+        use tracedraw_core::Fill;
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(20.0, 20.0, 80.0, 60.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.run(tracedraw_core::Command::SetFill {
+            shapes: vec![id],
+            fill: Fill::Solid(tracedraw_core::Color::Cmyk {
+                c: 0.0,
+                m: 1.0,
+                y: 1.0,
+                k: 0.0,
+            }),
+        });
+        let mut st = PrintState {
+            separations: true,
+            plate_files: true,
+            ..PrintState::default()
+        };
+        let sheets = print_sheets(&app, &st);
+        let names = |files: &[(String, Document)]| -> Vec<String> {
+            files.iter().map(|(n, _)| n.clone()).collect()
+        };
+        let files = plate_files(&sheets, &st);
+        assert_eq!(names(&files), ["Cyan", "Magenta", "Yellow", "Black"]);
+        for (name, doc) in &files {
+            assert_eq!(doc.pages.len(), sheets.pages.len(), "{name}");
+            assert!(doc.pages[0].name.ends_with(name.as_str()), "{name}");
+        }
+        // Unticked in Print Preview, or with no ink when empty plates
+        // are left out (the black outline keeps the black plate).
+        st.plates_off = vec![1];
+        st.skip_empty_plates = true;
+        assert_eq!(names(&plate_files(&sheets, &st)), ["Yellow", "Black"]);
+        let p = plate_file_path(std::path::Path::new("/tmp/out/poster.pdf"), "Spot Red");
+        assert_eq!(
+            p,
+            std::path::PathBuf::from("/tmp/out/poster - Spot Red.pdf")
+        );
+        let p = plate_file_path(std::path::Path::new("card"), "Black/K");
+        assert_eq!(p.parent(), Some(std::path::Path::new("")));
+        assert!(!p.to_string_lossy().contains('/'), "{p:?}");
+    }
+
+    /// Separations to PostScript with screens: each plate's page sets its
+    /// ink's screen, the usual angles unless one is set by hand.
+    #[test]
+    fn each_plate_gets_its_halftone_screen() {
+        let mut app = App::headless();
+        app.new_shape(ShapeKind::Rect {
+            rect: tracedraw_core::geometry::Rect::new(20.0, 20.0, 80.0, 60.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("rect");
+        let mut st = PrintState {
+            separations: true,
+            screens: true,
+            screen_lpi: 133.0,
+            ..PrintState::default()
+        };
+        st.screen_angles.push(("Yellow".into(), 90.0));
+        let sheets = print_sheets(&app, &st);
+        let names: Vec<String> = plates(&sheets).into_iter().map(|(_, n)| n).collect();
+        let sep = separations_doc_without(&sheets, &[], false);
+        let screens = page_screens(&sep, &names, &st);
+        assert_eq!(
+            screens,
+            [
+                Some((133.0, 15.0)),
+                Some((133.0, 75.0)),
+                Some((133.0, 90.0)),
+                Some((133.0, 45.0))
+            ]
+        );
+        let ps = with_screens(&tracedraw_io::eps::document_to_ps(&sep), &screens);
+        assert_eq!(ps.matches(" setscreen").count(), 4);
+        let at = ps.find("133 75 {").expect("magenta screen");
+        assert!(
+            ps[..at].matches("%%Page: ").count() == 2,
+            "on the second page"
+        );
+    }
+
+    #[test]
+    fn manual_two_sided_prints_fronts_then_backs_each_meeting_its_front() {
+        let s = |v: Vec<Option<usize>>| -> Vec<i64> {
+            v.iter().map(|i| i.map_or(-1, |i| i as i64)).collect()
+        };
+        assert_eq!(s(duplex_sides(5, false, false)), [0, 2, 4]);
+        assert_eq!(s(duplex_sides(5, true, false)), [1, 3]);
+        // From the last: the odd count's last front gets a blank back first.
+        assert_eq!(s(duplex_sides(5, true, true)), [-1, 3, 1]);
+        assert_eq!(s(duplex_sides(4, true, true)), [3, 1]);
+        let mut doc = Document::new("t", Size::new(50.0, 50.0));
+        let mut ids = doc.ids().clone();
+        let mut second = doc.pages[0].clone();
+        second.id = ids.page();
+        second.name = "B".into();
+        doc.set_ids(ids);
+        doc.pages[0].name = "A".into();
+        doc.pages.push(second);
+        keep_sheets(&mut doc, &[None, Some(1), Some(0)]);
+        let names: Vec<_> = doc.pages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "A"]);
+        assert!(doc.pages[0].layers.iter().all(|l| l.shapes.is_empty()));
+        assert!(doc.pages[0].background.is_none());
+    }
+
     /// A spot colour on a rectangle: printed with separations, the sheets
     /// give the four process plates and one for the spot ink, where the
     /// rectangle is full ink; the print preview offers its box (#779).
@@ -2688,7 +4537,7 @@ mod tests {
         let seps = separations_doc(&sheets);
         assert_eq!(seps.pages.len(), 5);
         // Plates unticked in Print Preview do not print (#846).
-        let some = separations_doc_without(&sheets, &[0, 2]);
+        let some = separations_doc_without(&sheets, &[0, 2], false);
         let kept: Vec<&str> = some.pages.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(kept.len(), 3, "{kept:?}");
         assert!(
@@ -2714,6 +4563,28 @@ mod tests {
             }
             out
         };
+        // Empty plates left out: the spot red rectangle with its black
+        // outline takes no cyan, magenta or yellow, so those plates go;
+        // the marks' registration colour does not count.
+        let st_marks = PrintState {
+            separations: true,
+            crop_marks: true,
+            registration_marks: true,
+            ..PrintState::default()
+        };
+        let marked = print_sheets(&app, &st_marks);
+        let inked = separations_doc_without(&marked, &[], true);
+        let kept: Vec<&str> = inked.pages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(kept, ["1 Black", "1 Spot Red"]);
+        // With nothing on any plate the sheet keeps its first plate.
+        let blank = print_sheets(&App::headless(), &st_marks);
+        let left = separations_doc_without(&blank, &[], true);
+        assert_eq!(left.pages.len(), 1);
+        assert!(
+            left.pages[0].name.ends_with("Cyan"),
+            "{}",
+            left.pages[0].name
+        );
         let full = Fill::Solid(tracedraw_core::Color::Gray { v: 0.0 });
         assert!(fills(spot).contains(&full), "{:?}", fills(spot));
         assert!(!fills(&seps.pages[0]).contains(&full));
@@ -2790,6 +4661,70 @@ mod tests {
         let blank = Document::new("b", tracedraw_core::Size::new(50.0, 40.0));
         let tiles = sheet_tiles(&blank, blank.pages[0].id, 300.0, 1 << 24).expect("blank");
         assert!(tiles.is_empty());
+    }
+
+    /// A print of many sheets: each sheet's pictures are written to files
+    /// as it is drawn (none kept in memory), several sheets at a time, and
+    /// come back in sheet order with the progress told of each; a blank
+    /// sheet has no file.
+    #[test]
+    fn many_sheets_are_drawn_into_files_in_their_order() {
+        use tracedraw_core::Fill;
+        let size = tracedraw_core::Size::new(50.0, 40.0);
+        let mut doc = Document::new("many", size);
+        for _ in 1..9 {
+            let _ = tracedraw_core::Command::AddPage {
+                name: None,
+                size,
+                layer: None,
+            }
+            .apply(&mut doc);
+        }
+        assert_eq!(doc.pages.len(), 9);
+        // Sheet k (but the blank sixth) holds a square k+1 mm wide.
+        for k in 0..9 {
+            if k == 5 {
+                continue;
+            }
+            let layer = doc.pages[k].layers[0].id;
+            let id = doc.ids_mut().shape();
+            let mut s = tracedraw_core::Shape::new(
+                id,
+                ShapeKind::Rect {
+                    rect: tracedraw_core::Rect::new(5.0, 5.0, 6.0 + k as f64, 15.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            s.fill = Fill::Solid(tracedraw_core::Color::rgb8(0, 0, 0));
+            doc.layer_mut(layer).expect("layer").shapes.push(s);
+        }
+        let dir = std::env::temp_dir().join(format!("tracedraw-print-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let progress = crate::printers::PrintProgress::default();
+        let sheets = draw_sheets_to(&dir, &doc, 100.0, 1 << 20, &progress).expect("drawn");
+        assert_eq!(sheets.len(), 9);
+        assert_eq!(
+            progress.get(),
+            Some((crate::printers::PrintProgress::DRAWING, 9, 9))
+        );
+        for (k, (w, h, files)) in sheets.iter().enumerate() {
+            assert_eq!((*w, *h), (50.0, 40.0));
+            if k == 5 {
+                assert!(files.is_empty(), "a blank sheet sends only the paper");
+                continue;
+            }
+            assert_eq!(files.len(), 1, "sheet {k}");
+            let f = &files[0];
+            assert!(f.path.ends_with(format!("sheet-{}-1.png", k + 1)));
+            assert!((f.width - (1.0 + k as f64)).abs() < 0.6, "sheet {k}: {}", f.width);
+            let png = std::fs::read(&f.path).expect("file");
+            assert!(tiny_skia::Pixmap::decode_png(&png).is_ok());
+        }
+        // A folder that cannot be written to: the error, and no sheet.
+        let gone = dir.join("no").join("such").join("folder");
+        assert!(draw_sheets_to(&gone, &doc, 100.0, 1 << 20, &progress).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The printer's own resolution, kept within reason (#1404).
@@ -2999,6 +4934,83 @@ mod tests {
             ));
         let inks: Vec<u8> = plate_pixels(&doc).iter().map(|p| ink(&p[0])).collect();
         assert!(inks[0] < 26 && inks[2] > 230, "{inks:?}");
+    }
+
+    /// File > Export runs off the interface's thread: the export is made
+    /// ready at once, its files are written by a worker that counts them,
+    /// and the status line says how it ended as after any export; the
+    /// same files as an export run at once. One started while another
+    /// runs waits for it.
+    #[test]
+    fn an_export_runs_off_the_interfaces_thread() {
+        let mut app = App::headless();
+        for k in 0..3 {
+            if k > 0 {
+                app.add_page();
+            }
+            app.new_shape(ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 20.0 + 10.0 * k as f64, 30.0),
+                radius: 0.0,
+                corners: None,
+            });
+        }
+        let dir = std::env::temp_dir().join(format!("tracedraw-exporting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("now")).unwrap();
+        std::fs::create_dir_all(dir.join("worker")).unwrap();
+        let st = ExportState {
+            format: 2,
+            dpi: 25.4,
+            all_pages: true,
+            transparent: false,
+            ..ExportState::default()
+        };
+        // At once, as the tests and the browser export.
+        crate::ui::dialogs::write_export(&mut app, &dir.join("now").join("a.png"), &st, false);
+        assert!(app.exporting.is_none());
+        let said = app.status.clone();
+        assert!(said.contains('3'), "{said}");
+        // On a worker.
+        app.save_on_worker = true;
+        let work = prepare_export(&mut app, &dir.join("worker").join("a.png"), &st);
+        assert_eq!(work.steps(), 3, "a file for each page");
+        crate::ui::dialogs::write_export(&mut app, &dir.join("worker").join("a.png"), &st, false);
+        assert!(app.exporting.is_some(), "running");
+        assert!(app.status.contains("a.png"), "{}", app.status);
+        let t = web_time::Instant::now();
+        while app.poll_exporting() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.exporting.is_none());
+        assert_eq!(app.status, said.replace("now", "worker"));
+        for name in ["a-1.png", "a-2.png", "a-3.png"] {
+            assert_eq!(
+                std::fs::read(dir.join("worker").join(name)).expect(name),
+                std::fs::read(dir.join("now").join(name)).expect(name),
+                "{name}"
+            );
+        }
+        // A PDF holds every page: one step. Another export started while
+        // it runs waits for it first.
+        let pdf = ExportState {
+            format: 1,
+            all_pages: true,
+            ..ExportState::default()
+        };
+        assert_eq!(EXPORT_FORMATS[1].1, "pdf");
+        assert_eq!(prepare_export(&mut app, &dir.join("b.pdf"), &pdf).steps(), 1);
+        crate::ui::dialogs::write_export(&mut app, &dir.join("b.pdf"), &pdf, false);
+        crate::ui::dialogs::write_export(&mut app, &dir.join("c.pdf"), &pdf, false);
+        assert!(dir.join("b.pdf").exists(), "the first ended before the second began");
+        app.wait_for_exporting();
+        assert!(app.exporting.is_none());
+        assert!(std::fs::read(dir.join("c.pdf")).expect("pdf").starts_with(b"%PDF"));
+        // An export that fails says so.
+        crate::ui::dialogs::write_export(&mut app, &dir.join("no").join("x.pdf"), &pdf, false);
+        app.wait_for_exporting();
+        assert!(app.status.starts_with(&tr("dialog.export_failed")), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// File > Export of the current page, every page or a list of pages:
@@ -3246,6 +5258,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// SVG's Text choice (#2289): as curves by default, as `<text>`
+    /// naming the font, or with the font file inside.
+    #[test]
+    fn export_svg_text_as_curves_text_or_with_fonts() {
+        tracedraw_text::install();
+        let fonts = tracedraw_text::fonts();
+        let Some(family) = ["DejaVu Sans", "Liberation Sans", "Noto Sans"]
+            .into_iter()
+            .find(|f| fonts.has_family(f))
+        else {
+            return;
+        };
+        let mut app = App::headless();
+        app.new_shape(ShapeKind::Text {
+            spans: vec![TextSpan::new("Editable words", family, 24.0)],
+            origin: tracedraw_core::Point::new(20.0, 50.0),
+            frame: None,
+            align: Default::default(),
+            para: Default::default(),
+            on_path: None,
+        });
+        let dir = std::env::temp_dir().join(format!("tracedraw-2289-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.svg");
+        let mut st = ExportState {
+            format: 0,
+            ..ExportState::default()
+        };
+        let mut out = Vec::new();
+        for choice in 0..3 {
+            st.svg_text = choice;
+            export(&mut app, &path, &st).expect("svg");
+            out.push(std::fs::read_to_string(&path).unwrap());
+        }
+        assert!(!out[0].contains("<text"), "{}", out[0]);
+        assert!(out[1].contains(">Editable words</tspan>"), "{}", out[1]);
+        assert!(out[1].contains(family), "{}", out[1]);
+        assert!(!out[1].contains("@font-face"));
+        assert!(out[2].contains("@font-face"));
+        assert!(out[2].contains(">Editable words</tspan>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Export to PDF with text as curves holds no font (#1382).
     #[test]
     fn export_pdf_text_as_curves_holds_no_font() {
@@ -3326,6 +5381,97 @@ mod tests {
         };
         assert!(estimated_size(&app, &svg, &pm).is_some());
         assert!(keeps_alpha("png") && !keeps_alpha("jpg"));
+    }
+
+    /// #3039: a page drawn and written a strip at a time is the same
+    /// picture as the page drawn whole, as PNG (on white or transparent)
+    /// and TIFF, with the resolution recorded; blurred shadows that reach
+    /// across strips included.
+    #[test]
+    fn a_picture_written_a_strip_at_a_time_is_the_page_drawn_whole() {
+        use tracedraw_core::{Color, Fill};
+        let mut app = App::headless();
+        let circle = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(20.0, 20.0, 120.0, 90.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.run(Command::SetFill {
+            shapes: vec![circle],
+            fill: Fill::Solid(Color::rgb8(220, 0, 30)),
+        });
+        app.run(Command::SetShadow {
+            shapes: vec![circle],
+            shadow: Some(tracedraw_core::Shadow {
+                offset: tracedraw_core::geometry::Vec2::new(6.0, -6.0),
+                opacity: 0.8,
+                blur: 3.0,
+                ..Default::default()
+            }),
+        });
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(60.0, 100.0, 180.0, 160.0),
+            radius: 4.0,
+            corners: None,
+        });
+        let (doc, _) = export_document(&app, &ExportState::default());
+        let pid = doc.pages[0].id;
+        for (format, ext, transparent) in [(2, "png", false), (2, "png", true), (5, "tif", false)] {
+            let st = ExportState {
+                format,
+                dpi: 40.0,
+                transparent,
+                ..ExportState::default()
+            };
+            let whole = page_file(&doc, 0, ext, &st, None).expect(ext);
+            let p = doc.page(pid).unwrap();
+            let fit = tracedraw_render::ViewTransform::whole_page(
+                p.size.width,
+                p.size.height,
+                st.render_dpi() / 25.4,
+            );
+            // Strips of 16 rows: many of them, each blurred shadow drawn
+            // across several.
+            let strips =
+                streamed_picture(&doc, pid, fit, ext, transparent, (st.dpi, true), 16).expect(ext);
+            let a = image::load_from_memory(&whole).expect(ext).to_rgba8();
+            let b = image::load_from_memory(&strips).expect(ext).to_rgba8();
+            assert_eq!(a.dimensions(), (fit.0, fit.1), "{ext}");
+            assert_eq!(a.dimensions(), b.dimensions(), "{ext}");
+            // Only the smoothing of some edge pixels may differ a little,
+            // as between the bands the page is drawn in on several cores.
+            let diff = |x: &image::Rgba<u8>, y: &image::Rgba<u8>| {
+                x.0.iter()
+                    .zip(y.0)
+                    .map(|(u, v)| u.abs_diff(v))
+                    .max()
+                    .unwrap_or(0)
+            };
+            let worst = a.pixels().zip(b.pixels()).map(|(x, y)| diff(x, y)).max();
+            let off = a
+                .pixels()
+                .zip(b.pixels())
+                .filter(|(x, y)| diff(x, y) > 2)
+                .count();
+            assert!(
+                worst <= Some(32),
+                "{ext} transparent {transparent}: {worst:?}"
+            );
+            assert!(
+                off * 100 < a.pixels().len(),
+                "{ext} transparent {transparent}: {off} pixels differ"
+            );
+            assert!(
+                a.pixels().any(|q| q.0 == [220, 0, 30, 255]),
+                "{ext}: the circle"
+            );
+            if ext == "png" {
+                let (x, y) = crate::image_dpi::resolution(&strips).expect("dpi");
+                assert!((x - 40.0).abs() < 0.1 && (y - 40.0).abs() < 0.1, "{x} {y}");
+            }
+        }
+        assert!(too_large(1, 2).contains("PNG or TIFF"));
     }
 
     /// A bitmap export records the resolution of the dialog, and the
@@ -3560,12 +5706,31 @@ mod tests {
             image::open(&png).unwrap().color(),
             image::ColorType::Rgb8 | image::ColorType::Rgba8
         ));
+        // PNG in grey, indexed or black and white (#4314).
+        let gray = dir.join("g.png");
+        export(&mut app, &gray, &st(2, 2)).expect("grey png");
+        assert!(matches!(
+            image::open(&gray).unwrap().color(),
+            image::ColorType::L8 | image::ColorType::La8
+        ));
+        let indexed = dir.join("i.png");
+        export(&mut app, &indexed, &st(2, 3)).expect("indexed png");
+        let bytes = std::fs::read(&indexed).unwrap();
+        assert!(bytes.windows(4).any(|w| w == b"PLTE"), "a palette");
+        let red = image::open(&indexed).unwrap().to_rgba8();
+        let p = red.get_pixel(red_at.0, red_at.1).0;
+        assert!(p[0] > 200 && p[1] < 60, "{p:?}");
+        let bw = dir.join("b.png");
+        export(&mut app, &bw, &st(2, 4)).expect("black and white png");
+        let img = image::open(&bw).unwrap().to_luma8();
+        assert!(img.pixels().all(|p| p.0[0] == 0 || p.0[0] == 255));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The bitmap size in the Export dialog: in pixels it sets the
-    /// resolution as before, in a length it sets the scale; the other side
-    /// follows and nonsense is ignored (#617).
+    /// The bitmap size in the Export dialog: typed in pixels or in a
+    /// length it sets the scale, the resolution staying (#2640: pixels
+    /// set the resolution); the other side follows and nonsense is
+    /// ignored (#617).
     #[test]
     fn the_export_size_is_typed_in_pixels_or_lengths() {
         use crate::ui::dialogs::{export_size_in_unit, set_export_size};
@@ -3589,7 +5754,7 @@ mod tests {
             (2000.0, 1000.0)
         ));
         set_export_size(&mut st, 254.0, 1000.0);
-        assert!((st.dpi - 50.0).abs() < 1e-3 && (st.scale - 2.0).abs() < 1e-9);
+        assert!(st.dpi == 100.0 && (st.scale - 1.0).abs() < 1e-6, "{st:?}");
         assert!(near(
             export_size_in_unit(254.0, 127.0, &st),
             (1000.0, 500.0)
@@ -3606,6 +5771,46 @@ mod tests {
         assert_eq!(st, before);
         st.scale = f64::NAN;
         assert_eq!(st.scale_or_one(), 1.0);
+    }
+
+    /// A resolution typed or picked in the Export dialog leaves the size
+    /// shown: in pixels as many pixels come out, at the new resolution;
+    /// in a length the printed size stays and the pixels follow. A size
+    /// typed leaves the resolution (#2640).
+    #[test]
+    fn the_export_resolution_and_size_change_one_at_a_time() {
+        use crate::ui::dialogs::{export_size_in_unit, set_export_dpi, set_export_size};
+        let mut st = ExportState {
+            dpi: 300.0,
+            size_unit: 0,
+            ..ExportState::default()
+        };
+        // An A4 page: 2481 x 3508 pixels at 300 dpi.
+        let (w, h) = (210.0, 297.0);
+        let before = export_size_in_unit(w, h, &st);
+        assert_eq!(before, (2481.0, 3508.0));
+        set_export_dpi(&mut st, 72.0);
+        assert_eq!(st.dpi, 72.0);
+        assert_eq!(export_size_in_unit(w, h, &st), before, "{st:?}");
+        // A size typed: the resolution stays.
+        set_export_size(&mut st, w, 1000.0);
+        assert_eq!(st.dpi, 72.0);
+        assert_eq!(export_size_in_unit(w, h, &st).0, 1000.0);
+        // In millimetres the printed size stays and the pixels follow.
+        st = ExportState {
+            dpi: 300.0,
+            size_unit: 1,
+            ..ExportState::default()
+        };
+        set_export_dpi(&mut st, 150.0);
+        assert_eq!(export_size_in_unit(w, h, &st), (210.0, 297.0));
+        assert!((st.render_dpi() - 150.0).abs() < 1e-9);
+        // Nonsense changes nothing.
+        let kept = st.clone();
+        for d in [0.0, -1.0, f64::NAN] {
+            set_export_dpi(&mut st, d);
+        }
+        assert_eq!(st, kept);
     }
 
     #[test]
@@ -3877,6 +6082,94 @@ mod tests {
         assert!(ps.starts_with("%!PS-Adobe-3.0\n%%LanguageLevel: 3\n"));
     }
 
+    /// #3374: with a printer's colour profile chosen, the composite
+    /// colours and the pictures print as that profile's device values
+    /// (here a linear RGB profile: sRGB 128 grey is about 55); none
+    /// leaves them, and grayscale or separations pass it over.
+    #[test]
+    fn a_printer_profile_converts_the_printed_colours() {
+        use tracedraw_core::icc::test_profiles::{curv_gamma, matrix_trc_profile};
+        use tracedraw_core::{Color, Fill};
+        let mut app = App::headless();
+        let grey = Color::rgb8(128, 128, 128);
+        app.new_shape_styled(
+            ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            },
+            |s| {
+                s.name = Some("grey".into());
+                s.fill = Fill::Solid(grey);
+                s.stroke = None;
+            },
+        )
+        .expect("rect");
+        let img = image::RgbaImage::from_pixel(3, 2, image::Rgba([128, 128, 128, 200]));
+        app.new_shape(ShapeKind::Bitmap {
+            rect: tracedraw_core::geometry::Rect::new(70.0, 10.0, 100.0, 30.0),
+            width_px: 3,
+            height_px: 2,
+            png: crate::bitmap_fx::encode(&img).expect("png").into(),
+            fx: None,
+        })
+        .expect("bitmap");
+        let dir = std::env::temp_dir().join(format!("td-print-icc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("linear.icc");
+        let g = || curv_gamma(1.0);
+        std::fs::write(&path, matrix_trc_profile(g(), g(), g())).expect("profile");
+        let printed = |st: &PrintState| {
+            let doc = print_sheets(&app, st);
+            fn all(shapes: &[tracedraw_core::Shape], out: &mut Vec<tracedraw_core::Shape>) {
+                for s in shapes {
+                    out.push(s.clone());
+                    match &s.kind {
+                        ShapeKind::Group { children } => all(children, out),
+                        ShapeKind::ClipFrame { frame, contents } => {
+                            all(std::slice::from_ref(&**frame), out);
+                            all(contents, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut shapes = Vec::new();
+            for l in doc.pages.iter().flat_map(|p| p.layers.iter()) {
+                all(&l.shapes, &mut shapes);
+            }
+            let rect = shapes
+                .iter()
+                .find(|s| s.name.as_deref() == Some("grey"))
+                .expect("rect printed");
+            let fill = match &rect.fill {
+                Fill::Solid(c) => c.to_rgb8(),
+                other => panic!("{other:?}"),
+            };
+            let px = shapes
+                .iter()
+                .find_map(|s| match &s.kind {
+                    ShapeKind::Bitmap { png, .. } => crate::bitmap_fx::decode(png),
+                    _ => None,
+                })
+                .expect("picture printed")
+                .get_pixel(0, 0)
+                .0;
+            (fill, px)
+        };
+        let mut st = PrintState::default();
+        assert_eq!(printed(&st), ([128, 128, 128], [128, 128, 128, 200]));
+        st.output_profile = Some(path.display().to_string());
+        let (fill, px) = printed(&st);
+        for v in fill.into_iter().chain(px[..3].iter().copied()) {
+            assert!((50..=60).contains(&v), "{fill:?} {px:?}");
+        }
+        assert_eq!(px[3], 200, "the alpha stays");
+        st.grayscale = true;
+        assert_eq!(printed(&st).0, [128, 128, 128]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Grayscale output (#1657): every colour on the sheets, an effect's
     /// too, prints as its grey and a picture as grey pixels; the drawing
     /// keeps its colours. Reverse order (#1394, #1571): the last sheet
@@ -4114,6 +6407,93 @@ mod tests {
         let (h, r) = parse_csv(&decode_text(ansi));
         assert_eq!(h, vec!["Name", "Price"]);
         assert_eq!(r[0], vec!["João", "5 €"]);
+
+        // Cyrillic CSV saved in Windows-1251 on Russian Windows.
+        let (cp1251, _, _) =
+            encoding_rs::WINDOWS_1251.encode("Позиция;Цена\nБумага;120\nКраска;350\n");
+        let (hc, rc) = parse_csv(&decode_text(&cp1251));
+        assert_eq!(hc, vec!["Позиция", "Цена"]);
+        assert_eq!(rc[0], vec!["Бумага", "120"]);
+        assert_eq!(rc[1], vec!["Краска", "350"]);
+    }
+
+    /// Find and Replace searches the runs of a text as one text, finds and
+    /// replaces texts inside groups, and ignores case letter for letter: a
+    /// word in two looks was found and left as it was, a grouped text was
+    /// not found and not replaced, and a Turkish "İ" (longer lower case)
+    /// before a match cut the text in the wrong place or past its end,
+    /// which closed TraceDraw.
+    #[test]
+    fn replace_finds_words_across_runs_in_groups_and_after_a_dotted_capital_i() {
+        assert_eq!(
+            replace_in("\u{130}\u{130}x", "x", "y", false, false),
+            "\u{130}\u{130}y"
+        );
+        assert_eq!(
+            replace_in("\u{130}stanbul", "STAN", "-", false, false),
+            "\u{130}-bul"
+        );
+        let mut app = App::headless();
+        let mut bold = TextSpan::new("lo wor", "Arial", 12.0);
+        bold.bold = true;
+        let text = |spans: Vec<TextSpan>| ShapeKind::Text {
+            spans,
+            origin: tracedraw_core::Point::new(10.0, 10.0),
+            frame: None,
+            align: tracedraw_core::TextAlign::Left,
+            para: Default::default(),
+            on_path: None,
+        };
+        let split = app
+            .new_shape(text(vec![
+                TextSpan::new("hel", "Arial", 12.0),
+                bold,
+                TextSpan::new("ld", "Arial", 12.0),
+            ]))
+            .expect("text");
+        let inner = app
+            .new_shape(text(vec![TextSpan::new("say hello", "Arial", 12.0)]))
+            .expect("text");
+        let other = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![inner, other]);
+        app.group_selection();
+        let group = app.selection[0];
+        assert_eq!(
+            find_shapes(&app, "HELLO", 0, false, true),
+            vec![split, group]
+        );
+        replace_text(&mut app, "hello", "bye", false, true, true);
+        let runs = |id| match &app.doc().find_shape(id).expect("text").kind {
+            ShapeKind::Text { spans, .. } => spans
+                .iter()
+                .map(|s| (s.text.clone(), s.bold))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            runs(split),
+            vec![
+                ("bye".to_string(), false),
+                (" wor".to_string(), true),
+                ("ld".to_string(), false)
+            ]
+        );
+        assert_eq!(runs(inner), vec![("say bye".to_string(), false)]);
+        // Whole words only: "hello" in "helloworld" stays.
+        assert!(replace_in_spans(
+            &[TextSpan::new("helloworld", "A", 1.0)],
+            "hello",
+            "x",
+            false,
+            true
+        )
+        .is_none());
     }
 
     #[test]
@@ -4127,6 +6507,51 @@ mod tests {
             replace_in("cat concat", "cat", "dog", false, true),
             "dog concat"
         );
+    }
+
+    /// The special characters of Find and Replace (#3679): ^p paragraph
+    /// breaks, ^l line breaks, ^t tabs, ^s non-breaking spaces, ^w runs
+    /// of two or more spaces and ^^ a caret; a caret before any other
+    /// letter stays as typed.
+    #[test]
+    fn find_and_replace_read_the_special_characters() {
+        assert_eq!(
+            find_codes("a^p^l^t^s^w^^^x"),
+            vec![
+                Want::Char('a'),
+                Want::Char('\n'),
+                Want::Char('\u{2028}'),
+                Want::Char('\t'),
+                Want::Char('\u{00A0}'),
+                Want::Spaces,
+                Want::Char('^'),
+                Want::Char('^'),
+                Want::Char('x'),
+            ]
+        );
+        assert!(matches_text("one\ntwo", "one^ptwo", false, false));
+        assert!(!matches_text("one two", "one^ptwo", false, false));
+        // A paragraph break joins two paragraphs into one line.
+        assert_eq!(replace_in("one\ntwo", "^p", " ", false, false), "one two");
+        // Runs of spaces become one; a lone space is left.
+        assert_eq!(
+            replace_in("a  b c     d", "^w", "^w", false, false),
+            "a b c d"
+        );
+        // Tabs to line breaks, and a caret found and put as ^^.
+        assert_eq!(
+            replace_in("x\ty^z", "^t", "^l", false, false),
+            "x\u{2028}y^z"
+        );
+        assert_eq!(replace_in("2^3", "^^", "**", false, false), "2**3");
+        // A match may spread over runs of different styles.
+        let spans = [
+            TextSpan::new("end  ", "A", 1.0),
+            TextSpan::new("  start", "A", 1.0),
+        ];
+        let out = replace_in_spans(&spans, "end^wstart", "end start", false, false).expect("found");
+        let text: String = out.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, "end start");
     }
 
     /// WebP takes the quality: lower values make smaller files (colours
@@ -4189,6 +6614,27 @@ mod tests {
         assert_eq!(back.get_pixel(200, 10).0[3], 255);
         // Nothing to encode: no lossy file.
         assert!(webp_lossy_pure(&image::RgbaImage::new(0, 0), 50).is_none());
+    }
+
+    /// #3063: JPEG XL is in the Export list, keeps transparency, and a
+    /// page written as JPEG XL reads back with the same pixels.
+    #[test]
+    fn a_page_exports_as_lossless_jpeg_xl() {
+        assert!(crate::ui::dialogs::EXPORT_FORMATS
+            .iter()
+            .any(|(_, e)| *e == "jxl"));
+        assert!(keeps_alpha("jxl"));
+        let mut pm = tiny_skia::Pixmap::new(40, 30).expect("pixmap");
+        for (i, p) in pm.pixels_mut().iter_mut().enumerate() {
+            let (x, y) = ((i % 40) as u8, (i / 40) as u8);
+            *p = tiny_skia::PremultipliedColorU8::from_rgba(x * 6, y * 8, 200, 255).expect("px");
+        }
+        let bytes = encode_raster_with(&pm, "jxl", 80, false).expect("jxl");
+        let back = crate::files::decode_picture(&bytes)
+            .expect("reads")
+            .to_rgba8();
+        assert_eq!(back.dimensions(), (40, 30));
+        assert_eq!(back.get_pixel(39, 29).0, [39 * 6, 29 * 8, 200, 255]);
     }
 
     #[test]
@@ -4364,6 +6810,43 @@ mod tests {
             .collect()
     }
 
+    /// Print range Selection with "Keep their place on the page": only
+    /// the selected objects print, where they stand, on a sheet the size
+    /// of the drawing's page; unticked, the area they cover stays the
+    /// page as before (#3806).
+    #[test]
+    fn the_selection_can_print_in_its_place_on_the_page() {
+        let (app, _) = selection_drawing();
+        let st = PrintState {
+            range: 3,
+            selection_on_page: true,
+            ..PrintState::default()
+        };
+        assert_eq!(
+            crate::ui::dialogs::printed_page_sizes(&app, &st),
+            vec![Size::new(210.0, 297.0)]
+        );
+        let sheets = print_sheets(&app, &st);
+        assert_eq!(sheets.pages.len(), 1);
+        let sheet = &sheets.pages[0];
+        assert_eq!(sheet.size, Size::new(210.0, 297.0));
+        let shapes = printed(sheet);
+        assert_eq!(shapes.len(), 2, "only the two selected squares: {shapes:?}");
+        let mut x0: Vec<f64> = shapes.iter().map(|r| r.x0).collect();
+        x0.sort_by(f64::total_cmp);
+        assert!(
+            (x0[0] - 50.0).abs() < 1e-6 && (x0[1] - 90.0).abs() < 1e-6,
+            "{x0:?}"
+        );
+        assert!(sheet.background.is_none());
+        // Unticked: the area they cover is the page, as before.
+        let st = PrintState {
+            range: 3,
+            ..PrintState::default()
+        };
+        assert_eq!(print_sheets(&app, &st).pages[0].size, Size::new(51.0, 31.0));
+    }
+
     /// Print range Selection prints only the selected objects (no other
     /// object, nothing of the master layers, no page background) on a
     /// page the size of the area they cover: the sheet sized to the page
@@ -4451,6 +6934,37 @@ mod tests {
         assert!(app.doc().pages[0].background.is_some());
     }
 
+    /// A sheet printed through Android's print service lies on opaque
+    /// white paper: a printer plugin that draws the PDF on a transparent
+    /// bitmap and drops its alpha printed what nothing covers black
+    /// (#2663). A page's own background is kept.
+    #[test]
+    fn android_prints_go_out_on_white_paper() {
+        use tracedraw_core::{Color, Fill};
+        let mut app = App::headless();
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(20.0, 20.0, 80.0, 60.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("rect");
+        let mut doc = print_sheets(&app, &PrintState::default());
+        assert_eq!(doc.pages[0].background, None);
+        // A second sheet with a blue page keeps it.
+        let mut blue = doc.pages[0].clone();
+        blue.background = Some(Fill::Solid(Color::rgb8(0, 0, 255)));
+        doc.pages.push(blue);
+        on_white_paper(&mut doc);
+        assert_eq!(doc.pages[0].background, Some(Fill::Solid(Color::WHITE)));
+        assert_eq!(
+            doc.pages[1].background,
+            Some(Fill::Solid(Color::rgb8(0, 0, 255)))
+        );
+        if let Some(out) = std::env::var_os("TRACEDRAW_DUMP_PRINT_PDF") {
+            std::fs::write(out, tracedraw_io::pdf::document_to_pdf(&doc)).expect("dump");
+        }
+    }
+
     /// Keep size: the selection never prints smaller than it is, even on
     /// a sheet too small for it; without it, it shrinks to fit (#1001).
     #[test]
@@ -4522,9 +7036,134 @@ mod tests {
         assert_eq!(page, before);
     }
 
+    /// Fit to page on facing pages (#2678): an object across the spine
+    /// prints split between the two pages, as without Fit to page.
+    /// Fitted page by page, it shrank onto its own page and the facing
+    /// page printed empty.
+    #[test]
+    fn fit_to_page_keeps_an_object_across_the_spine_on_both_pages() {
+        fn shapes(s: &tracedraw_core::Shape, out: &mut Vec<tracedraw_core::Shape>) {
+            match &s.kind {
+                ShapeKind::ClipFrame { contents, .. } => {
+                    for c in contents {
+                        shapes(c, out);
+                    }
+                }
+                _ => out.push(s.clone()),
+            }
+        }
+        let mut app = App::headless();
+        for _ in 0..2 {
+            app.add_page();
+        }
+        app.set_facing_pages(true, tracedraw_core::spreads::PageSide::Right);
+        app.page = app.doc().pages[1].id;
+        let size = app.doc().pages[1].size;
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(size.width - 20.0, 10.0, size.width + 30.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        let st = PrintState {
+            fit_to_page: true,
+            ..PrintState::default()
+        };
+        let on_sheet = |doc: &Document, k: usize| {
+            let mut out = Vec::new();
+            for s in doc.pages[k].layers.iter().flat_map(|l| &l.shapes) {
+                shapes(s, &mut out);
+            }
+            out
+        };
+        let printed = print_sheets(&app, &st);
+        assert_eq!(printed.pages.len(), 3);
+        // Page 2 has it as drawn, 50 mm wide; page 3 its copy.
+        let own = on_sheet(&printed, 1);
+        assert_eq!(own.len(), 1);
+        let w = own[0]
+            .transform
+            .transform_rect_bbox(own[0].bounds())
+            .width();
+        assert!((own[0].bounds().width() - 50.0).abs() < 1e-6, "{w}");
+        assert_eq!(
+            on_sheet(&printed, 2).len(),
+            1,
+            "the facing page has its part"
+        );
+    }
+
+    /// Fit to page scales the page to the paper and leaves what runs off
+    /// a page cut at its edge, where it was drawn (#2678): an object put
+    /// partly off the page on purpose, or past the outer edge of a
+    /// spread, keeps its place and size instead of being pulled onto the
+    /// page and shrunk with the page's other objects.
+    #[test]
+    fn fit_to_page_leaves_what_runs_off_the_page_where_it_is() {
+        // The rectangles printed on page `k`, inside any clip frame.
+        fn rects(doc: &Document, k: usize) -> Vec<Rect> {
+            fn walk(s: &tracedraw_core::Shape, out: &mut Vec<Rect>) {
+                match &s.kind {
+                    ShapeKind::ClipFrame { contents, .. } => {
+                        contents.iter().for_each(|c| walk(c, out))
+                    }
+                    ShapeKind::Rect { .. } => out.push(s.bounds()),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for s in doc.pages[k].layers.iter().flat_map(|l| &l.shapes) {
+                walk(s, &mut out);
+            }
+            out
+        }
+        let mut app = App::headless();
+        let size = app.page_size();
+        let rect = |app: &mut App, r: Rect| {
+            app.new_shape(ShapeKind::Rect {
+                rect: r,
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        rect(&mut app, Rect::new(20.0, 20.0, 60.0, 60.0));
+        let off = Rect::new(size.width - 30.0, 100.0, size.width + 70.0, 150.0);
+        rect(&mut app, off);
+        let st = PrintState {
+            fit_to_page: true,
+            ..PrintState::default()
+        };
+        let printed = print_sheets(&app, &st);
+        let on_page = rects(&printed, 0);
+        assert!(
+            on_page.contains(&off),
+            "not pulled onto the page: {on_page:?}"
+        );
+        assert!(on_page.contains(&Rect::new(20.0, 20.0, 60.0, 60.0)));
+        // The page is what fits the paper: Fit to page goes to the layout.
+        assert!(print_layout(&app, &st, &printed).fit);
+        // Facing pages: past the outer edge of the spread, the same.
+        for _ in 0..2 {
+            app.add_page();
+        }
+        app.set_facing_pages(true, tracedraw_core::spreads::PageSide::Right);
+        app.page = app.doc().pages[2].id;
+        let outer = Rect::new(size.width - 30.0, 10.0, size.width + 40.0, 40.0);
+        rect(&mut app, outer);
+        let printed = print_sheets(&app, &st);
+        let on_page = rects(&printed, 2);
+        assert!(
+            on_page.contains(&outer),
+            "kept past the spread's edge: {on_page:?}"
+        );
+    }
+
     /// A blend prints as it is drawn when the print moves or recolours
     /// its objects: with Fit to page (the end object running off the
-    /// page), with the selection printed as the page, and as a negative,
+    /// page, left where it is), with the selection printed as the page,
+    /// and as a negative,
     /// the steps lie between the start and the end as printed and their
     /// colours run between the printed colours. The steps were evaluated
     /// from the copy of the end object the blend keeps, which the print
@@ -4612,16 +7251,13 @@ mod tests {
                 end.1
             );
         };
+        // Fit to page scales the page, so the end stays where it is.
         let fit = PrintState {
             fit_to_page: true,
             ..PrintState::default()
         };
         let p = printed_blend(&print_sheets(&app, &fit));
-        assert!(
-            p.1 .0.x1 <= 210.0 + 1e-6,
-            "shrunk onto the page: {:?}",
-            p.1 .0
-        );
+        assert!(p.1 .0.x1 > 210.0, "left where drawn: {:?}", p.1 .0);
         between(&p);
         let selection = PrintState {
             range: 3,
@@ -4658,6 +7294,92 @@ mod tests {
         // from the start's centre (30, 110) to the end's (220, 140).
         let want = tracedraw_core::geometry::Point::new(172.5 - bounds.x0, 132.5 - bounds.y0);
         assert!((last - want).hypot() < 1e-6, "{last:?}, not {want:?}");
+    }
+
+    /// #4256: an EPS exported with Selected only holds the selected
+    /// object alone, sized to it.
+    #[test]
+    fn an_eps_of_the_selection_holds_only_the_selection() {
+        let mut app = App::headless();
+        let a = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 40.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a");
+        app.new_shape(ShapeKind::Ellipse {
+            rect: Rect::new(100.0, 100.0, 160.0, 150.0),
+            arc: None,
+        })
+        .expect("b");
+        let dir = std::env::temp_dir().join(format!("tracedraw-4256-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let eps = EXPORT_FORMATS.iter().position(|f| f.1 == "eps").unwrap();
+        app.selection = vec![a];
+        let st = |sel: bool| ExportState {
+            format: eps,
+            selection_only: sel,
+            ..ExportState::default()
+        };
+        export(&mut app, &dir.join("sel.eps"), &st(true)).expect("selection");
+        export(&mut app, &dir.join("all.eps"), &st(false)).expect("page");
+        let sel = std::fs::read_to_string(dir.join("sel.eps")).unwrap();
+        let all = std::fs::read_to_string(dir.join("all.eps")).unwrap();
+        let curves = |t: &str| t.split_whitespace().filter(|w| *w == "c").count();
+        assert!(curves(&sel) < curves(&all), "{sel}");
+        let bbox = |t: &str| t.lines().find(|l| l.starts_with("%%BoundingBox:")).map(str::to_string);
+        assert_ne!(bbox(&sel), bbox(&all));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rectangle with a 2 mm outline exported alone: the export takes
+    /// the whole outline, 1 mm past the path on every side, where the SVG's
+    /// box was the path's and cut half the outline off at each edge
+    /// (#2290). Also inside a group.
+    #[test]
+    fn a_selection_exported_alone_keeps_its_whole_outline() {
+        use tracedraw_core::{Color, Stroke};
+        let mut app = App::headless();
+        let layer = app.active_layer().expect("layer");
+        let id = app.engine.new_shape_id();
+        let mut s = tracedraw_core::Shape::new(
+            id,
+            ShapeKind::Rect {
+                rect: tracedraw_core::Rect::new(10.0, 10.0, 40.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        s.stroke = Some(Stroke::new(Color::rgb8(0, 0, 255), 2.0));
+        app.run(Command::AddShape { layer, shape: s });
+        app.selection = vec![id];
+        let st = ExportState {
+            selection_only: true,
+            ..ExportState::default()
+        };
+        let (doc, bounds) = export_document(&app, &st);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(
+            near(bounds.x0, 9.0)
+                && near(bounds.y0, 9.0)
+                && near(bounds.x1, 41.0)
+                && near(bounds.y1, 31.0),
+            "{bounds:?}"
+        );
+        let svg = tracedraw_io::svg::page_to_svg(&doc, 0);
+        assert!(svg.contains("viewBox=\"0 0 32 22\""), "{svg}");
+
+        // Grouped: the group has no outline of its own, its rectangle has.
+        app.selection = vec![id];
+        app.group_selection();
+        assert_eq!(app.selection.len(), 1);
+        let (_, grouped) = export_document(&app, &st);
+        assert!(
+            near(grouped.x0, 9.0) && near(grouped.x1, 41.0),
+            "{grouped:?}"
+        );
     }
 
     /// Selected objects exported alone keep their spot inks: a PDF of the
@@ -4699,6 +7421,251 @@ mod tests {
         assert_eq!(doc.inks, vec![ink]);
         let text = String::from_utf8_lossy(&tracedraw_io::pdf::document_to_pdf(&doc)).to_string();
         assert!(text.contains("/Separation /Spot_1_W "), "no separation");
+    }
+
+    /// The colour models a printed sheet still holds, wherever it keeps a
+    /// colour.
+    fn colour_models(pages: &[tracedraw_core::document::Page]) -> Vec<String> {
+        fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                serde_json::Value::Object(m) => {
+                    if let Some(serde_json::Value::String(s)) = m.get("model") {
+                        out.push(s.clone());
+                    }
+                    m.values().for_each(|x| walk(x, out));
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(&serde_json::to_value(pages).unwrap(), &mut out);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// A drawing for the print options: one 100 mm page, the app on it.
+    fn print_app(build: &dyn Fn(&mut tracedraw_core::Document)) -> crate::app::App {
+        let mut doc =
+            tracedraw_core::Document::new("Print", tracedraw_core::Size::new(100.0, 100.0));
+        build(&mut doc);
+        let mut app = crate::app::App::headless();
+        app.engine = tracedraw_core::Engine::new(doc);
+        if let Some(p) = app.doc().pages.first() {
+            app.page = p.id;
+        }
+        app
+    }
+
+    fn square(
+        doc: &mut tracedraw_core::Document,
+        c: tracedraw_core::Color,
+    ) -> tracedraw_core::Shape {
+        let mut s = tracedraw_core::Shape::new(
+            doc.ids_mut().shape(),
+            tracedraw_core::ShapeKind::Rect {
+                rect: tracedraw_core::Rect::new(10.0, 10.0, 30.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        s.fill = tracedraw_core::Fill::Solid(c);
+        s.stroke = None;
+        s
+    }
+
+    fn orange(doc: &mut tracedraw_core::Document) -> tracedraw_core::Color {
+        let ink = tracedraw_core::document::Ink {
+            id: 7,
+            name: "Orange".into(),
+            cmyk: [0.0, 0.5, 1.0, 0.0],
+        };
+        let c = ink.color(1.0);
+        doc.inks.push(ink);
+        c
+    }
+
+    /// Convert spot colours to CMYK reaches every spot ink that prints: on
+    /// a master layer, as the page's background, as a drop shadow's colour
+    /// and as a contour's last colour. They stayed spot inks.
+    #[test]
+    fn spot_to_cmyk_reaches_master_layers_backgrounds_and_effects() {
+        use tracedraw_core::{Color, Fill, Layer};
+        let st = crate::ui::dialogs::PrintState {
+            spot_to_cmyk: true,
+            ..Default::default()
+        };
+        let cases: Vec<(&str, Box<dyn Fn(&mut tracedraw_core::Document)>)> = vec![
+            (
+                "master layer",
+                Box::new(|d| {
+                    let c = orange(d);
+                    let s = square(d, c);
+                    let mut m = Layer::master(d.ids_mut().layer(), "Master", Default::default());
+                    m.shapes.push(s);
+                    d.master.push(m);
+                }),
+            ),
+            (
+                "background",
+                Box::new(|d| {
+                    let c = orange(d);
+                    d.pages[0].background = Some(Fill::Solid(c));
+                }),
+            ),
+            (
+                "shadow",
+                Box::new(|d| {
+                    let c = orange(d);
+                    let mut s = square(
+                        d,
+                        Color::Cmyk {
+                            c: 1.0,
+                            m: 0.0,
+                            y: 0.0,
+                            k: 0.0,
+                        },
+                    );
+                    s.shadow = Some(tracedraw_core::document::Shadow {
+                        color: c,
+                        ..Default::default()
+                    });
+                    d.pages[0].layers[0].shapes.push(s);
+                }),
+            ),
+            (
+                "contour",
+                Box::new(|d| {
+                    let c = orange(d);
+                    let mut s = square(
+                        d,
+                        Color::Cmyk {
+                            c: 1.0,
+                            m: 0.0,
+                            y: 0.0,
+                            k: 0.0,
+                        },
+                    );
+                    s.effects.push(contour_to(c));
+                    d.pages[0].layers[0].shapes.push(s);
+                }),
+            ),
+        ];
+        for (name, build) in cases {
+            let app = print_app(&*build);
+            let sheets = super::print_sheets(&app, &st);
+            let models = colour_models(&sheets.pages);
+            assert!(!models.contains(&"spot".to_string()), "{name}: {models:?}");
+        }
+    }
+
+    fn contour_to(c: tracedraw_core::Color) -> tracedraw_core::live::Effect {
+        tracedraw_core::live::Effect::Contour {
+            steps: 2,
+            offset: 2.0,
+            outside: true,
+            to_center: false,
+            both: false,
+            fill_to: c,
+            outline_to: None,
+            fill_end_to: None,
+            color_blend: 0,
+            corners: None,
+            accel_objects: 0.0,
+            accel_colors: 0.0,
+        }
+    }
+
+    /// Separations: a contour's steps and a drop shadow print as the
+    /// coverage of each plate's ink, as the object does. Their colours
+    /// were kept, so the steps blended to magenta in colour on every
+    /// plate, and the magenta plate counted no ink for them.
+    #[test]
+    fn separations_split_the_colours_of_effects() {
+        use tracedraw_core::Color;
+        let magenta = Color::Cmyk {
+            c: 0.0,
+            m: 1.0,
+            y: 0.0,
+            k: 0.0,
+        };
+        let app = print_app(&|d| {
+            let mut s = square(
+                d,
+                Color::Cmyk {
+                    c: 1.0,
+                    m: 0.0,
+                    y: 0.0,
+                    k: 0.0,
+                },
+            );
+            s.effects.push(contour_to(magenta));
+            let mut t = square(d, Color::WHITE);
+            t.transform = tracedraw_core::geometry::Affine::translate((50.0, 50.0));
+            t.shadow = Some(tracedraw_core::document::Shadow {
+                color: Color::Cmyk {
+                    c: 0.0,
+                    m: 0.0,
+                    y: 1.0,
+                    k: 0.0,
+                },
+                ..Default::default()
+            });
+            d.pages[0].layers[0].shapes.extend([s, t]);
+        });
+        let st = crate::ui::dialogs::PrintState {
+            separations: true,
+            ..Default::default()
+        };
+        let sheets = super::print_sheets(&app, &st);
+        let page = &sheets.pages[0];
+        for (plate, _) in super::plates(&sheets) {
+            let p = super::plate_page(page, plate);
+            assert_eq!(
+                colour_models(std::slice::from_ref(&p)),
+                vec!["gray"],
+                "{plate:?}"
+            );
+        }
+        // The contour's magenta and the shadow's yellow are inks of their
+        // plates.
+        assert!(super::plate_has_ink(page, super::Plate::Process(1)));
+        assert!(super::plate_has_ink(page, super::Plate::Process(2)));
+    }
+
+    /// Print all text in black reaches text on a master layer and a
+    /// character's own outline.
+    #[test]
+    fn text_in_black_reaches_master_layers_and_character_outlines() {
+        use tracedraw_core::{Color, Fill, Layer, Stroke};
+        let mut app = crate::app::App::headless();
+        tracedraw_text::install();
+        app.start_text(tracedraw_core::geometry::Point::new(10.0, 20.0), None);
+        app.text_insert("Ab");
+        let t = app.text_edit.as_ref().expect("editing").shape;
+        app.finish_text();
+        let mut doc = app.doc().clone();
+        let mut s = doc.find_shape(t).expect("text").clone();
+        s.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+        if let tracedraw_core::ShapeKind::Text { spans, .. } = &mut s.kind {
+            spans[0].fill = Some(Fill::Solid(Color::rgb8(0, 0, 255)));
+            spans[0].outline = Some(Stroke::new(Color::rgb8(0, 255, 0), 0.2));
+        }
+        doc.pages[0].layers[0].shapes.clear();
+        let mut m = Layer::master(doc.ids_mut().layer(), "Master", Default::default());
+        m.shapes.push(s);
+        doc.master.push(m);
+        app.engine = tracedraw_core::Engine::new(doc);
+        let st = crate::ui::dialogs::PrintState {
+            text_black: true,
+            ..Default::default()
+        };
+        let sheets = super::print_sheets(&app, &st);
+        let json = serde_json::to_string(&sheets.pages).unwrap();
+        for colour in ["\"r\":1.0", "\"g\":1.0", "\"b\":1.0"] {
+            assert!(!json.contains(colour), "{colour} left");
+        }
     }
 }
 

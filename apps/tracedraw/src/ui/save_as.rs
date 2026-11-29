@@ -7,6 +7,7 @@
 //! where every save is a download, it keeps the name, type, version and
 //! properties. See docs/behavior/files.md.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::files::{self, DirEntry, Place};
 use crate::i18n::{tr, trf};
@@ -14,7 +15,7 @@ use crate::theme::Tokens;
 use crate::ui::dialogs::{enter_pressed, window};
 use crate::ui::options::{combo, grid, row_label};
 use crate::ui::tips::RichTip;
-use egui::{Context, RichText, Ui};
+use egui::{Context, RichText, Sense, Ui};
 use std::path::{Path, PathBuf};
 use tracedraw_core::document::{TDRAW_FORMAT_VERSION, TDRAW_RELEASES};
 use tracedraw_core::Command;
@@ -69,6 +70,12 @@ pub struct SaveAsState {
     pub package: bool,
     /// A PDF of the drawing goes into the package too.
     pub package_pdf: bool,
+    /// Only the selected objects go into the file, on their pages and
+    /// layers, where they are (#2195); the drawing open stays as it is,
+    /// with its own file.
+    pub selected_only: bool,
+    /// Something is selected (Selected only is offered).
+    pub has_selection: bool,
     pub title: String,
     pub subject: String,
     pub rating: u8,
@@ -99,6 +106,18 @@ pub struct SaveAsState {
     pub bookmarks: Vec<PathBuf>,
     /// The folders used lately, newest first.
     pub recent: Vec<PathBuf>,
+    /// The column the list is sorted by, and whether downwards (#3858).
+    pub sort: (ListSort, bool),
+}
+
+/// A column of the folder list it can be sorted by (#3858).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListSort {
+    #[default]
+    Name,
+    Modified,
+    Type,
+    Size,
 }
 
 impl SaveAsState {
@@ -144,9 +163,11 @@ impl SaveAsState {
             });
         // A drawing without a file of its own starts at the type Options >
         // Global > File Formats chooses for new drawings (#613).
-        let cdr = file.is_some_and(|f| crate::app::is_cdr_path(f))
-            || app.cdr_version.is_some()
-            || (file.is_none() && app.settings.formats.save_new_as_cdr);
+        let cdr = app.pending_save_cdr.unwrap_or(
+            file.is_some_and(|f| crate::app::is_cdr_path(f))
+                || app.cdr_version.is_some()
+                || (file.is_none() && app.settings.formats.save_new_as_cdr),
+        );
         let cdr_faces = crate::app::cdr_font_faces(doc);
         let mut st = SaveAsState {
             dir_text: dir.display().to_string(),
@@ -183,6 +204,8 @@ impl SaveAsState {
             tdraw_embed_fonts: app.tdraw_embed_fonts,
             package: false,
             package_pdf: false,
+            selected_only: false,
+            has_selection: !app.selection.is_empty(),
             title: doc.title.clone(),
             subject: doc.metadata.subject.clone(),
             rating: doc.metadata.rating,
@@ -199,6 +222,7 @@ impl SaveAsState {
             desktop_bookmarks: Vec::new(),
             bookmarks: app.settings.folder_bookmarks.clone(),
             recent: Vec::new(),
+            sort: (ListSort::Name, false),
         };
         if !files::WEB && !files::ANDROID {
             st.places = files::places();
@@ -265,7 +289,7 @@ impl SaveAsState {
     /// only (#1401): its Save As writes one document where the picker
     /// says.
     pub fn packaged(&self) -> bool {
-        self.package && !self.cdr && !files::WEB && !files::ANDROID
+        self.package && !self.selected_only && !self.cdr && !files::WEB && !files::ANDROID
     }
 
     /// Show `dir` (a folder that cannot be read shows empty).
@@ -433,13 +457,45 @@ impl SaveAsState {
         self.replace = None;
     }
 
-    /// The entries shown: folders, and files of the chosen type.
+    /// The entries shown: folders, and files of the chosen type, folders
+    /// first, sorted by the column chosen (#3858).
     pub fn shown(&self) -> Vec<&DirEntry> {
         let ext = format!(".{}", self.extension());
-        self.entries
+        let mut out: Vec<&DirEntry> = self
+            .entries
             .iter()
             .filter(|e| e.is_dir || e.name.to_ascii_lowercase().ends_with(&ext))
-            .collect()
+            .collect();
+        let (by, down) = self.sort;
+        let kind = |e: &DirEntry| {
+            Path::new(&e.name)
+                .extension()
+                .map(|x| x.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        out.sort_by(|a, b| {
+            let key = match by {
+                ListSort::Name => std::cmp::Ordering::Equal,
+                ListSort::Modified => a.modified.cmp(&b.modified),
+                ListSort::Type => kind(a).cmp(&kind(b)),
+                ListSort::Size => a.size.cmp(&b.size),
+            }
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then(if down { key.reverse() } else { key })
+        });
+        out
+    }
+
+    /// A click on a column's title: sorted by it, the other way round when
+    /// it already was (#3858).
+    pub fn sort_by(&mut self, by: ListSort) {
+        self.sort = if self.sort.0 == by {
+            (by, !self.sort.1)
+        } else {
+            (by, false)
+        };
     }
 }
 
@@ -488,10 +544,13 @@ pub fn release_name(version: u16) -> &'static str {
     }
 }
 
-/// The versions offered, newest first.
-/// The `.tdraw` versions offered, newest first.
+/// The `.tdraw` versions offered, newest first: the packed ones (#2849).
+/// The plain files of 0.46 and older are not written any more (those
+/// releases do not open the packed ones).
 pub fn tdraw_version_choices() -> Vec<u32> {
-    (0..=TDRAW_FORMAT_VERSION).rev().collect()
+    (tracedraw_core::document::PACKED_VERSION..=TDRAW_FORMAT_VERSION)
+        .rev()
+        .collect()
 }
 
 /// "v2 (TraceDraw 1.0)": the format version and the release that first
@@ -515,7 +574,51 @@ pub fn version_choices() -> Vec<u16> {
 impl App {
     /// File > Save As: the Save Drawing dialog.
     pub fn save_as_dialog(&mut self) {
+        if self.settings.system_save_dialog && !files::WEB && !files::ANDROID {
+            self.system_save_as();
+            return;
+        }
         self.dialog = crate::ui::dialogs::Dialog::SaveAs(SaveAsState::new(self));
+    }
+
+    /// Save As through the system's save dialog (#2965): the folder and
+    /// name the Save Drawing dialog would offer, TraceDraw and CorelDRAW
+    /// as the types (the drawing's own first), the versions the Options
+    /// set; the system asks before replacing a file.
+    fn system_save_as(&mut self) {
+        let mut st = SaveAsState::new(self);
+        let tdraw = ("TraceDraw (*.tdraw)", TDRAW);
+        let cdr = ("CorelDRAW (*.cdr)", CDR);
+        let (first, second) = if st.cdr { (cdr, tdraw) } else { (tdraw, cdr) };
+        let mut d = files::Dialog::new()
+            .add_filter(first.0, &[first.1])
+            .add_filter(second.0, &[second.1])
+            .set_file_name(st.file_name());
+        if files::is_dir(&st.dir) {
+            d = d.set_directory(st.dir.clone());
+        }
+        d.save_file(self, move |app, path| {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == CDR || ext == TDRAW {
+                st.cdr = ext == CDR;
+            }
+            if let Some(dir) = path.parent() {
+                st.dir = dir.to_path_buf();
+                st.dir_text = st.dir.display().to_string();
+            }
+            st.name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            // The system dialog asked about replacing already.
+            st.package = false;
+            st.replace = Some(st.target());
+            app.finish_save_as(&mut st);
+        });
     }
 
     /// The dialog's Save: check the name and the folder, ask before
@@ -557,24 +660,38 @@ impl App {
             let version = st.version;
             let (embed_profile, embed_fonts) = (st.embed_profile, st.embed_fonts);
             let (tdraw_embed_fonts, tdraw_version) = (st.tdraw_embed_fonts, st.tdraw_version);
+            let selected_only = st.selected_only && st.has_selection;
             files::Dialog::new()
                 .add_filter(st.extension().to_uppercase(), &[st.extension()])
                 .set_file_name(st.file_name())
                 .save_file(self, move |app, path| {
-                    if cdr {
+                    if selected_only {
+                        app.cdr_embed_profile = embed_profile;
+                        app.cdr_embed_fonts = embed_fonts;
+                        app.tdraw_embed_fonts = tdraw_embed_fonts;
+                        app.save_selection_to(path, cdr.then_some(version), tdraw_version);
+                    } else if cdr {
                         app.cdr_embed_profile = embed_profile;
                         app.cdr_embed_fonts = embed_fonts;
                         app.save_cdr_to(path, version);
                     } else {
                         app.tdraw_embed_fonts = tdraw_embed_fonts;
                         app.tdraw_version = Some(tdraw_version);
-                        app.save_to(path);
+                        app.save_to_showing_progress(path);
                     }
                 });
             return true;
         }
         let path = st.target();
-        if files::exists(&path) && st.replace.as_ref() != Some(&path) {
+        // The file the drawing was opened from (a `.cdr`, say) is the one
+        // Save writes back to: the dialog already showed it, so it is not
+        // asked about again (#3618).
+        let own = self.file.is_none()
+            && self
+                .opened_from
+                .as_deref()
+                .is_some_and(|f| files::same_path(&files::canonical(&path), f));
+        if files::exists(&path) && !own && st.replace.as_ref() != Some(&path) {
             st.replace = Some(path);
             return false;
         }
@@ -582,7 +699,12 @@ impl App {
         if !files::WEB {
             self.settings.last_dir = Some(st.dir.clone());
         }
-        if st.cdr {
+        if st.selected_only && st.has_selection {
+            self.cdr_embed_profile = st.embed_profile;
+            self.cdr_embed_fonts = st.embed_fonts;
+            self.tdraw_embed_fonts = st.tdraw_embed_fonts;
+            self.save_selection_to(path, st.cdr.then_some(st.version), st.tdraw_version);
+        } else if st.cdr {
             self.cdr_embed_profile = st.embed_profile;
             self.cdr_embed_fonts = st.embed_fonts;
             self.save_cdr_to(path, st.version);
@@ -592,7 +714,7 @@ impl App {
             if st.packaged() {
                 self.save_package(path, st.package_pdf);
             } else {
-                self.save_to(path);
+                self.save_to_showing_progress(path);
             }
         }
         true
@@ -616,6 +738,119 @@ impl App {
     }
 }
 
+/// The drawing with only the objects `selected` names (#2195): each on
+/// its own page and layer, where it is and in its order; an object
+/// selected inside a group comes out of it, where the page has it. Pages
+/// left with nothing are dropped (at least one stays); master layers keep
+/// only what is selected on them. Everything else (styles, symbols,
+/// palette, inks, profile, properties) stays.
+pub fn selection_save_document(
+    doc: &tracedraw_core::Document,
+    selected: &[tracedraw_core::ShapeId],
+) -> tracedraw_core::Document {
+    use std::collections::{HashMap, HashSet};
+    use tracedraw_core::{Layer, ShapeId};
+    let wanted: HashSet<ShapeId> = selected.iter().copied().collect();
+    // Objects selected inside a group, under the group on its layer.
+    let mut inside: HashMap<ShapeId, Vec<ShapeId>> = HashMap::new();
+    for id in selected {
+        let up = doc.ancestors(*id);
+        if up.iter().any(|a| wanted.contains(a)) {
+            continue;
+        }
+        if let Some(top) = up.first() {
+            inside.entry(*top).or_default().push(*id);
+        }
+    }
+    let keep = |layer: &mut Layer| {
+        let shapes = std::mem::take(&mut layer.shapes);
+        for s in shapes {
+            if wanted.contains(&s.id) {
+                layer.shapes.push(s);
+            } else if let Some(ids) = inside.get(&s.id) {
+                layer
+                    .shapes
+                    .extend(ids.iter().filter_map(|id| doc.shape_on_page(*id)));
+            }
+        }
+    };
+    let mut out = doc.clone();
+    for page in &mut out.pages {
+        page.layers.iter_mut().for_each(keep);
+    }
+    out.master.iter_mut().for_each(keep);
+    let master_has = out.master.iter().any(|l| !l.shapes.is_empty());
+    if !master_has && out.pages.len() > 1 {
+        let first_with = out
+            .pages
+            .iter()
+            .position(|p| p.layers.iter().any(|l| !l.shapes.is_empty()))
+            .unwrap_or(0);
+        let mut i = 0;
+        out.pages.retain(|p| {
+            let k = i == first_with || p.layers.iter().any(|l| !l.shapes.is_empty());
+            i += 1;
+            k
+        });
+    }
+    out.saved_view = None;
+    out.selection_groups.clear();
+    out
+}
+
+impl App {
+    /// Save As with Selected only (#2195): the selected objects go to
+    /// `path` (`.cdr` in `cdr_version` when given, else `.tdraw`), and the
+    /// drawing open keeps its own file and stays unsaved as it was.
+    pub fn save_selection_to(
+        &mut self,
+        path: PathBuf,
+        cdr_version: Option<u16>,
+        tdraw_version: u32,
+    ) {
+        let doc = selection_save_document(self.engine.document(), &self.selection);
+        let result = match cdr_version {
+            Some(version) => {
+                let mut doc = doc;
+                if !self.cdr_embed_profile {
+                    doc.cmyk_profile = None;
+                } else if doc.cmyk_profile.is_none() {
+                    doc.cmyk_profile = self.settings_cmyk_profile();
+                }
+                let mut previews = crate::app::cdr_previews(&doc);
+                previews.embed_fonts = self.cdr_embed_fonts;
+                let bytes = tracedraw_cdr::write::document_to_cdr_version_with(
+                    &doc,
+                    crate::app::writable_cdr_version(version),
+                    &previews,
+                );
+                files::write(&path, bytes).map_err(|e| e.to_string())
+            }
+            None => {
+                let fonts = tracedraw_text::fonts();
+                let carried = fonts.with_carried_fonts(&doc);
+                let doc = if self.tdraw_embed_fonts {
+                    fonts.with_embedded_fonts(&carried)
+                } else {
+                    std::borrow::Cow::Borrowed(&*carried)
+                };
+                files::write_with(&path, |w| {
+                    doc.write_tdraw_version(w, tdraw_version)
+                        .map_err(std::io::Error::other)
+                })
+                .map_err(|e| e.to_string())
+            }
+        };
+        self.status = match result {
+            Ok(()) => trf(
+                "status.saved_selection",
+                &[("p", &path.display().to_string())],
+            ),
+            Err(e) => trf("status.save_failed", &[("e", &e)]),
+        };
+    }
+}
+
 /// The shortcut's name.
 fn place_name(place: Place, path: &Path) -> String {
     match place {
@@ -626,6 +861,10 @@ fn place_name(place: Place, path: &Path) -> String {
         Place::Pictures => tr("dialog.place_pictures"),
         Place::Root => path.display().to_string(),
         Place::Drive => files::drive_name(path),
+        Place::Cloud => path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string()),
     }
 }
 
@@ -662,6 +901,9 @@ pub fn size_text(bytes: u64) -> String {
 }
 
 pub fn dialog(app: &mut App, ctx: &Context, st: &mut SaveAsState, close: &mut bool) {
+    if let Some(dir) = files::take_picked("save-as-folder") {
+        st.open_dir(dir);
+    }
     window(ctx, tr("dialog.save_drawing")).show(ctx, |ui| {
         ui.set_width(WIDTH);
         // No folders in a browser (a download) or on Android (the
@@ -675,9 +917,9 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut SaveAsState, close: &mut bo
                 ui.set_min_height(LIST_H);
                 ui.set_max_height(LIST_H);
                 ui.horizontal_top(|ui| {
-                    places(ui, st);
+                    places(ui, st, &app.settings.context_menus);
                     ui.separator();
-                    listing(ui, st);
+                    listing(ui, st, &app.settings.context_menus);
                 });
             });
             ui.add_space(6.0);
@@ -769,7 +1011,8 @@ fn folder_bar(ui: &mut Ui, st: &mut SaveAsState) {
                 st.open_dir(up);
             }
         }
-        let width = ui.available_width() - 120.0;
+        // Room at the right for New folder and Browse.
+        let width = ui.available_width() - 220.0;
         let bar = ui.add(
             egui::TextEdit::singleline(&mut st.dir_text)
                 .id(egui::Id::new("save_as_path"))
@@ -783,8 +1026,19 @@ fn folder_bar(ui: &mut Ui, st: &mut SaveAsState) {
                 st.note = Some(tr("dialog.no_such_folder"));
             }
         }
-        if ui.button(tr("dialog.new_folder")).clicked() {
+        if ui.ibutton("dialog.new_folder").clicked() {
             st.new_folder();
+        }
+        // The system's own folder window, for the places only it knows
+        // (Windows libraries, Quick access, cloud folders, #3416).
+        if let files::FolderAction::PickFolder(token) = files::FolderUse::SaveDrawing.action() {
+            if ui
+                .ibutton("options.browse")
+                .rich_tip(tr("options.browse_tip"))
+                .clicked()
+            {
+                files::pick_folder_into(token, Some(&st.dir), "save-as-folder");
+            }
         }
     });
 }
@@ -793,7 +1047,11 @@ fn folder_bar(ui: &mut Ui, st: &mut SaveAsState) {
 /// folders and roots, then Drives (mounted drives, memory cards, network
 /// shares), Bookmarks (the desktop's, then those made here with a right
 /// click on a folder, which a right click removes) and Recent (#1391).
-fn places(ui: &mut Ui, st: &mut SaveAsState) {
+fn places(
+    ui: &mut Ui,
+    st: &mut SaveAsState,
+    context_menu_prefs: &crate::ui::context_menus::Preferences,
+) {
     let mut open: Option<PathBuf> = None;
     let mut unbookmark: Option<PathBuf> = None;
     ui.vertical(|ui| {
@@ -845,8 +1103,19 @@ fn places(ui: &mut Ui, st: &mut SaveAsState) {
                         if r.clicked() {
                             open = Some(path.clone());
                         }
-                        r.context_menu(|ui| {
-                            if ui.button(tr("dialog.remove_bookmark")).clicked() {
+                        crate::ui::context_menus::filter_popup(
+                            egui::Popup::context_menu(&r),
+                            context_menu_prefs,
+                            "save_bookmark",
+                        )
+                        .show(|ui| {
+                            let _menu = crate::ui::context_menus::Scope::new(
+                                context_menu_prefs,
+                                "save_bookmark",
+                            );
+                            if crate::ui::context_menus::show_item(ui, "dialog.remove_bookmark")
+                                && ui.ibutton("dialog.remove_bookmark").clicked()
+                            {
                                 unbookmark = Some(path.clone());
                                 ui.close();
                             }
@@ -875,11 +1144,34 @@ fn places(ui: &mut Ui, st: &mut SaveAsState) {
     }
 }
 
+/// Only operations offered for this file or folder keep its popup open.
+fn filter_save_entry_popup<'a>(
+    popup: egui::Popup<'a>,
+    preferences: &crate::ui::context_menus::Preferences,
+    directory: bool,
+    bookmarked: bool,
+) -> egui::Popup<'a> {
+    let visible = preferences.is_visible("save_entry", "dialog.rename_entry")
+        || directory
+            && (preferences.is_visible("save_entry", "dialog.open_entry")
+                || !bookmarked && preferences.is_visible("save_entry", "dialog.add_bookmark"));
+    if crate::ui::menus::invoke::active() || visible {
+        popup
+    } else {
+        egui::Popup::close_id(popup.ctx(), popup.get_id());
+        popup.open(false)
+    }
+}
+
 /// The folder's contents: a click picks an entry (a file's name becomes
 /// the name), a double click on a folder opens it, a right click offers
 /// Open and Rename. With the list picked, letters jump to entries, F2
 /// renames, Enter opens a folder and the arrows move.
-fn listing(ui: &mut Ui, st: &mut SaveAsState) {
+fn listing(
+    ui: &mut Ui,
+    st: &mut SaveAsState,
+    context_menu_prefs: &crate::ui::context_menus::Preferences,
+) {
     let tz = jiff::tz::TimeZone::system();
     let mut open: Option<PathBuf> = None;
     let mut pick: Option<PathBuf> = None;
@@ -898,13 +1190,34 @@ fn listing(ui: &mut Ui, st: &mut SaveAsState) {
                     .striped(true)
                     .spacing([16.0, 4.0])
                     .show(ui, |ui| {
-                        for head in [
-                            "dialog.col_name",
-                            "dialog.col_modified",
-                            "dialog.col_type",
-                            "dialog.col_size",
+                        // A click on a title sorts by its column (#3858).
+                        for (head, by) in [
+                            ("dialog.col_name", ListSort::Name),
+                            ("dialog.col_modified", ListSort::Modified),
+                            ("dialog.col_type", ListSort::Type),
+                            ("dialog.col_size", ListSort::Size),
                         ] {
-                            ui.label(RichText::new(tr(head)).color(Tokens::text_dim()));
+                            let r = ui.add(
+                                egui::Label::new(RichText::new(tr(head)).color(Tokens::text_dim()))
+                                    .sense(Sense::click()),
+                            );
+                            if st.sort.0 == by {
+                                // A small triangle after the title: up or down.
+                                let c = egui::pos2(r.rect.right() + 7.0, r.rect.center().y);
+                                let d = if st.sort.1 { 1.0 } else { -1.0 } * 3.0;
+                                ui.painter().add(egui::Shape::convex_polygon(
+                                    vec![
+                                        egui::pos2(c.x - 3.5, c.y - d),
+                                        egui::pos2(c.x + 3.5, c.y - d),
+                                        egui::pos2(c.x, c.y + d),
+                                    ],
+                                    Tokens::text_dim(),
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                            if r.clicked() {
+                                st.sort_by(by);
+                            }
                         }
                         ui.end_row();
                         let picked = st.selected.clone();
@@ -941,7 +1254,9 @@ fn listing(ui: &mut Ui, st: &mut SaveAsState) {
                                     .horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         entry_icon(ui, e.is_dir);
-                                        ui.selectable_label(selected, e.name.as_str())
+                                        let shown = tracedraw_text::seen_order(&e.name)
+                                            .unwrap_or_else(|| e.name.clone());
+                                        ui.selectable_label(selected, shown)
                                     })
                                     .inner;
                                 if selected && st.scroll_to {
@@ -952,21 +1267,53 @@ fn listing(ui: &mut Ui, st: &mut SaveAsState) {
                                 } else if r.clicked() || r.secondary_clicked() {
                                     pick = Some(e.path.clone());
                                 }
-                                r.context_menu(|ui| {
-                                    if e.is_dir && ui.button(tr("dialog.open_entry")).clicked() {
-                                        open = Some(e.path.clone());
-                                        ui.close();
-                                    }
-                                    if ui.button(tr("dialog.rename_entry")).clicked() {
-                                        rename = Some(e.path.clone());
-                                        ui.close();
-                                    }
-                                    if e.is_dir
-                                        && !st.bookmarks.contains(&e.path)
-                                        && ui.button(tr("dialog.add_bookmark")).clicked()
-                                    {
-                                        bookmark = Some(e.path.clone());
-                                        ui.close();
+                                filter_save_entry_popup(
+                                    egui::Popup::context_menu(&r),
+                                    context_menu_prefs,
+                                    e.is_dir,
+                                    st.bookmarks.contains(&e.path),
+                                )
+                                .show(|ui| {
+                                    let _menu = crate::ui::context_menus::Scope::new(
+                                        context_menu_prefs,
+                                        "save_entry",
+                                    );
+                                    crate::ui::context_menu_filter::ordered_menu! { ui;
+                                        "dialog.open_entry" => {
+                                            if e.is_dir
+                                                && crate::ui::context_menus::show_item(
+                                                    ui,
+                                                    "dialog.open_entry",
+                                                )
+                                                && ui.ibutton("dialog.open_entry").clicked()
+                                            {
+                                                open = Some(e.path.clone());
+                                                ui.close();
+                                            }
+                                        },
+                                        "dialog.rename_entry" => {
+                                            if crate::ui::context_menus::show_item(
+                                                ui,
+                                                "dialog.rename_entry",
+                                            ) && ui.ibutton("dialog.rename_entry").clicked()
+                                            {
+                                                rename = Some(e.path.clone());
+                                                ui.close();
+                                            }
+                                        },
+                                        "dialog.add_bookmark" => {
+                                            if e.is_dir
+                                                && !st.bookmarks.contains(&e.path)
+                                                && crate::ui::context_menus::show_item(
+                                                    ui,
+                                                    "dialog.add_bookmark",
+                                                )
+                                                && ui.ibutton("dialog.add_bookmark").clicked()
+                                            {
+                                                bookmark = Some(e.path.clone());
+                                                ui.close();
+                                            }
+                                        }
                                     }
                                 });
                             }
@@ -1118,20 +1465,99 @@ fn entry_icon(ui: &mut Ui, folder: bool) {
     }
 }
 
+/// A one-line field for a file name in any script (d#2122). The UI
+/// toolkit lays the letters out in the order they were typed, so a Hebrew
+/// or Arabic name would read with its words left to right; while the
+/// field is not being typed in, it shows the name as it reads (the words
+/// from right to left), and a name that begins with such a letter sits at
+/// the field's right edge.
+pub fn name_edit(ui: &mut Ui, text: &mut String, id: egui::Id, width: f32) -> egui::Response {
+    name_edit_in(ui, text, id, width, None)
+}
+
+/// [`name_edit`] filling `rect`, as the other fields of a drawn dialog
+/// (the New Document name, #3885).
+pub fn name_edit_at(ui: &mut Ui, rect: egui::Rect, text: &mut String, id: egui::Id) -> egui::Response {
+    name_edit_in(ui, text, id, rect.width(), Some(rect))
+}
+
+fn name_edit_in(
+    ui: &mut Ui,
+    text: &mut String,
+    id: egui::Id,
+    width: f32,
+    rect: Option<egui::Rect>,
+) -> egui::Response {
+    let typing = ui.memory(|m| m.has_focus(id));
+    let seen = if typing {
+        None
+    } else {
+        tracedraw_text::seen_order(text)
+    };
+    let rtl = begins_right_to_left(text);
+    let font = egui::FontSelection::default().resolve(ui.style());
+    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+        let shown = seen.clone().unwrap_or_else(|| buf.as_str().to_string());
+        let color = ui
+            .visuals()
+            .override_text_color
+            .unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+        let mut job = egui::text::LayoutJob::simple_singleline(shown, font.clone(), color);
+        job.wrap.max_width = wrap;
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let mut edit = egui::TextEdit::singleline(text).id(id).desired_width(width);
+    if rtl {
+        edit = edit.horizontal_align(egui::Align::RIGHT);
+    }
+    if seen.is_some() {
+        edit = edit.layouter(&mut layouter);
+    }
+    match rect {
+        Some(rect) => ui.put(
+            rect,
+            edit.vertical_align(egui::Align::Center)
+                .margin(egui::Margin::symmetric(4, 0))
+                .min_size(rect.size()),
+        ),
+        None => ui.add(edit),
+    }
+}
+
+/// Whether the first letter of `text` is written right to left.
+fn begins_right_to_left(text: &str) -> bool {
+    text.chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(|c| tracedraw_text::seen_order(&c.to_string()).is_some())
+}
+
 /// File name, type, version and the document's properties.
 fn fields(ui: &mut Ui, st: &mut SaveAsState) {
     grid("save_as_fields").show(ui, |ui| {
         row_label(ui, &tr("dialog.file_name"));
-        let name = ui.add(
-            egui::TextEdit::singleline(&mut st.name)
-                .id(egui::Id::new("save_as_name"))
-                .desired_width(WIDTH - 140.0),
-        );
+        let id = egui::Id::new("save_as_name");
+        let name = name_edit(ui, &mut st.name, id, WIDTH - 140.0);
         if name.changed() {
             st.replace = None;
             st.note = None;
         }
         ui.end_row();
+        // While a right-to-left name is typed, the field keeps the letters
+        // in typed order; the line under it shows how the name reads.
+        let seen = name
+            .has_focus()
+            .then(|| tracedraw_text::seen_order(&st.name))
+            .flatten();
+        if let Some(seen) = seen {
+            ui.label("");
+            ui.horizontal(|ui| {
+                ui.set_width(WIDTH - 140.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak(seen);
+                });
+            });
+            ui.end_row();
+        }
         row_label(ui, &tr("dialog.save_as_type"));
         let mut cdr = st.cdr;
         if combo(
@@ -1180,6 +1606,15 @@ fn fields(ui: &mut Ui, st: &mut SaveAsState) {
                 );
             }
         });
+        ui.end_row();
+        // Only the selected objects go into the file (#2195).
+        ui.label("");
+        ui.add_enabled(
+            st.has_selection,
+            egui::Checkbox::new(&mut st.selected_only, tr("dialog.save_selected_only")),
+        )
+        .rich_tip(tr("dialog.save_selected_only_tip"))
+        .rich_disabled_tip(tr("dialog.save_selected_only_none"));
         ui.end_row();
         if st.cdr {
             // Profiles are stored in the package of version 16 and later.
@@ -1272,7 +1707,7 @@ fn fields(ui: &mut Ui, st: &mut SaveAsState) {
                         st.package = false;
                     }
                     ui.add_enabled(
-                        !files::ANDROID,
+                        !files::ANDROID && !st.selected_only,
                         egui::Checkbox::new(&mut st.package, tr("dialog.save_package")),
                     )
                     .rich_tip(tr("dialog.save_package_tip"))
@@ -1307,6 +1742,55 @@ fn fields(ui: &mut Ui, st: &mut SaveAsState) {
         });
         ui.end_row();
     });
+}
+
+#[cfg(test)]
+mod conditional_entry_popup_tests {
+    use super::*;
+
+    fn popup_drawn(
+        preferences: &crate::ui::context_menus::Preferences,
+        directory: bool,
+        bookmarked: bool,
+    ) -> bool {
+        let context = crate::theme::ui_context();
+        let id = egui::Id::new("conditional_save_entry_popup");
+        egui::Popup::open_id(&context, id);
+        let mut drawn = false;
+        let mut output = context.run_ui(Default::default(), |ui| {
+            let popup = egui::Popup::new(
+                id,
+                context.clone(),
+                egui::PopupAnchor::Position(egui::pos2(20.0, 20.0)),
+                ui.layer_id(),
+            )
+            .open_memory(None);
+            drawn = filter_save_entry_popup(popup, preferences, directory, bookmarked)
+                .show(|ui| {
+                    let _ = ui.add_enabled(false, egui::Button::new("Visible row"));
+                })
+                .is_some();
+        });
+        output.textures_delta.clear();
+        assert_eq!(egui::Popup::is_id_open(&context, id), drawn);
+        drawn
+    }
+
+    #[test]
+    fn hidden_rename_does_not_leave_directory_only_actions_in_a_file_popup() {
+        let mut preferences = crate::ui::context_menus::Preferences::default();
+        assert!(popup_drawn(&preferences, false, false));
+        preferences.set_visible("save_entry", "dialog.rename_entry", false);
+        assert!(!popup_drawn(&preferences, false, false));
+        assert!(popup_drawn(&preferences, true, false));
+        preferences.set_visible("save_entry", "dialog.open_entry", false);
+        assert!(popup_drawn(&preferences, true, false));
+        assert!(!popup_drawn(&preferences, true, true));
+        preferences.set_visible("save_entry", "dialog.add_bookmark", false);
+        assert!(!popup_drawn(&preferences, true, false));
+        preferences.set_visible("save_entry", "dialog.rename_entry", true);
+        assert!(popup_drawn(&preferences, false, false));
+    }
 }
 
 #[cfg(test)]
@@ -1378,6 +1862,106 @@ mod tests {
         }
     }
 
+    /// d#2122: a Hebrew file name shows its words from right to left, in
+    /// the name field and in the folder's list; the name saved is the one
+    /// typed, in its own order.
+    #[test]
+    fn hebrew_names_read_right_to_left_in_the_dialog() {
+        // "שלום עולם" and "קובץ ישן" (an old file in the folder).
+        let typed = "\u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{5E2}\u{5D5}\u{5DC}\u{5DD}";
+        let reads = "\u{5DD}\u{5DC}\u{5D5}\u{5E2} \u{5DD}\u{5D5}\u{5DC}\u{5E9}";
+        let dir = temp_dir("save-as-hebrew");
+        let old = "\u{5E7}\u{5D5}\u{5D1}\u{5E5} \u{5D9}\u{5E9}\u{5DF}.tdraw";
+        std::fs::write(dir.join(old), b"x").expect("file");
+        let mut app = drawing();
+        app.save_as_dialog();
+        let st = state(&mut app);
+        st.open_dir(dir.clone());
+        st.name = typed.to_string();
+        let ctx = crate::theme::ui_context();
+        let painted = |app: &mut App, events: Vec<egui::Event>| {
+            fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::dialogs::show(app, ui.ctx()));
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut texts);
+            }
+            texts
+        };
+        // Not typed in: the field shows the name as it reads.
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("save_as_name")));
+        painted(&mut app, Vec::new());
+        let texts = painted(&mut app, Vec::new());
+        assert!(texts.iter().any(|t| t == reads), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == typed), "{texts:?}");
+        // The folder's Hebrew file reads right to left too.
+        let old_reads = tracedraw_text::seen_order(old).expect("Hebrew");
+        // The Latin extension on the left, the first Hebrew letter on the right.
+        assert_eq!(
+            old_reads,
+            "tdraw.\u{5DF}\u{5E9}\u{5D9} \u{5E5}\u{5D1}\u{5D5}\u{5E7}"
+        );
+        assert!(texts.iter().any(|t| *t == old_reads), "{texts:?}");
+        // Typed in: the letters stay in typed order in the field, and the
+        // line under it shows how the name reads.
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("save_as_name")));
+        painted(&mut app, Vec::new());
+        let texts = painted(&mut app, Vec::new());
+        assert!(texts.iter().any(|t| t == typed), "{texts:?}");
+        assert!(texts.iter().any(|t| t == reads), "{texts:?}");
+        // The name saved is the typed one.
+        let st = state(&mut app);
+        assert_eq!(st.file_name(), format!("{typed}.tdraw"));
+        assert!(begins_right_to_left(typed));
+        assert!(!begins_right_to_left("logo \u{5D0}"));
+    }
+
+    /// #3885: the New Document name field reads a Hebrew name right to
+    /// left, as the Save Drawing one does.
+    #[test]
+    fn a_field_filling_a_rect_reads_hebrew_right_to_left() {
+        let typed = "\u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{5E2}\u{5D5}\u{5DC}\u{5DD}";
+        let reads = "\u{5DD}\u{5DC}\u{5D5}\u{5E2} \u{5DD}\u{5D5}\u{5DC}\u{5E9}";
+        let ctx = crate::theme::ui_context();
+        let mut name = typed.to_string();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                name_edit_at(
+                    ui,
+                    Rect::from_min_size(Pos2::new(10.0, 10.0), vec2(250.0, 24.0)),
+                    &mut name,
+                    egui::Id::new("newdoc_name_field"),
+                );
+            });
+            out.textures_delta.clear();
+            texts.clear();
+            for c in &out.shapes {
+                if let egui::Shape::Text(t) = &c.shape {
+                    texts.push(t.galley.text().to_string());
+                }
+            }
+        }
+        assert!(texts.iter().any(|t| t == reads), "{texts:?}");
+        assert_eq!(name, typed);
+    }
+
     #[test]
     fn save_as_chooses_folder_name_type_version_and_properties() {
         let dir = temp_dir("save-as");
@@ -1446,20 +2030,28 @@ mod tests {
         assert_eq!(st.file_name(), "native.tdraw");
         assert_eq!(st.tdraw_version, TDRAW_FORMAT_VERSION);
         assert_eq!(tdraw_version_choices()[0], TDRAW_FORMAT_VERSION);
-        assert_eq!(tdraw_version_choices(), vec![0]);
-        st.tdraw_version = 0;
+        // Only the packed format is offered (#2849): nothing to choose.
+        assert_eq!(tdraw_version_choices(), vec![2]);
+        assert_eq!(tdraw_version_label(2), "v2 (TraceDraw 0.47)");
         let mut st = st.clone();
         assert!(app.finish_save_as(&mut st));
-        let text = std::fs::read_to_string(dir.join("native.tdraw")).unwrap_or_default();
-        assert_eq!(tracedraw_core::document::tdraw_text_version(&text), 0);
-        // Ctrl+S keeps the version; opening the file brings it back.
-        app.engine.mark_saved();
-        app.save(false);
-        let text = std::fs::read_to_string(dir.join("native.tdraw")).unwrap_or_default();
-        assert_eq!(tracedraw_core::document::tdraw_text_version(&text), 0);
+        let packed = |p: &std::path::Path| {
+            let bytes = std::fs::read(p).unwrap_or_default();
+            let text = tracedraw_core::document::tdraw_text(&bytes).unwrap_or_default();
+            (
+                tracedraw_core::document::is_gzip(&bytes),
+                tracedraw_core::document::tdraw_text_version(&text),
+            )
+        };
+        assert_eq!(packed(&dir.join("native.tdraw")), (true, 2));
+        // A plain file of 0.46 opens, and Ctrl+S saves it packed.
+        let old = app.doc().to_json_version(0).expect("plain");
+        std::fs::write(dir.join("old.tdraw"), old).expect("write");
         let mut other = App::headless();
-        other.open_path(dir.join("native.tdraw"));
+        other.open_path(dir.join("old.tdraw"));
         assert_eq!(other.tdraw_version, Some(0));
+        other.save(false);
+        assert_eq!(packed(&dir.join("old.tdraw")), (true, 2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1539,6 +2131,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// With the system's save dialog chosen, Save As asks the system
+    /// (no Save Drawing dialog), saves in the type of the extension
+    /// chosen there, and goes to that folder next time (#2965).
+    #[test]
+    fn the_system_save_dialog_saves_in_the_type_chosen_there() {
+        let dir = std::env::temp_dir().join(format!("td-system-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut app = App::headless();
+        app.settings.system_save_dialog = true;
+        let _ = files::test_save::asked();
+        files::test_save::answer(Some(dir.join("poster.cdr")));
+        app.save_as_dialog();
+        files::test_save::finish(&mut app);
+        assert!(matches!(app.dialog, crate::ui::dialogs::Dialog::None));
+        let asked = files::test_save::asked();
+        assert_eq!(asked.len(), 1);
+        let exts: Vec<String> = asked[0].filters().iter().flat_map(|(_, e)| e.clone()).collect();
+        assert_eq!(exts, ["tdraw", "cdr"]);
+        let bytes = std::fs::read(dir.join("poster.cdr")).expect("saved");
+        // A CorelDRAW file: its RIFF data, alone or in its zip package.
+        let corel = b"application/x-vnd.corel";
+        assert!(bytes.starts_with(b"RIFF") || bytes.windows(corel.len()).any(|w| w == corel));
+        assert_eq!(app.settings.last_dir.as_deref(), Some(dir.as_path()));
+        // Cancel saves nothing.
+        files::test_save::answer(None);
+        app.save_as_dialog();
+        files::test_save::finish(&mut app);
+        assert!(matches!(app.dialog, crate::ui::dialogs::Dialog::None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn names_and_folders_are_checked() {
         let dir = temp_dir("save-as-checks");
@@ -1595,6 +2219,37 @@ mod tests {
         assert_eq!(st.shown().len(), 2);
         assert_eq!(size_text(10), "1 KB");
         assert_eq!(size_text(3 * 1024 * 1024 + 1), "3.0 MB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3858: the folder list sorts by the column whose title is
+    /// clicked, the other way round on a second click; folders stay first.
+    #[test]
+    fn the_folder_list_sorts_by_a_column() {
+        let dir = temp_dir("save-as-sort");
+        std::fs::create_dir_all(dir.join("zz")).expect("folder");
+        for (name, len) in [("a.tdraw", 300), ("b.tdraw", 10), ("c.tdraw", 100)] {
+            std::fs::write(dir.join(name), vec![0u8; len]).expect("file");
+        }
+        let mut app = drawing();
+        app.save_as_dialog();
+        let st = state(&mut app);
+        st.open_dir(dir.clone());
+        let names = |st: &SaveAsState| -> Vec<String> {
+            st.shown().iter().map(|e| e.name.clone()).collect()
+        };
+        assert_eq!(names(st), ["zz", "a.tdraw", "b.tdraw", "c.tdraw"]);
+        st.sort_by(ListSort::Size);
+        assert_eq!(names(st), ["zz", "b.tdraw", "c.tdraw", "a.tdraw"]);
+        st.sort_by(ListSort::Size);
+        assert_eq!(names(st), ["zz", "a.tdraw", "c.tdraw", "b.tdraw"]);
+        st.sort_by(ListSort::Name);
+        st.sort_by(ListSort::Name);
+        assert_eq!(names(st), ["zz", "c.tdraw", "b.tdraw", "a.tdraw"]);
+        // The dialog draws with a sorted list.
+        let ctx = crate::theme::ui_context();
+        frame(&ctx, &mut app, false);
+        assert!(matches!(app.dialog, Dialog::SaveAs(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1738,8 +2393,21 @@ mod tests {
             st.dir
         );
         assert_eq!(st.name, "card.cdr");
-        // Typed in the bar, not confirmed with Enter: Save writes there.
         let mut st = st.clone();
+        // Saved back over the file it came from, it is not asked about
+        // again (#3618); the drawing then has that file as its own.
+        let mut back = st.clone();
+        assert!(app.finish_save_as(&mut back), "{:?}", back.replace);
+        assert!(back.replace.is_none());
+        assert_eq!(version_of(&path), Some(24));
+        assert!(app.file.is_some());
+        // Another file of that name, not the one it came from, still asks.
+        std::fs::write(work.join("other.cdr"), b"x").expect("written");
+        let mut other_st = st.clone();
+        other_st.name = "other".into();
+        assert!(!app.finish_save_as(&mut other_st));
+        assert!(other_st.replace.is_some());
+        // Typed in the bar, not confirmed with Enter: Save writes there.
         st.dir_text = other.display().to_string();
         st.name = "copy".into();
         assert!(app.finish_save_as(&mut st));
@@ -2133,5 +2801,106 @@ mod tests {
             "{note}"
         );
         assert!(note.starts_with("Not embedded: "), "{note}");
+    }
+
+    /// Save As with Selected only (#2195): the file holds the selected
+    /// objects alone, where they are, in either type; the drawing open
+    /// keeps all of its objects, its own file and its unsaved state.
+    #[test]
+    fn save_as_selected_only_writes_just_the_selection() {
+        let dir = temp_dir("save-selected");
+        let mut app = drawing();
+        let keep = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(100.0, 100.0, 130.0, 120.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a layer");
+        let total = |doc: &tracedraw_core::Document| {
+            doc.pages
+                .iter()
+                .flat_map(|p| &p.layers)
+                .map(|l| l.shapes.len())
+                .sum::<usize>()
+        };
+        let before = total(app.doc());
+        assert_eq!(before, 2);
+        // Nothing selected: not offered.
+        app.select(Vec::new());
+        app.save_as_dialog();
+        assert!(!state(&mut app).has_selection);
+        app.select(vec![keep]);
+        app.save_as_dialog();
+        let st = state(&mut app);
+        assert!(st.has_selection && !st.selected_only);
+        st.open_dir(dir.clone());
+        st.set_cdr(false);
+        st.name = "part".into();
+        st.selected_only = true;
+        let mut st = st.clone();
+        assert!(app.finish_save_as(&mut st));
+        let bytes = std::fs::read(dir.join("part.tdraw")).unwrap_or_default();
+        let saved = tracedraw_core::Document::from_tdraw_bytes(&bytes).expect("a drawing");
+        assert_eq!(total(&saved), 1, "only the selection");
+        let s = &saved.pages[0].layers.iter().flat_map(|l| &l.shapes).next();
+        assert_eq!(s.map(|s| s.id), Some(keep));
+        assert_eq!(total(app.doc()), before, "the drawing keeps everything");
+        assert_eq!(app.file, None, "the drawing keeps no file of the part");
+        assert!(app.status.contains("part.tdraw"), "{}", app.status);
+        // As .cdr too.
+        app.save_as_dialog();
+        let st = state(&mut app);
+        st.open_dir(dir.clone());
+        st.set_cdr(true);
+        st.name = "part".into();
+        st.selected_only = true;
+        let mut st = st.clone();
+        assert!(app.finish_save_as(&mut st));
+        let bytes = std::fs::read(dir.join("part.cdr")).unwrap_or_default();
+        let (doc, _) = tracedraw_cdr::open_bytes(&bytes, "t").expect("a .cdr drawing");
+        assert_eq!(total(&doc), 1, "only the selection");
+        assert_eq!(app.file, None);
+    }
+
+    /// An object selected inside a group comes out alone, where the page
+    /// has it; pages left empty are dropped.
+    #[test]
+    fn selection_document_takes_objects_out_of_groups_and_drops_empty_pages() {
+        use tracedraw_core::geometry::{Affine, Rect as R};
+        let mut doc =
+            tracedraw_core::Document::new("t", tracedraw_core::geometry::Size::new(200.0, 200.0));
+        let a = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(9001),
+            ShapeKind::Rect {
+                rect: R::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        let mut b = a.clone();
+        b.id = tracedraw_core::ShapeId(9002);
+        let mut g = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(9003),
+            ShapeKind::Group {
+                children: vec![a.clone(), b],
+            },
+        );
+        g.transform = Affine::translate((50.0, 0.0));
+        let mut page2 = doc.pages[0].clone();
+        page2.id = tracedraw_core::PageId(77);
+        page2.layers[0].shapes.clear();
+        doc.pages[0].layers[0].shapes.push(g);
+        doc.pages.push(page2);
+        let out = selection_save_document(&doc, &[a.id]);
+        assert_eq!(out.pages.len(), 1, "the empty page goes");
+        let shapes = &out.pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].id, a.id);
+        assert_eq!(
+            shapes[0].transform,
+            Affine::translate((50.0, 0.0)),
+            "where the page has it"
+        );
     }
 }

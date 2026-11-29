@@ -104,12 +104,24 @@ fn convert_value<T: Serialize + DeserializeOwned>(x: &mut T, f: &dyn Fn(Color) -
 /// converted one by one, and a bitmap's pixels are left out of the
 /// serialised form.
 pub fn convert_shape(s: &mut Shape, f: &dyn Fn(Color) -> Color, to: ColorTarget) -> usize {
+    map_shape(s, f, Some(to))
+}
+
+/// Every colour of `s` and of the objects inside it changed by `f`, a
+/// bitmap's colour mode and pixels left as they are: the number changed.
+pub fn map_shape_colors(s: &mut Shape, f: &dyn Fn(Color) -> Color) -> usize {
+    map_shape(s, f, None)
+}
+
+/// [`convert_shape`], with the bitmaps' colour mode set to `to` when
+/// there is one.
+fn map_shape(s: &mut Shape, f: &dyn Fn(Color) -> Color, to: Option<ColorTarget>) -> usize {
     let heavy = matches!(
         s.kind,
         ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. } | ShapeKind::Bitmap { .. }
     );
     let mut n = 0;
-    if matches!(s.kind, ShapeKind::Bitmap { .. }) {
+    if let (ShapeKind::Bitmap { .. }, Some(to)) = (&s.kind, to) {
         let cmyk = to == ColorTarget::Cmyk;
         if s.cmyk_bitmap != cmyk {
             s.cmyk_bitmap = cmyk;
@@ -139,14 +151,14 @@ pub fn convert_shape(s: &mut Shape, f: &dyn Fn(Color) -> Color, to: ColorTarget)
             ShapeKind::Group { children } => {
                 n += children
                     .iter_mut()
-                    .map(|c| convert_shape(c, f, to))
+                    .map(|c| map_shape(c, f, to))
                     .sum::<usize>();
             }
             ShapeKind::ClipFrame { frame, contents } => {
-                n += convert_shape(frame, f, to);
+                n += map_shape(frame, f, to);
                 n += contents
                     .iter_mut()
-                    .map(|c| convert_shape(c, f, to))
+                    .map(|c| map_shape(c, f, to))
                     .sum::<usize>();
             }
             _ => {}
@@ -223,6 +235,50 @@ pub fn convert_document(
     for id in shapes {
         if let Some(s) = doc.find_shape_mut(*id) {
             n += convert_shape(s, &f, to);
+        }
+    }
+    n
+}
+
+/// Every use of a colour of `pairs` in the drawing (any object at any
+/// depth, the symbols) changed to its pair: a colour style edited, swapped
+/// or merged (#778). The number changed.
+pub fn replace_colors(doc: &mut Document, pairs: &[(Color, Color)]) -> usize {
+    let pairs: Vec<(Color, Color)> = pairs.iter().copied().filter(|(a, b)| a != b).collect();
+    if pairs.is_empty() {
+        return 0;
+    }
+    let f = |c: Color| {
+        pairs
+            .iter()
+            .find(|(from, _)| *from == c)
+            .map_or(c, |(_, to)| *to)
+    };
+    let mut n = 0;
+    for l in doc.all_layers_mut() {
+        for s in l.shapes.iter_mut() {
+            n += map_shape_colors(s, &f);
+        }
+    }
+    for sym in doc.symbols.iter_mut() {
+        n += map_shape_colors(&mut sym.shape, &f);
+    }
+    n
+}
+
+/// [`replace_colors`] on `shapes` only (and the objects inside them):
+/// the number changed (#3534).
+pub fn replace_colors_in(doc: &mut Document, shapes: &[ShapeId], pairs: &[(Color, Color)]) -> usize {
+    let f = |c: Color| {
+        pairs
+            .iter()
+            .find(|(from, _)| *from == c)
+            .map_or(c, |(_, to)| *to)
+    };
+    let mut n = 0;
+    for id in shapes {
+        if let Some(s) = doc.find_shape_mut(*id) {
+            n += map_shape_colors(s, &f);
         }
     }
     n
@@ -417,5 +473,23 @@ mod tests {
         // The mode survives the saved form.
         let json = serde_json::to_string(&doc.pages[0].layers[0].shapes[0]).unwrap_or_default();
         assert!(!json.contains("cmyk_bitmap"), "off is the default: {json}");
+    }
+
+    #[test]
+    fn replace_colors_swaps_pairs_at_once() {
+        let red = Color::rgb8(255, 0, 0);
+        let blue = Color::rgb8(0, 0, 255);
+        let mut doc = Document::new("t", Size::new(100.0, 100.0));
+        let mut a = rect(1);
+        a.fill = Fill::Solid(red);
+        a.stroke = Some(Stroke::new(blue, 1.0));
+        let l = doc.pages[0].layers[0].id;
+        doc.layer_mut(l).unwrap().shapes.push(a);
+        // Both ways in one go: a swap, not red to blue to red.
+        let n = replace_colors(&mut doc, &[(red, blue), (blue, red)]);
+        assert_eq!(n, 2);
+        let s = &doc.pages[0].layers[0].shapes[0];
+        assert_eq!(s.fill, Fill::Solid(blue));
+        assert_eq!(s.stroke.as_ref().unwrap().color, red);
     }
 }

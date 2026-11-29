@@ -15,9 +15,12 @@
 //! [`run`], and on Android the library is the app itself (`android.rs`,
 //! loaded by the system as a shared library).
 
+mod action_lines;
 mod ai;
 mod ai_image;
+mod ai_photo;
 mod ai_retry;
+mod ai_vectorize;
 mod anchors;
 #[cfg(target_os = "android")]
 mod android;
@@ -28,7 +31,9 @@ mod android_package;
 mod app;
 mod autocorrect;
 mod barcode;
+pub mod benchmark;
 mod bg_remove;
+mod bg_subject;
 mod bitmap_file;
 mod bitmap_fx;
 mod bitmap_modes;
@@ -36,12 +41,17 @@ mod blend_link;
 mod blend_tool;
 mod border_grommet;
 mod brushes;
+mod balloons;
 mod callouts;
+mod captions;
+mod chinese;
 mod canvas;
 mod clipboard;
 mod clone_effect;
 mod color_drop;
 mod color_policy;
+mod combine_files;
+mod color_styles;
 mod comments;
 mod common_shapes;
 mod connectors;
@@ -65,6 +75,11 @@ mod doc_stats;
 mod documents;
 mod drawing_scale;
 mod drop_files;
+mod draw_inside;
+mod outline_presets;
+mod rotate_lines;
+mod grid_handles;
+mod drag_copies;
 mod drop_menu;
 mod effect_line;
 #[cfg(test)]
@@ -77,45 +92,79 @@ mod export;
 mod export_assets;
 mod extrude_tool;
 mod eyedropper;
+mod screen_sample;
 mod file_hold;
 mod file_presence;
 mod files;
 mod fill_page;
+mod shape3d;
+mod dialog_preview;
+mod shape_gen;
+mod shape_gen_bg;
+mod shape_gen_cells;
+mod shape_gen_curves;
+mod shape_gen_fill;
+mod shape_gen_growth;
+mod shape_gen_slice;
+mod shape_gen_tool;
+mod shape_gen_warp;
 mod fill_tool;
+mod pattern_fill_tool;
+mod fit_live;
 mod fit_path;
 mod focus;
+mod chart;
+mod formula;
+mod pins;
+mod symbol_copies;
+mod weave;
 #[cfg(any(target_arch = "wasm32", test))]
 mod font_folder;
 #[cfg(not(target_arch = "wasm32"))]
 mod frame_stats;
+#[cfg(not(target_arch = "wasm32"))]
+mod hang_watch;
+mod frame_gen;
 mod frame_type;
 mod fx;
+mod gather_pages;
 mod github;
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu;
+#[cfg(not(target_arch = "wasm32"))]
+mod gpu_fx;
 mod gradient_presets;
 mod grammar;
 mod guides;
 mod help;
 #[cfg(test)]
+mod help_scene_list;
+#[cfg(test)]
+mod help_scenes;
+#[cfg(test)]
 mod help_shots;
 mod hunspell;
 mod i18n;
 mod image_dpi;
+mod insert_object;
 mod import_place;
 mod imposition;
 #[cfg(test)]
 mod input_method_tests;
+#[cfg(test)]
+mod stress_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod instance;
 mod interaction;
 mod interaction2;
+mod join_tool;
 mod kind_nodes;
 mod knife;
 mod lens;
 mod live_guides;
 #[cfg(test)]
 mod macos_package;
+mod macro_convert;
 mod macro_forms;
 mod macros;
 mod mcp;
@@ -123,7 +172,16 @@ mod mcp;
 mod mcp_link;
 mod media;
 mod mesh_tool;
+mod color_points;
+mod text_curve;
+mod text_height;
+mod blur_bar;
+mod trace_sketch;
 mod mixed;
+mod mockup;
+mod mockup_photos;
+#[cfg(test)]
+mod mockup_gen_tests;
 #[cfg(test)]
 mod mockup_tests;
 mod multipage;
@@ -133,43 +191,82 @@ mod new_document;
 mod node_edit;
 mod object_clone;
 mod object_thumbs;
+mod offset_shadow_handle;
 mod ops;
 mod ops2;
+mod opening;
+mod saving;
+mod exporting;
 mod package;
 mod page_drop;
+mod page_names;
 mod painterly_tool;
 mod palette;
 mod palm;
+mod parallel_lines;
 mod pen;
 mod pen_look;
 mod perspective_draw;
+mod pieces;
+mod cut_tools;
 #[cfg(test)]
 mod pick_drag_tests;
 mod picture_mosaic;
 mod picture_plates;
+mod pixel_adjust;
+mod pixel_edit;
+mod pixel_edit_app;
+mod pixel_keep;
+mod pixel_light;
+mod pixel_liquify;
+mod pixel_ops;
+mod pixel_paint;
+mod pixel_spray;
+mod pixel_surface;
+mod pixel_view;
+mod layout_grids;
+mod free_transform;
+mod pattern_maker;
+mod pixel_persp;
+mod pixel_warp;
 mod placeholder;
+mod plugins;
+mod pmd_open;
 mod preflight;
 mod prefs;
 mod print_merge;
+#[cfg(all(unix, not(any(target_arch = "wasm32", target_os = "android"))))]
+mod printer_query;
 mod printers;
 mod qr;
+mod quick_commands;
 mod raster;
 mod recognize;
 mod recovery;
 mod resample;
 mod script_debug;
 mod script_filters;
+mod scale_known;
+mod table_shapes;
+mod clip_copy;
+mod effect_drag_preview;
 mod scripting;
 mod segment_delete;
 mod select_region;
+mod select_same;
 mod select_similar;
+mod slices;
 mod settings;
 mod shadow_tool;
+#[cfg(test)]
+mod shadow_split_tests;
+mod shape_builder;
 mod shape_tool;
 #[cfg(test)]
 mod shaping_tests;
 mod shelf;
 mod shortcuts;
+mod sizes;
 mod snap;
 mod snap_points;
 mod soft_canvas;
@@ -178,6 +275,8 @@ mod spell;
 #[cfg(windows)]
 mod spell_windows;
 #[cfg(not(target_arch = "wasm32"))]
+mod native_splash;
+#[cfg(not(target_arch = "wasm32"))]
 mod splash;
 #[cfg(not(target_arch = "wasm32"))]
 mod startup_log;
@@ -185,8 +284,11 @@ mod step_merge;
 mod step_repeat;
 mod storage_full;
 mod straighten;
+mod builtin_looks;
+mod style_presets;
 mod styles;
 mod symbol_paste;
+mod separation_view;
 mod symmetry_edit;
 mod system_chars;
 mod system_locale;
@@ -194,15 +296,21 @@ mod system_prefs;
 #[cfg(any(target_os = "macos", test))]
 mod system_quit;
 mod tab_ruler;
+mod spreadsheet_editor;
+mod spreadsheet_import;
 mod table;
+mod table_clipboard;
+mod table_external;
 mod table_tool;
 mod templates;
 mod text_editing;
 #[cfg(test)]
 mod text_effect_tests;
+mod text_follow;
 mod text_frames;
 mod text_nodes;
 mod text_path;
+mod toc;
 #[cfg(test)]
 mod text_wrap_tests;
 mod textflow;
@@ -210,17 +318,28 @@ mod theme;
 mod thesaurus;
 mod thumbnails;
 mod time_tracker;
+mod flow;
 #[cfg(any(target_os = "linux", test))]
 mod title_bar;
 mod tools;
 mod tools2;
-mod shape_builder;
+mod touch_bars;
 mod touch_modifiers;
-mod touch_paint;
 mod touch_panels;
 mod touch_taps;
 mod trace;
+mod trace_blend;
+#[cfg(test)]
+mod trace_bench;
+mod trace_fine;
+mod trace_fit;
+mod trace_fonts;
+mod trace_job;
 mod trace_preview;
+mod trace_progress;
+mod trace_shapes;
+mod trace_strokes;
+mod trace_text;
 mod tracecut;
 mod tracecut_cut;
 mod tracecut_make;
@@ -228,26 +347,53 @@ mod tracecut_nest;
 mod tracecut_send;
 mod ui;
 mod updates;
+mod upscale;
+#[cfg(not(target_arch = "wasm32"))]
+mod upscale_net;
 mod variable_outline;
+mod symbol_brush;
+mod symbol_scatter;
 mod vector_mosaic;
 mod view;
+mod view_steps;
 mod view_motion;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+mod wayland_copy;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(any(target_arch = "wasm32", test))]
 mod web_page;
+#[cfg(windows)]
+mod win_clipboard;
+mod window_buttons;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod x11_clipboard;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+mod x11_copy;
 // The pen pressure helper of the patched winit copy, with its tests
 // (vendor/README.md), so that the gate runs them.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../../vendor/winit/src/pen_pressure.rs"]
 mod winit_pen_pressure;
+// The size bounds of the patched winit copy on Windows, with their tests
+// (vendor/README.md, #2487).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../../vendor/winit/src/size_bounds.rs"]
+mod winit_size_bounds;
+// The pointer pixels and scale of the same copy on Linux (#2871).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../../vendor/winit/src/cursor_pixels.rs"]
+mod winit_cursor_pixels;
 // The pen pressure of the patched eframe's web layer, with its tests
 // (vendor/README.md, #1410), so that the gate runs them.
 #[cfg(test)]
 #[path = "../../../vendor/eframe/src/web/pen_pressure.rs"]
 mod eframe_web_pen_pressure;
+// The input the patched eframe keeps while the window is minimized,
+// with its tests (vendor/README.md, #3058).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../../vendor/eframe/src/native/pending_input.rs"]
+mod eframe_pending_input;
 // The queue of files macOS asks to open, of the same copy (#646).
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../../vendor/winit/src/opened_files.rs"]
@@ -262,6 +408,13 @@ mod winit_quit_request;
 #[allow(dead_code)]
 #[path = "../../../vendor/winit/src/file_drop.rs"]
 mod winit_file_drop;
+// Pictures dragged in from other programs, of the same copy (#2349): the
+// mark of a dropped picture's file and the bitmap reading of the Windows
+// clipboard, with its tests.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[allow(dead_code)]
+#[path = "../../../vendor/winit/src/picture_drop.rs"]
+pub(crate) mod winit_picture_drop;
 // The pointer kept on a shortcut with Alt on Windows, of the same copy
 // (#1922).
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -285,10 +438,28 @@ mod winit_frame_input;
 mod winit_android_mouse;
 mod workspace_file;
 
+/// Stack of every thread TraceDraw starts without saying how large
+/// (drawing, opening, saving, export workers), as the main window's
+/// thread has (see build.rs): a drawing of a few hundred groups nested
+/// in one another, which a file may hold, overflowed the 2 MB threads
+/// get by default and ended the program. Only the part used is ever
+/// taken from memory.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+const THREAD_STACK: &str = "8388608";
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn roomy_thread_stacks() {
+    // Before any thread starts: the standard library reads it once.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        std::env::set_var("RUST_MIN_STACK", THREAD_STACK);
+    }
+}
+
 /// The desktop program: the window, with the command line's files and
 /// options (see `docs/behavior/about-and-startup.md`).
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn run() -> eframe::Result<()> {
+    roomy_thread_stacks();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // One window for every start (#646): files given to a start while
     // TraceDraw runs go to its window, in tabs of their own, and this
@@ -321,6 +492,8 @@ pub fn run() -> eframe::Result<()> {
         mcp_link::bridge();
         return Ok(());
     }
+    // A step that takes long is noted in a file; a crash is offered.
+    hang_watch::start();
     // `tracedraw --x11`: the window opens through X11 (XWayland on a
     // Wayland desktop), where a graphics tablet's pen moves the pointer
     // (#850). The patched windowing layer reads a pen on Wayland too
@@ -389,11 +562,15 @@ pub fn run() -> eframe::Result<()> {
     // system's (docs/behavior/language.md).
     i18n::set_language(i18n::startup_language_here(&settings.language));
     // Options > General > "Use the desktop's title bar": through XWayland
-    // when the Wayland compositor draws no title bars (#2070).
+    // when the Wayland compositor draws no title bars (#2070), on by
+    // default so that file drops arrive there (#2486). `--wayland` keeps
+    // the native Wayland window for one start.
+    #[cfg(target_os = "linux")]
+    let wayland_asked = args.iter().any(|a| a == "--wayland");
     #[cfg(target_os = "linux")]
     let x11 = x11_asked
         || title_bar::through_x11(
-            settings.system_title_bar,
+            settings.system_title_bar && !wayland_asked,
             title_bar::env_set("WAYLAND_DISPLAY"),
             title_bar::env_set("DISPLAY"),
             title_bar::compositor_offers_title_bars,
@@ -403,6 +580,7 @@ pub fn run() -> eframe::Result<()> {
         log::info!("opening the window through X11 for the desktop's title bar");
     }
     let splash = settings.show_splash && !plain;
+    let splash_seconds = f64::from(settings.splash_seconds);
     let viewport = if splash {
         // The splash has no frame, so it cannot be dragged larger; it is
         // still created resizable: some window managers (Xfwm4) keep a
@@ -414,6 +592,7 @@ pub fn run() -> eframe::Result<()> {
             .with_resizable(true)
             .with_title("TraceDraw")
             .with_app_id(splash::APP_ID)
+            .with_icon(splash::window_icon())
     } else {
         splash::main_window_builder(&settings, plain)
     };
@@ -431,6 +610,17 @@ pub fn run() -> eframe::Result<()> {
         .is_none()
         .then_some(last_failed)
         .flatten();
+    // The splash drawn by the system, at once and without the graphics
+    // card, while the renderer is set up (#4321): the other splash is
+    // drawn by that renderer, so nothing showed while it was tried.
+    let retrying = native_splash::retrying(failed.is_some());
+    if native_splash::wanted(plain, settings.show_splash, retrying) {
+        native_splash::show(if retrying {
+            native_splash::Status::TryingAnother
+        } else {
+            native_splash::Status::SettingUp
+        });
+    }
     let mode = gpu::Mode::for_start(&args, &settings, failed);
     let first = gpu::Mode::first(&settings);
     let next = mode.next(first);
@@ -485,7 +675,7 @@ pub fn run() -> eframe::Result<()> {
                     let _ = w.set(cc.egui_ctx.clone());
                 }
                 let mut shell = if splash {
-                    Shell::with_splash(cc, open_path)
+                    Shell::with_splash(cc, open_path, splash_seconds)
                 } else {
                     Shell::new(cc, open_path)
                 };
@@ -518,12 +708,18 @@ pub fn run() -> eframe::Result<()> {
             log::warn!(
                 "the window opened with {mode:?} but its frames came back nearly black; trying {next:?}"
             );
-            if !gpu::restart_with(next, &args) {
+            if !gpu::restart_with(next, &args, true) {
                 let what = format!(
                     "the window opened with {mode:?} but what it drew came back nearly black, and TraceDraw could not start again with {next:?}"
                 );
                 log::error!("{what}");
                 startup_log::no_window(&what);
+            }
+        } else if let Some(next) = gpu::take_restart_after_exit() {
+            // Help > Benchmark: with or without the graphics card.
+            log::info!("starting again with {next:?} for the benchmark");
+            if !gpu::restart_with(next, &args, false) {
+                log::error!("TraceDraw could not start again with {next:?}");
             }
         }
         return Ok(());
@@ -532,7 +728,7 @@ pub fn run() -> eframe::Result<()> {
     // new start (a window system cannot be set up twice in one).
     if let Some(next) = next {
         log::warn!("the window did not open with {mode:?} ({e}); trying {next:?}");
-        if gpu::restart_with(next, &args) {
+        if gpu::restart_with(next, &args, true) {
             return Ok(());
         }
     }
@@ -666,10 +862,16 @@ impl Shell {
 
     /// The splash screen first; the editor is built when it is done.
     #[cfg(not(target_arch = "wasm32"))]
-    fn with_splash(cc: &eframe::CreationContext<'_>, open: Option<std::path::PathBuf>) -> Self {
+    fn with_splash(
+        cc: &eframe::CreationContext<'_>,
+        open: Option<std::path::PathBuf>,
+        least_seconds: f64,
+    ) -> Self {
         Shell {
             app: None,
-            splash: Some(splash::Splash::start(&cc.egui_ctx, open.as_deref())),
+            splash: Some(
+                splash::Splash::start(&cc.egui_ctx, open.as_deref()).at_least(least_seconds),
+            ),
             open,
             handed_over: None,
             pacer: gpu::Pacer::new(cc),
@@ -729,6 +931,13 @@ impl Shell {
         }
         let frame = self.check_frames;
         self.check_frames += 1;
+        if frame == 0 && gpu::gl_drawn_before() {
+            // Read back drawn by an earlier start on this computer: a dark
+            // first frame now is a drawing still loading, not the driver
+            // (#4236).
+            self.renderer_check = RendererCheck::Done;
+            return;
+        }
         match self.renderer_check {
             RendererCheck::Done => return,
             RendererCheck::At(at) => {
@@ -771,6 +980,7 @@ impl Shell {
         if !gpu::renderer_blind(&image, probe) {
             self.renderer_check = RendererCheck::Done;
             log::info!("the window ({w} x {h} px) read back drawn");
+            gpu::note_gl_drawn();
             return;
         }
         if ctx.input(|i| i.viewport().focused) == Some(false) {
@@ -866,6 +1076,16 @@ fn paint_probe(ctx: &egui::Context) -> [usize; 2] {
 #[cfg(not(target_arch = "wasm32"))]
 const RENDERER_CHECK: &str = "renderer-check";
 
+/// The end of a step of the frame, named for the slow-frame log
+/// (`frame_stats::mark`, d#2729).
+#[inline]
+pub(crate) fn frame_mark(name: &'static str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    frame_stats::mark(name);
+    #[cfg(target_arch = "wasm32")]
+    let _ = name;
+}
+
 impl eframe::App for Shell {
     /// Characters the windowing layer lost (input methods on Windows,
     /// #1151) and what Android's on-screen keyboard typed (#1309) join the
@@ -878,18 +1098,49 @@ impl eframe::App for Shell {
         // What Android's on-screen keyboard typed (#1309).
         soft_keyboard::take_into(raw_input);
         pen::filter_raw_input(ctx, raw_input);
+        // A text box's right-click menu picked last frame (#3798).
+        ui::text_field_menu::raw_input(raw_input);
         interaction::release_chorded_left(ctx, raw_input);
+        // While a large drawing is written off the interface's thread
+        // nothing typed, clicked or dropped reaches it (#4011).
+        if self
+            .app
+            .as_ref()
+            .is_some_and(|app| app.saving.is_some() || app.exporting.is_some())
+        {
+            saving::hold_input(raw_input);
+        }
         // The screen's safe area on Android (#1917).
         if let Some(app) = self.app.as_ref() {
             ui::screen_margins::apply(ctx, &app.settings, raw_input);
         }
-        // Shift, Ctrl and Alt held from the toolbar by a finger (#1499).
-        if let Some(app) = self.app.as_ref() {
+        // Shift, Ctrl and Alt held from the keys on the drawing by a
+        // finger, tapped (#1499) or held down while another finger draws
+        // (#2362).
+        if let Some(app) = self.app.as_mut() {
+            touch_modifiers::fingers_on_keys(app, raw_input);
+            touch_bars::second_finger_copies(app, raw_input);
             app.touch_mods.apply(ctx, raw_input);
         }
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Files a later start handed over bring the window up, minimized
+        // too: a minimized window runs this and no ui (#2129).
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(inbox) = &mut self.handed_over {
+            if instance::bring_up_for_handed_over(ctx, inbox) {
+                ctx.request_repaint();
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // A frame stuck for long is a hang, reported (hang_watch.rs).
+        #[cfg(not(target_arch = "wasm32"))]
+        let _hang_frame = hang_watch::Frame::begin();
         // The start works once a frame reached the screen, not when the
         // window was made (#1999).
         #[cfg(not(target_arch = "wasm32"))]
@@ -979,10 +1230,10 @@ impl eframe::App for Shell {
         // What the browser could not keep (#1414).
         app.tell_storage_refusals();
         app.sync_document_colors();
-        // File dialogs that finished in the background (browser build).
-        files::run_finished(app);
-        // Pictures, files and text a browser handed over for a paste.
-        app.take_handed_pastes();
+        // File dialogs that finished in the background.
+        files::run_finished(app, ui.ctx());
+        // Clipboard pictures are read and encoded away from the UI thread.
+        app.poll_clipboard_paste();
         // Files a later start handed over (one try_recv when none came).
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(inbox) = &mut self.handed_over {
@@ -1002,6 +1253,33 @@ impl eframe::App for Shell {
         if app.sync_mcp_link(ui.ctx()) {
             ui.ctx().request_repaint();
         }
+        // Fonts being installed off the interface's thread (d#3200).
+        if app.poll_font_installs() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        // A large drawing being saved off the interface's thread (#4011):
+        // a window closed meanwhile waits for the file.
+        if (app.saving.is_some() || app.exporting.is_some())
+            && ui.ctx().input(|i| i.viewport().close_requested())
+        {
+            app.wait_for_saving();
+            app.wait_for_exporting();
+        }
+        if app.poll_saving() | app.poll_exporting() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        // A large file of another format about to be opened: its notice
+        // is on screen before the reading starts.
+        if app.poll_open_notice() {
+            ui.ctx().request_repaint();
+        }
+        // A large drawing being opened off the interface's thread (#2849).
+        if app.poll_opening() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
         // An answer from GitHub (File > GitHub).
         if app.poll_github() {
             ui.ctx()
@@ -1017,12 +1295,27 @@ impl eframe::App for Shell {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // Curves from the vectorization service (Vectorize with AI).
+        if app.poll_ai_vectorize() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
         // A Picture Mosaic library indexed on worker threads.
         if app.poll_picture_mosaic_index() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // What the program does, for a report of a hang, and a report of
+        // a hang or a crash offered.
+        #[cfg(not(target_arch = "wasm32"))]
+        hang_watch::poll(app);
+        frame_mark("before the interface");
         ui::root(app, ui);
+        ui::text_field_menu::show(ui.ctx());
+        // Keyboard handling captures a browser paste's target before its
+        // files are applied, even if their promise finished before this frame.
+        app.take_handed_pastes();
+        frame_mark("the dialogs");
         // The frame around the safe area (#1917).
         ui::screen_margins::paint(ui.ctx(), &app.settings);
         // The emulator check's typing test (Android, soft_keyboard.rs).
@@ -1038,6 +1331,13 @@ impl eframe::App for Shell {
         app.refresh_callouts();
         // Blends follow their end objects.
         app.refresh_blends();
+        // Live fits follow their paths and objects.
+        app.refresh_live_fits();
+        // Texts set to follow their paths are fitted again (#3571).
+        app.refresh_text_follow();
+        // Objects of the facing page selected with the current page's go
+        // back to their page once deselected (#3817).
+        app.return_spread_adopted();
         // The window's state is kept once it has settled; until then it
         // is maximized when it should start so, and checked (#787).
         #[cfg(not(target_arch = "wasm32"))]
@@ -1051,6 +1351,11 @@ impl eframe::App for Shell {
         app.autosave_settings(Some(ui.ctx()));
         // Bitmaps edited outside follow their files.
         app.watch_linked_bitmaps(Some(ui.ctx()), web_time::Instant::now());
+        if app.clipboard_paste_busy() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Progress);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
         // A pointer left hidden shows as a blank image on Windows, where
         // hiding it waits for the mouse to move (#1124).
         ui::cursors::finish_frame(ui.ctx());
@@ -1096,6 +1401,8 @@ impl eframe::App for Shell {
     /// session; drawings left unsaved stay backed up for it.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(app) = self.app.as_mut() {
+            app.wait_for_saving();
+            app.wait_for_exporting();
             app.save_settings();
             app.leave_session();
             // Restart after an update: the new version starts last, when

@@ -31,6 +31,20 @@ has, lit while its section is open.
 `ui::dockers::pick_section`; test
 `a_section_button_shows_its_section_alone`.
 
+## Groups in the Outline section (#2573)
+
+The Outline section's settings come in titled groups, each with its
+title in bold in the full text colour and a light rule to the right
+edge, a little space above: Appearance (paint, Hairline, width), Caps
+and corners, Arrowheads, Line style (dash patterns, Align dashes, Edit
+Line Style), Position and behavior (Outside, Center, Inside, Behind
+fill, Scale with object), and, with objects selected, Opacity and
+printing (object opacity, other outlines, Overprint outline, Outline
+Pen...). Advanced stays a header that opens. An open section's header
+bar has the accent down its left edge, so sections stand apart from
+the groups inside them (`group_heading`, `section_header`; test
+`every_outline_option_is_in_the_properties_docker`).
+
 ## Fill and Outline (#1200)
 
 Besides the editors described in `gradient-fill.md` and `outline-pen.md`,
@@ -39,6 +53,16 @@ section with Overprint outline and Outline Pen...; the checkboxes read
 all, none or mixed over the painted objects of the selection and set them
 all (`overprint_state`, `App::set_overprint`, test
 `overprint_is_set_from_the_docker`).
+
+## Text in the Properties docker (#4097)
+
+When a text object is selected or edited, the Character section hosts the
+live character controls (font family, style, size, kerning, underline,
+strikethrough, character width, fill, background, outline, character
+offsets, OpenType features and variable font axes), a case conversion menu,
+Edit Text... and Edit with Text Tool buttons, plus collapsible Paragraph
+and Frame sections. Editing a text object opens the Properties docker on
+the Character section.
 
 ## Summary (#1202)
 

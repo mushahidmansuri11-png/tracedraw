@@ -60,10 +60,18 @@ column at the right and left for one at the left, mirrored in a
 right-to-left language) over a white page. The tab
 column to its right is 27 px wide: `#EAEAEA` under the title bar and
 below the tabs, a `#B2B2B2` line along the panel, grey `#D8D8D8` tabs
-with an icon and the name running downwards, the open panel's tab
+with an icon and the name running downwards (every panel has its
+picture, the same one its row in the three-dot menu shows; #2708,
+`ui::dockers::tests::every_docker_tab_has_a_picture`). The names stay
+however short the column: a column too short for its tabs slides.
+Options > Customization > Appearance > "Panel tabs: icons only" (off by
+default) shows the pictures alone, the name in the tab's tip (#2902,
+`ui::dockers::tests::tabs_keep_their_names_unless_icons_only_is_chosen`). The open panel's tab
 `#B2B2B2`; the three-dot button under the tabs lists every panel in the
 groups of Window > Panels with a box ticked at each one in the column
-(ticking opens the panel in front, unticking closes it). The pointer
+(ticking opens the panel in front, unticking closes it). Both that
+list and Window > Panels show each panel's tab picture before its name
+(#3221, `ui::menus::tests::window_panels_show_the_panels_pictures`). The pointer
 over a tab shows a close cross in a slot at the tab's top; a click on
 it closes that panel (as the title bar's close and the tab's menu do),
 a click lower on the tab brings the panel to the front
@@ -129,28 +137,90 @@ a click lower on the tab brings the panel to the front
   at Right, Dock at Right, Second Column, Dock at Left, Dock at Left,
   Second Column, Floating and Close panel (a Second Column entry is grey
   while the column at that side's edge holds no other panel).
+- Two panels can share a column's height, one above the other (#2312,
+  `App::docker_stacks`, one `DockerStack` per column: the lower panel and
+  the upper panel's share, 60 % at first). Dropping a dragged panel on
+  the lowest 35 % of a shown column's panel (`dockers::STACK_ZONE`; the
+  band shows the lower part it would take) puts it there, under the
+  panel in front (`App::stack_docker`): from elsewhere it joins the
+  column's tabs after the front one; the front panel itself goes below
+  and the next tab comes up. The tab's and the title's menus have Show
+  Below, ticked while the panel is the lower one, to stack it or put it
+  back. Both panels draw with their own title bars, a 6 px bar between
+  them that drags to share the height (each keeps at least 15 %,
+  `dockers::stack_rects`). Both tabs show as open, the lower one's tab
+  last in the strip, at the bottom as its panel is
+  (`dockers::strip_order`). A click on either tab closes the column as
+  a click on the front tab does, and the split stays: a click on either
+  again opens the column split as it was; a click on another tab brings
+  it to the front with the lower panel still under it (#3524,
+  `dockers::click_tab`). Show Below, the Window menu toggle or the lower
+  panel's fold button ("Back to its tab", `App::unstack_docker`) leaves
+  the upper panel alone in the column. Bringing the lower panel to the front, closing
+  it or moving it away ends the stack (`App::settle_stacks`); opening
+  it from a menu keeps both. A second column that empties into the edge
+  column takes its stack with it. Lock Docker in a panel's tab or
+  title menu (off by default) keeps it in front of its column: a panel
+  opened there afterwards (from a menu, a tab click or a command) is
+  shown under it instead of taking its place, and when the panel under
+  it is locked as well the new one opens in the side's second column
+  (floating when that column's two are locked too). A locked panel's
+  Close is pale and its tab's close button does nothing until it is
+  unlocked; the lock is kept with the workspace (`DockerSetup::locked`,
+  `App::open_beside_locked`, #3953). On a phone the column shows the front
+  panel only.
 - A floating panel is a window with a grey border and a shadow: the
   panel's title bar (its name and close; no collapse) over its page,
   resizable at its edges; where it is and how large are kept.
+- Own Window in a panel's tab and title menus (after the places, ticked
+  while it is on) gives the panel a window of the system of its own, to
+  put it on another monitor (#2884, `App::set_docker_own_window`,
+  `dockers::own_window`): a panel in a column floats first. The window is
+  titled "TraceDraw - " and the panel's name and holds the panel's title
+  bar (its menu, close) over its page; it opens where the panel floated
+  (or where its window was last), its place on the desktop and its size
+  are kept with the floating panels (`FloatingSetup::own_window`,
+  `desktop`; preferences without them read as before). Dragging the
+  panel's title there does not start a dock drag; the system's title bar
+  moves the window. Closing the window closes the panel, and opening the
+  panel again (Window menu) brings it back in that window where it was
+  (`App::closed_own_windows`, #3950); unticking Own Window brings it back
+  to float in the main window, choosing a column in its menu docks it,
+  and Dock Back (in the menu while the panel has a window of its own)
+  docks it in the column it was last docked in, the right one when it
+  never was (`App::dock_back`, `App::docked_before`). Where the system cannot open more windows
+  (the web, Android) the item is grey and such a panel floats in the main
+  window
+  (`dockers::tests::a_panel_goes_to_a_window_of_its_own_and_back`,
+  `dockers::tests::a_panel_in_its_own_window_docks_back_and_reopens_there`).
 - A panel brought to the front from a menu, a shortcut or a tool while it
   lies in the other column or floats is put in front where it is, and
   the default column stays as it was; a panel open nowhere joins the
   default column (`App::open_docker`, `App::reconcile_dockers`). Window >
-  Panels and the Help > Hints check show a panel as on when it is in
-  front of an open column or floating (`App::docker_shown`); the plus
-  button of a column opens a ticked panel in front of that column.
+  Dockers (and Object > Properties, Object > Objects and the Effects
+  menu's panels) checks every panel open in an open column, its tab in
+  front or behind another, or floating; choosing a checked one behind
+  another brings it to the front (`menus::effect_docker_open`, #3663:
+  only the panel in front was checked, so the open ones behind looked
+  closed). The Help > Hints check shows Hints as on when it is in front
+  of an open column or floating (`App::docker_shown`); the plus button
+  of a column opens a ticked panel in front of that column.
 - The places are kept in the preferences (`dockers`: `open`, `front`,
   `left`, `left_front`, `left_shown`, `inner`, `inner_front`,
   `inner_shown`, `left_inner`, `left_inner_front`, `left_inner_shown`
   (the second columns, written only while they hold a panel),
-  `floating` with each window's corner and size); older preferences
+  `stacks` (each column's lower panel and share, written only while
+  there is one), `floating` with each window's corner and size); older preferences
   with the column alone read as before.
 - Checks: `app::tests::dockers_move_between_the_columns_and_float`,
   `app::tests::a_side_holds_a_second_docker_column`,
   `ui::dockers::tests::a_docker_dropped_beside_a_column_makes_a_second_column`,
   `app::tests::insert_docker_puts_a_tab_among_a_columns_tabs`,
   `ui::dockers::tests::a_docker_tab_dragged_along_its_column_changes_the_order`,
-  `ui::dockers::tests::a_docker_dragged_to_a_side_docks_there_and_the_window_draws_them_all`.
+  `ui::dockers::tests::a_docker_dragged_to_a_side_docks_there_and_the_window_draws_them_all`,
+  `app::tests::two_dockers_stack_in_one_column_and_come_back_so`,
+  `ui::dockers::tests::a_docker_dropped_low_in_a_column_stacks_under_the_front_one`,
+  `ui::dockers::tests::stacked_dockers_share_the_column_height`.
 
 ## Standard toolbar
 
@@ -158,15 +228,17 @@ A 35 px band (and its line): 32 px buttons with 20 px icons in groups
 split by thin lines:
 
 1. New (a page with a green plus), Open with the recent drawings behind
-   its arrow, Save, Print.
+   its arrow, Save (lit while the drawing has changes to save or was
+   never saved, pale once it is saved, #2640), Print.
 2. Cut, Copy, Paste, Delete (a waste bin: what the Delete key does to
    the selection: the selected characters of the text being edited, the
    chosen nodes with the Shape tool, the selected guidelines, else the
    selected objects; for a screen with no keyboard, #1611). Then, only
    with a touch screen (Android, or once a finger has touched the
-   window), Shift, Ctrl and Alt, buttons that read the key's name: a tap
-   holds the key down until the next tap on it, the button drawn pressed
-   meanwhile, and every tool reads the held keys as the keyboard's
+   window), Shift, Ctrl and Alt, buttons that read the key's name: a
+   finger holds the key down while it stays on it (a tap is a key pressed
+   and let go, #2362), a mouse click until the next click, the button
+   drawn pressed meanwhile, and every tool reads the held keys as the keyboard's
    (`touch_modifiers.rs`, #1499).
 3. Undo and Redo, each with its list of steps behind the arrow (choosing
    a step undoes or redoes up to it).
@@ -226,14 +298,32 @@ arrows at its right (11 px): a click on one steps the value by a unit
 (or the step the field was given), as does the mouse wheel over the
 field; Shift steps ten times as much, Ctrl a tenth; a whole-number field
 stays whole and the range holds (`ui::field::tests::arrows_and_the_wheel_step_the_value`).
+A decimal field stepping by less than a unit over a range of ten units
+or more (a depth, a length) steps whole units with the plain wheel, its
+own finer step (the decimals) with Ctrl+wheel and ten units with
+Shift+wheel, so typical values need no key held; its arrows keep their
+own step (#2705,
+`ui::field::tests::the_plain_wheel_steps_whole_units_and_ctrl_the_decimals`).
 A drag on the arrows, or on the field's label ("X:", shown with a
 left-right cursor), slides the value: one step every 4 pixels, right or
 up higher, left or down lower, with the same Shift and Ctrl steps,
 within the range (#1303,
 `ui::field::tests::dragging_the_arrows_or_the_label_slides_the_value`).
+A label drawn apart from its field slides it the same way: a bar's
+picture before a field (the outline width, the angle), a short text
+label before one ("X:") and a dialog's row label in the column left of
+its field; the field takes up the drag of the label just left of it on
+its line. A label with no number field after it slides nothing and
+shows no left-right cursor (#3044,
+`ui::field::tests::a_label_drawn_apart_slides_its_field`).
 The wheel steps once a notch; parts of a notch from a touchpad or a fine
-wheel add up to one step. The wheel over a field (or the outline width
-box, the font list, the page tabs) belongs to it: the bar or panel
+wheel add up to one step. On a toolbar (the property bar and the other
+bars that slide, below) the wheel belongs to a field or list only once
+the user has clicked into it (it has the keyboard focus) and while the
+pointer stays on it; over any other item it slides the bar, so a turn
+meant to slide the bar changes no font or size, and Shift+wheel always
+slides the bar (#3589). The wheel over a field that has it (or the
+outline width box, the font list, the page tabs) belongs to it: the bar or panel
 around it does not slide or scroll with that notch, on the frames the
 smoothed scroll of the notch lasts as well, so the field stays under the
 pointer and notch after notch steps it (#783,
@@ -261,15 +351,26 @@ for sliders stepped with the wheel (`step_merge::tests`).
 - Pick tool, nothing selected (page bar): page size list; page width and
   height; fit page to drawing (Layout's command, pale on an empty page);
   portrait, landscape; all pages or current page (which pages a size
-  change applies to, one undo step); Units; nudge distance; duplicate
-  distances; treat all objects as filled.
+  change applies to, one undo step); Units; the nudge distances (Nudge,
+  then Super nudge over Micro nudge, as Document Options > Rulers sets
+  them); duplicate distances; treat all objects as filled.
 - A selection (object bar): the object origin selector (a 3 x 3 grid,
   the centre by default: X and Y show and move that point of the
   selection's box, counted from the ruler origin), X and Y; width and
   height (scaled about the origin point); scale percentages and the lock
   that keeps proportions; the rotation angle of a single object (read
-  from its transform, changed about the origin point); mirror
-  horizontally and vertically.
+  from its transform, changed about the centre of rotation when it was
+  moved, else about the origin point, #2478); mirror
+  horizontally and vertically; the nudge distances (Nudge, then Super
+  nudge over Micro nudge), so the arrow keys' steps change without
+  opening Document Options (#2608,
+  `ui::toolbar::tests::the_pick_bar_shows_and_sets_the_nudge_distances`).
+- A single object's scale percentages describe its transformed local
+  axes. On a rotated, skewed or mirrored object, editing one percentage
+  preserves both axes' directions and fixes the selected origin point.
+  The proportion lock applies the same factor to both axes.
+  With several objects selected, the fields show 100% and scale the
+  selection by the entered factor along the page axes.
 - Then, by the kind of the selected objects: rectangle corners (Round,
   Scalloped and Chamfered Corner buttons; the four corner sizes in two
   stacked columns, top left over bottom left, then top right over bottom
@@ -284,8 +385,11 @@ for sliders stepped with the wheel (`step_merge::tests`).
   unit), line style, start and end arrowheads; then To Front, To Back and
   Convert to Curves. The mouse wheel over the closed width box steps the
   selection's outline to the next width of the list up (wheel up) or
-  down, stopping at None and at the widest; a width between two of the
-  list goes to the one above or below. One step per notch: a wheel event
+  down, stopping at None; past the list's widest width it goes on in
+  steps of the list's last gap (16, 20, 24 pt and on) up to 1000 mm,
+  where it stopped at the widest, so wider outlines had to be typed
+  (#3050). A width between two of the list goes to the one above or
+  below. One step per notch: a wheel event
   of a notch or more counts as one notch whatever its size (browsers send
   a notch as 100 points or 3 lines), parts of a notch from a touchpad or
   a fine wheel add up until they make one (50 points make a notch), and
@@ -301,6 +405,27 @@ undo step, as in the number fields. With nothing selected
   Nodes, Reduce Nodes with the Curve smoothness slider); toggles are drawn
   pressed while on. The full list is in `shape-tool.md`.
 
+### Text tool bar
+
+After the font, size, bold, italic, underline, strikethrough and the
+alignment, the Text tool's bar carries the settings of the Text docker
+so it need not be opened (#1822, `ui/text_bar.rs`): Bullets and Drop
+Cap, right after the alignment; range kerning, character width, All
+caps, Change Case; line, character and word spacing; left, first line
+and right indent, space before and after a paragraph; Tabs, Columns;
+the Text docker and Edit Text. Text selected with the Pick tool shows
+the same text fields in the same order after the object fields, so
+Bullets and Drop Cap stay in view on a 1600 pixel wide window there too
+(#3586, #3592,
+`pick_drag_tests::bullets_stay_in_view_with_paragraph_text_picked`). They change the selected text as the docker does (the characters
+selected while editing, else the whole text; the paragraphs at the
+caret, else every paragraph), and are dimmed with no text to change.
+A "+" button at the bar's end lists them all, each with a box that
+shows or hides it on the bar, and Reset to default puts every one back;
+what is hidden is kept with the bars' settings (`text_hidden`). A bar
+longer than the window slides as below
+(`pick_drag_tests::the_text_bar_has_more_settings_and_a_plus_list`).
+
 ## Bars longer than the window
 
 The standard toolbar, the property bar, the text, zoom, transform and
@@ -310,7 +435,14 @@ toolbox and the panel tabs on a side, drawn as small triangles: no
 bundled font has the triangle characters they were, and Windows showed
 empty boxes, #1780). "»" slides the bar so the first item not wholly in
 view comes first; "«" slides it back, cut between items, to the start;
-the mouse wheel over the bar (away from a number field) slides it too. The items stay as they are on
+the mouse wheel anywhere over the bar slides it too (over a field only
+when it was not clicked into, see the wheel above). Each button shows
+only while there is more of the bar its way: no "«" at the start, no "»"
+at the end (#3588), and the items cut at an end with more beyond it
+fade into the panel there, so a bar with more to see never looks
+complete (#3591,
+`ui::overflow::tests::arrows_and_fades_show_only_toward_more_of_the_bar`).
+The items stay as they are on
 the bar and work as there (the bar is drawn once). A bar that fits shows
 no buttons; the slide is worked out again when the window changes size
 (`ui::overflow::tests`).
@@ -536,7 +668,9 @@ bar move (`ui/bars.rs`).
   line marks the gap it would go to, and on release it moves there (along
   its bar or to the other one) or, released off both bars, goes away.
   Commands and tools dragged from the Commands page join the bar at the
-  gap; a command already on that bar only moves. Added buttons show the
+  gap; a command already on that bar only moves. The docked toolbox
+  takes them too, after its tools (see "Commands on the toolbox" in
+  `toolbox.md`, #3211). Added buttons show the
   command's menu picture (its name when it has none) and run it as its
   menu item would; a tool's button selects the tool and stays pushed in
   while it is the tool. Reset (Command Bars page) and Reset Bar Positions

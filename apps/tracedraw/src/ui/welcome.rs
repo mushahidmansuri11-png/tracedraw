@@ -1,6 +1,7 @@
 //! Welcome Screen: Get Started (new, open, recent documents), Workspace,
 //! What's New, Learn, Templates.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::{App, WelcomeTab};
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
@@ -27,64 +28,64 @@ pub(crate) const HISTORY_LEN: usize = 10;
 /// version being built.
 pub(crate) const RELEASES: &[Release] = &[
     Release {
-        version: "0.44.0",
-        date: "2026-11-10",
-        title: "welcome.news.v0_44_title",
-        body: "welcome.news.v0_44_body",
+        version: "0.53.0",
+        date: "2026-11-26",
+        title: "welcome.news.v0_53_0_title",
+        body: "welcome.news.v0_53_0_body",
     },
     Release {
-        version: "0.43.0",
-        date: "2026-11-08",
-        title: "welcome.news.v0_43_title",
-        body: "welcome.news.v0_43_body",
+        version: "0.52.0",
+        date: "2026-11-24",
+        title: "welcome.news.v0_52_0_title",
+        body: "welcome.news.v0_52_0_body",
     },
     Release {
-        version: "0.42.1",
-        date: "2026-11-08",
-        title: "welcome.news.v0_42_1_title",
-        body: "welcome.news.v0_42_1_body",
+        version: "0.51.1",
+        date: "2026-11-23",
+        title: "welcome.news.v0_51_1_title",
+        body: "welcome.news.v0_51_1_body",
     },
     Release {
-        version: "0.42.0",
-        date: "2026-11-08",
-        title: "welcome.news.v0_42_title",
-        body: "welcome.news.v0_42_body",
+        version: "0.51.0",
+        date: "2026-11-23",
+        title: "welcome.news.v0_51_0_title",
+        body: "welcome.news.v0_51_0_body",
     },
     Release {
-        version: "0.41.0",
-        date: "2026-11-06",
-        title: "welcome.news.v0_41_title",
-        body: "welcome.news.v0_41_body",
+        version: "0.50.3",
+        date: "2026-11-22",
+        title: "welcome.news.v0_50_3_title",
+        body: "welcome.news.v0_50_3_body",
     },
     Release {
-        version: "0.40.0",
-        date: "2026-11-05",
-        title: "welcome.news.v0_40_title",
-        body: "welcome.news.v0_40_body",
+        version: "0.50.2",
+        date: "2026-11-21",
+        title: "welcome.news.v0_50_2_title",
+        body: "welcome.news.v0_50_2_body",
     },
     Release {
-        version: "0.39.0",
-        date: "2026-11-04",
-        title: "welcome.news.v0_39_title",
-        body: "welcome.news.v0_39_body",
+        version: "0.50.1",
+        date: "2026-11-21",
+        title: "welcome.news.v0_50_1_title",
+        body: "welcome.news.v0_50_1_body",
     },
     Release {
-        version: "0.38.0",
-        date: "2026-11-03",
-        title: "welcome.news.v0_38_title",
-        body: "welcome.news.v0_38_body",
+        version: "0.50.0",
+        date: "2026-11-21",
+        title: "welcome.news.v0_50_0_title",
+        body: "welcome.news.v0_50_0_body",
     },
     Release {
-        version: "0.37.0",
-        date: "2026-11-02",
-        title: "welcome.news.v0_37_title",
-        body: "welcome.news.v0_37_body",
+        version: "0.49.0",
+        date: "2026-11-19",
+        title: "welcome.news.v0_49_0_title",
+        body: "welcome.news.v0_49_0_body",
     },
     Release {
-        version: "0.36.0",
-        date: "2026-11-02",
-        title: "welcome.news.v0_36_title",
-        body: "welcome.news.v0_36_body",
+        version: "0.48.0",
+        date: "2026-11-16",
+        title: "welcome.news.v0_48_0_title",
+        body: "welcome.news.v0_48_0_body",
     },
 ];
 
@@ -104,6 +105,10 @@ pub(crate) fn news_row_id(version: &str) -> egui::Id {
 }
 
 pub fn welcome_screen(app: &mut App, ui: &mut Ui) {
+    // A start page, not a document: its title, captions and headings
+    // are not text to select, and a drag over them selects nothing
+    // (#3206). What's New's paragraphs stay selectable to copy.
+    ui.style_mut().interaction.selectable_labels = false;
     ui.add_space(8.0);
     // The tabs go on to a second line on a narrow screen (#1691).
     ui.horizontal_wrapped(|ui| {
@@ -226,7 +231,7 @@ fn get_started(app: &mut App, ui: &mut Ui) {
         return;
     }
     ui.horizontal_top(|ui| {
-        ui.add_space(24.0);
+        ui.add_space(WELCOME_SIDE_MARGIN);
         ui.vertical(|ui| {
             ui.set_width(260.0);
             start_buttons(app, ui);
@@ -236,7 +241,12 @@ fn get_started(app: &mut App, ui: &mut Ui) {
             return;
         }
         ui.add_space(40.0);
-        ui.vertical(|ui| recent_documents(app, ui, false));
+        // As far from the window's right edge as the buttons are from its
+        // left, so the table and its scroll bar do not touch it (#2867).
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - WELCOME_SIDE_MARGIN).max(0.0));
+            recent_documents(app, ui, false);
+        });
     });
 }
 
@@ -253,7 +263,7 @@ fn start_buttons(app: &mut App, ui: &mut Ui) {
     ui.add_space(8.0);
     if big_button(
         ui,
-        icons::Action::Welcome,
+        icons::Action::Template,
         tr("welcome.new_from_template"),
         String::new(),
     ) {
@@ -272,8 +282,14 @@ fn start_buttons(app: &mut App, ui: &mut Ui) {
         }
     }
     ui.add_space(20.0);
+    // A touch screen without keys gets the gestures instead (#1691).
+    let hint = if crate::touch_modifiers::offered(ui.ctx()) {
+        "welcome.touch_hint"
+    } else {
+        "welcome.shortcuts_hint"
+    };
     ui.label(
-        egui::RichText::new(tr("welcome.shortcuts_hint"))
+        egui::RichText::new(tr(hint))
             .color(Tokens::text_dim())
             .size(11.0),
     );
@@ -364,6 +380,9 @@ pub(crate) fn remove_recent_id(path: &std::path::Path) -> egui::Id {
     egui::Id::new(("welcome_recent_remove", path))
 }
 
+/// The room left of the start buttons and right of the recent documents
+/// on a desktop (#2867).
+const WELCOME_SIDE_MARGIN: f32 = 24.0;
 /// The size of a recent document's row (the narrow list's).
 const RECENT_ROW: egui::Vec2 = egui::vec2(380.0, 56.0);
 /// The recent documents' thumbnail.
@@ -487,10 +506,11 @@ fn recent_row(app: &mut App, ui: &mut Ui, path: &std::path::Path, look: &RowLook
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     // A document the Android picker returned has a URI, not a folder.
+    // Without the `\\?\` prefix of a canonical Windows path (#3812).
     let folder = path
         .parent()
         .filter(|_| !crate::files::is_document_path(path))
-        .map(|d| d.display().to_string())
+        .map(|d| crate::files::plain_path(d).display().to_string())
         .unwrap_or_default();
     let text_x = frame.right() + 10.0;
     let color = if exists {
@@ -586,17 +606,25 @@ fn recent_row(app: &mut App, ui: &mut Ui, path: &std::path::Path, look: &RowLook
             action = RecentAction::Remove;
         }
     }
-    resp.context_menu(|ui| {
-        if ui
-            .button(tr("welcome.remove_recent"))
-            .rich_tip(crate::ui::tips::keyed("welcome.remove_recent"))
-            .clicked()
+    crate::ui::context_menus::filter_popup(
+        egui::Popup::context_menu(&resp),
+        &app.settings.context_menus,
+        "recent_file",
+    )
+    .show(|ui| {
+        let _menu =
+            crate::ui::context_menus::Scope::new(&app.settings.context_menus, "recent_file");
+        if crate::ui::context_menus::show_item(ui, "welcome.remove_recent")
+            && ui
+                .ibutton("welcome.remove_recent")
+                .rich_tip(crate::ui::tips::keyed("welcome.remove_recent"))
+                .clicked()
         {
             action = RecentAction::Remove;
             ui.close();
         }
     });
-    let resp = resp.rich_tip(path.display().to_string());
+    let resp = resp.rich_tip(crate::files::plain_path(path).display().to_string());
     if action == RecentAction::None && exists && resp.clicked() {
         action = RecentAction::Open;
     }
@@ -690,7 +718,7 @@ fn news(ui: &mut Ui) -> Option<String> {
                     .id_salt(news_row_id(r.version))
                     .default_open(i == 0)
                     .show(ui, |ui| {
-                        ui.label(tr(r.body));
+                        ui.add(egui::Label::new(tr(r.body)).selectable(true));
                         ui.add_space(2.0);
                         let url = release_page(r.version);
                         if ui
@@ -742,12 +770,12 @@ fn templates(app: &mut App, ui: &mut Ui) {
                 }
             }
             ui.add_space(6.0);
-            if ui.button(tr("tpl.more")).clicked() {
+            if ui.ibutton("tpl.more").clicked() {
                 app.open_template_dialog();
             }
             ui.add_space(12.0);
             ui.strong(tr("welcome.my_templates"));
-            if ui.button(tr("welcome.open_template")).clicked() {
+            if ui.ibutton("welcome.open_template").clicked() {
                 crate::files::Dialog::new()
                     .add_filter("TraceDraw template", &["tdt", "tdraw"])
                     .pick_file(app, |app, p| app.open_as_template(p));
@@ -878,6 +906,12 @@ mod tests {
             .expect("the row")
             .rect;
         assert!(row.width() > 600.0, "{row:?}");
+        // #2867: and stop short of the window's right edge, as far from
+        // it as the buttons are from the left.
+        assert!(
+            row.right() <= 1200.0 - WELCOME_SIDE_MARGIN,
+            "the table touches the right edge: {row:?}"
+        );
         // The size and date stand in their columns, right of the name.
         let cols = table_columns(row.left(), row.right());
         assert!(cols[2].0 > cols[1].0 && cols[3].0 > cols[2].0);
@@ -1207,5 +1241,135 @@ mod tests {
             news_click(&ctx, link.center()),
             Some(release_page(r.version))
         );
+    }
+
+    /// #3206: the welcome screen's title and captions are not text to
+    /// select (no text cursor over them, a drag selects nothing); a
+    /// What's New paragraph still is, to copy from.
+    #[test]
+    fn the_title_is_not_selectable_text() {
+        let mut app = App::headless();
+        app.show_welcome = true;
+        let ctx = crate::theme::ui_context();
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 2000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| welcome_screen(app, ui));
+            });
+            out.textures_delta.clear();
+            let texts: Vec<(String, egui::Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            (out.platform_output.cursor_icon, texts)
+        };
+        let cursor_over = |app: &mut App, text: &str| {
+            let (_, texts) = frame(app, Vec::new());
+            let at = find(&texts, text).expect(text).center();
+            frame(app, vec![egui::Event::PointerMoved(at)]);
+            frame(app, vec![egui::Event::PointerMoved(at)]).0
+        };
+        for tab in [WelcomeTab::GetStarted, WelcomeTab::Learn] {
+            app.welcome_tab = tab;
+            assert_ne!(cursor_over(&mut app, "TraceDraw"), egui::CursorIcon::Text);
+        }
+        app.welcome_tab = WelcomeTab::News;
+        assert_eq!(
+            cursor_over(&mut app, &tr(RELEASES[0].body)),
+            egui::CursorIcon::Text
+        );
+    }
+}
+
+#[cfg(test)]
+mod hidden_recent_popup_tests {
+    use super::*;
+
+    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| welcome_screen(app, ui));
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    fn right_click(app: &mut App, ctx: &egui::Context, position: egui::Pos2) {
+        frame(app, ctx, vec![egui::Event::PointerMoved(position)]);
+        for pressed in [true, false] {
+            frame(
+                app,
+                ctx,
+                vec![egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        frame(app, ctx, Vec::new());
+    }
+
+    #[test]
+    fn hidden_recent_menu_closes_without_removing_the_file_or_reopening() {
+        let path = std::path::PathBuf::from("missing-context-menu-recent.tdraw");
+        let mut app = App::headless();
+        app.show_welcome = true;
+        app.welcome_tab = WelcomeTab::GetStarted;
+        app.settings.recent_files = vec![path.clone()];
+        let ctx = crate::theme::ui_context();
+        frame(&mut app, &ctx, Vec::new());
+        frame(&mut app, &ctx, Vec::new());
+        let position = ctx
+            .read_response(recent_row_id(&path))
+            .expect("recent row")
+            .rect
+            .center();
+        right_click(&mut app, &ctx, position);
+        assert!(egui::Popup::is_any_open(&ctx), "default menu opens");
+        app.settings
+            .context_menus
+            .set_visible("recent_file", "welcome.remove_recent", false);
+        frame(&mut app, &ctx, Vec::new());
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "existing empty menu closes"
+        );
+        right_click(&mut app, &ctx, position);
+        assert!(!egui::Popup::is_any_open(&ctx), "hidden menu stays closed");
+        assert_eq!(app.settings.recent_files, vec![path]);
+        app.settings
+            .context_menus
+            .set_visible("recent_file", "welcome.remove_recent", true);
+        frame(&mut app, &ctx, Vec::new());
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "restoring does not reopen it"
+        );
+        right_click(&mut app, &ctx, position);
+        assert!(egui::Popup::is_any_open(&ctx), "a fresh click opens it");
     }
 }

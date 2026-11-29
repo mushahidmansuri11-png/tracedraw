@@ -14,10 +14,11 @@
 //! A pointer painted in the window shows where the mouse was when the
 //! frame was made, and the frame reaches the screen a refresh or more
 //! later: next to the system's arrow, which the screen moves on its own,
-//! every drawn pointer trailed the hand (#2136). On Windows the drawn
-//! pointers are therefore handed to the system as bitmaps of the same
-//! drawing ([`bitmap`]), and the system moves them as it moves its own;
-//! only a nib too large for a pointer bitmap is still painted.
+//! every drawn pointer trailed the hand (#2136, and #2557 on Linux). On
+//! Windows and Linux the drawn pointers are therefore handed to the
+//! system as bitmaps of the same drawing ([`bitmap`]), and the system
+//! moves them as it moves its own; only a nib too large for a pointer
+//! bitmap is still painted.
 //!
 //! The Pick tools: over a corner handle the diagonal resize arrows, over
 //! a side handle the horizontal or vertical ones, over the selection (or
@@ -206,14 +207,22 @@ fn pick_cursor(app: &App, pos: Option<Pos2>) -> Option<ToolCursor> {
     if app.grab_turn_point(p).is_some() {
         return Some(ToolCursor::Rotate);
     }
+    // A guideline over an object that is not selected takes the press,
+    // so its arrows show there (#2640).
+    let guides = app.page_guides();
+    let guide = app
+        .guide_at(p)
+        .and_then(|i| guides.get(i))
+        .filter(|g| !g.locked);
+    if let Some(g) = guide.filter(|_| app.guide_wins_press(p)) {
+        return Some(across_guide(&g.line));
+    }
     // Over an object: the move arrows only where a press would move what
     // is selected already (the object or one of its parts); over another
     // object the plain arrow, as a press there picks it first (#885).
-    // Objects win a press over guidelines, so no guideline arrows there.
     if let Some(selected) = app.over_selection(p) {
         return selected.then_some(moving);
     }
-    let guides = app.page_guides();
     let g = guides.get(app.guide_at(p)?)?;
     (!g.locked).then(|| across_guide(&g.line))
 }
@@ -334,6 +343,9 @@ pub fn for_tool_with_ctrl(
     middle_down: bool,
     pos: Option<Pos2>,
 ) -> ToolCursor {
+    if app.clipboard_paste_busy() {
+        return ToolCursor::System(egui::CursorIcon::Progress);
+    }
     if middle_down {
         return ToolCursor::Hand { closed: true };
     }
@@ -354,8 +366,9 @@ pub fn for_tool_with_ctrl(
     // A frame's flow tab takes a press with any tool (#1986); the Pick
     // tool's handles come first, as they do for the press.
     if let Some(at) = pos.filter(|_| !primary_down && matches!(app.drag, Drag::None)) {
-        let handle =
-            matches!(app.tool, Tool::Pick | Tool::FreeformPick) && app.handle_at(at).is_some();
+        let handle = (matches!(app.tool, Tool::Pick | Tool::FreeformPick)
+            || app.tool.resizes_by_handles())
+            && app.handle_at(at).is_some();
         if !handle && app.any_flow_tab_at(at).is_some() {
             return ToolCursor::FlowText;
         }
@@ -363,6 +376,18 @@ pub fn for_tool_with_ctrl(
     if matches!(app.tool, Tool::Pick | Tool::FreeformPick) {
         if let Some(c) = pick_cursor(app, pos) {
             return c;
+        }
+    }
+    // A drawing tool over a handle of the selection resizes it.
+    if app.tool.resizes_by_handles() && !app.rotate_mode {
+        if let Drag::Scale { handle, .. } = &app.drag {
+            return ToolCursor::System(resize_icon(*handle));
+        }
+        if let Some(h) = pos
+            .filter(|_| matches!(app.drag, Drag::None) && app.three_point_base.is_none())
+            .and_then(|at| app.handle_at(at))
+        {
+            return ToolCursor::System(resize_icon(h));
         }
     }
     match app.tool {
@@ -384,6 +409,8 @@ pub fn for_tool_with_ctrl(
             ToolCursor::Bucket
         }
         Tool::ColorEyedropper | Tool::AttributesEyedropper => ToolCursor::Pipette,
+        // The Mesh Fill bar's eyedropper waits for its click (#2387).
+        Tool::MeshFill if app.mesh_eyedropper => ToolCursor::Pipette,
         Tool::AreaFill => ToolCursor::Bucket,
         // The I-beam where a click edits text, else the cross hair with the
         // tool's sign (a click starts a new text, a drag a frame).
@@ -408,10 +435,14 @@ pub fn for_tool_with_ctrl(
         Tool::InteractiveFill | Tool::Transparency
             if matches!(
                 app.drag,
-                Drag::FountainHandle { .. } | Drag::FountainLine { .. }
+                Drag::FountainHandle { .. }
+                    | Drag::FountainLine { .. }
+                    | Drag::PatternHandle { .. }
             ) || pos.is_some_and(|s| {
                 let p = app.view.to_page(s);
-                app.fountain_handle_at(p).is_some() || app.fountain_on_line(p)
+                app.fountain_handle_at(p).is_some()
+                    || app.fountain_on_line(p)
+                    || app.pattern_handle_at(p).is_some()
             }) =>
         {
             ToolCursor::System(egui::CursorIcon::Move)
@@ -460,6 +491,11 @@ pub fn for_tool_with_ctrl(
         t if t.is_shaping_brush() && app.brush_resize.is_some() => {
             ToolCursor::System(egui::CursorIcon::ResizeHorizontal)
         }
+        // The Symbol Scatter panel's brush over the selected group.
+        _ if !app.symbol_brush_targets().is_empty() => ToolCursor::Nib {
+            radius: nib_px(app.symbol_scatter.brush_radius, app.view.zoom),
+            square: false,
+        },
         Tool::Eraser => ToolCursor::Nib {
             radius: nib_px(app.eraser_width / 2.0, app.view.zoom),
             square: app.eraser_square,
@@ -477,6 +513,7 @@ pub fn for_tool_with_ctrl(
         t @ (Tool::Freehand
         | Tool::Bezier
         | Tool::BSpline
+        | Tool::CurvaturePen
         | Tool::Polyline
         | Tool::TwoPointLine) => match curve_mark(app, pos) {
             Some(m) => ToolCursor::CurveBadge(t, m),
@@ -630,14 +667,15 @@ fn pending_id() -> egui::Id {
     egui::Id::new("tool_cursor_bitmap")
 }
 
-/// Whether drawn pointers are handed to the system as bitmaps. On
-/// Windows, where the window already swaps the pointer for an image (the
-/// blank one, [`hidden_pointer`]) and a pointer bitmap is in the
-/// screen's pixels. Elsewhere they are painted as before: the browser
-/// takes no bitmap from the window, and how large a bitmap shows on a
-/// scaled screen differs between the other systems.
-/// `TRACEDRAW_BITMAP_POINTERS=1` turns it on anywhere and `0` off, for
-/// trying it out.
+/// Whether drawn pointers are handed to the system as bitmaps: on
+/// Windows and on Linux (X11 and Wayland), where a pointer bitmap is in
+/// the screen's pixels as [`bitmap`] draws it. On Linux a painted
+/// pointer trailed the mouse as it did on Windows, so with the drawing
+/// tools the pointer felt slow next to the Pick tool's arrow (#2557).
+/// Elsewhere they are painted as before: the browser takes no bitmap
+/// from the window, and macOS shows a pointer bitmap in points, not
+/// pixels. `TRACEDRAW_BITMAP_POINTERS=1` turns it on anywhere and `0`
+/// off, for trying it out.
 fn bitmap_pointers() -> bool {
     #[cfg(test)]
     {
@@ -654,7 +692,7 @@ fn bitmap_pointers() -> bool {
             match std::env::var("TRACEDRAW_BITMAP_POINTERS").as_deref() {
                 Ok("1") => true,
                 Ok("0") => false,
-                _ => cfg!(target_os = "windows"),
+                _ => cfg!(any(target_os = "windows", target_os = "linux")),
             }
         })
     }
@@ -694,6 +732,9 @@ thread_local! {
 #[derive(Default)]
 struct Bitmaps {
     ctx: Option<egui::Context>,
+    /// The textures `ctx` has sent, kept with it: egui sends each once
+    /// (#2871).
+    tex: crate::soft_canvas::Textures,
     made: Vec<(BitmapKey, Option<egui::CustomCursorImage>)>,
 }
 
@@ -730,6 +771,7 @@ pub fn bitmap(cursor: ToolCursor, ppp: f32) -> Option<egui::CustomCursorImage> {
         }
         // The interface's own font, for a sign with a letter in it; the
         // system's fonts (slow to load) have no part in a pointer.
+        let b = &mut *b;
         let ctx = b
             .ctx
             .get_or_insert_with(|| {
@@ -738,7 +780,7 @@ pub fn bitmap(cursor: ToolCursor, ppp: f32) -> Option<egui::CustomCursorImage> {
                 ctx
             })
             .clone();
-        let image = draw_bitmap(&ctx, cursor, ppp);
+        let image = draw_bitmap(&ctx, &mut b.tex, cursor, ppp);
         if b.made.len() >= BITMAPS_KEPT {
             b.made.remove(0);
         }
@@ -750,6 +792,7 @@ pub fn bitmap(cursor: ToolCursor, ppp: f32) -> Option<egui::CustomCursorImage> {
 /// [`bitmap`], drawn anew.
 fn draw_bitmap(
     ctx: &egui::Context,
+    tex: &mut crate::soft_canvas::Textures,
     cursor: ToolCursor,
     ppp: f32,
 ) -> Option<egui::CustomCursorImage> {
@@ -763,8 +806,9 @@ fn draw_bitmap(
     // The hot spot on the middle of a pixel, as the pointer is.
     let hot = (BITMAP_REACH * ppp).floor() as usize;
     let at = Pos2::new((hot as f32 + 0.5) / ppp, (hot as f32 + 0.5) / ppp);
-    let canvas =
-        crate::soft_canvas::rasterise(ctx, side, side, ppp, |painter| paint(painter, cursor, at));
+    let canvas = crate::soft_canvas::rasterise(ctx, tex, side, side, ppp, |painter| {
+        paint(painter, cursor, at)
+    });
     // What is drawn, and the hot spot.
     let (mut x0, mut y0, mut x1, mut y1) = (hot, hot, hot + 1, hot + 1);
     let mut any = false;
@@ -905,8 +949,9 @@ pub fn paint(painter: &Painter, cursor: ToolCursor, p: Pos2) {
         ToolCursor::TargetArrow => target_arrow(painter, p),
         ToolCursor::PenNib(mark) => {
             pen_nib(painter, p);
+            // The sign above and to the right, clear of the nib's body.
             if let Some(m) = mark {
-                curve_mark_at(painter, p + Vec2::new(4.0, 14.0), m);
+                curve_mark_at(painter, p + PEN_MARK_AT, m);
             }
         }
         ToolCursor::Nib { radius, square } => {
@@ -1011,6 +1056,54 @@ pub fn cross_hair_lines(p: Pos2, ppp: f32) -> [[Pos2; 2]; 2] {
         [c - Vec2::new(CROSS_ARM, 0.0), c + Vec2::new(CROSS_ARM, 0.0)],
         [c - Vec2::new(0.0, CROSS_ARM), c + Vec2::new(0.0, CROSS_ARM)],
     ]
+}
+
+/// Whether `cursor` is drawn with the cross hair (the Pick tool's with
+/// the cross hair option, the drawing tools' with their sign, the
+/// brushes' nib).
+pub fn has_cross_hair(cursor: ToolCursor) -> bool {
+    matches!(
+        cursor,
+        ToolCursor::Cross
+            | ToolCursor::Badge(_)
+            | ToolCursor::CurveBadge(..)
+            | ToolCursor::Nib { .. }
+    )
+}
+
+/// Whether `cursor` gets the lines to the window edges: the cross hair
+/// pointers, and the Shape tool's arrow, which lines nodes up by eye
+/// the same way (the lines cross at its tip).
+pub fn has_edge_lines(cursor: ToolCursor) -> bool {
+    has_cross_hair(cursor) || matches!(cursor, ToolCursor::ShapeArrow(_))
+}
+
+/// The two lines through `p` from edge to edge of `area`, on pixel
+/// centres (see [`cross_hair_lines`]).
+pub fn edge_lines(p: Pos2, area: egui::Rect, ppp: f32) -> [[Pos2; 2]; 2] {
+    use egui::emath::GuiRounding as _;
+    let c = p.round_to_pixel_center(ppp);
+    [
+        [Pos2::new(area.left(), c.y), Pos2::new(area.right(), c.y)],
+        [Pos2::new(c.x, area.top()), Pos2::new(c.x, area.bottom())],
+    ]
+}
+
+/// With Options > Tools > Pick > "Cross hair to the window edges": a
+/// cross hair pointer's lines carried on to the edges of the drawing
+/// window `area`, thin and light under the pointer itself (#2996); the
+/// Shape tool's arrow gets them too.
+pub fn paint_edge_lines(painter: &Painter, cursor: ToolCursor, p: Pos2, area: egui::Rect) {
+    if !has_edge_lines(cursor) {
+        return;
+    }
+    let ink = Color32::from_rgba_unmultiplied(0, 0, 0, 160);
+    let halo = Color32::from_rgba_unmultiplied(255, 255, 255, 120);
+    for (w, color) in [(3.0, halo), (1.0, ink)] {
+        for l in edge_lines(p, area, painter.pixels_per_point()) {
+            painter.line_segment(l, Stroke::new(w, color));
+        }
+    }
 }
 
 /// The cross hair, black on a white halo: seen on any page colour (the
@@ -1136,11 +1229,23 @@ fn target_arrow(painter: &Painter, tip: Pos2) {
     painter.add(Shape::convex_polygon(shaft, INK, Stroke::NONE));
 }
 
+/// The way the Pen tool's nib runs from its tip: down and to the right,
+/// as an arrow pointer's body does, so the tip is its upper left point
+/// (#362).
+fn nib_along() -> Vec2 {
+    Vec2::new(1.0, 1.0).normalized()
+}
+
+/// Where the Pen tool's sign (close, join, add, delete) sits from the
+/// tip: above and to the right, where the nib's body does not reach.
+const PEN_MARK_AT: Vec2 = Vec2::new(15.0, -6.0);
+
 /// The outline of the Pen tool's nib with its tip at `tip`: the nib
-/// leans up and to the right, so the tip is its lowest, leftmost point.
+/// runs down and to the right, so the tip is its highest, leftmost
+/// point.
 pub fn nib_outline(tip: Pos2) -> Vec<Pos2> {
     // Along the nib (u, from the tip) and across it (v).
-    let u = Vec2::new(1.0, -1.0).normalized();
+    let u = nib_along();
     let v = Vec2::new(u.y, -u.x);
     [
         (0.0, 0.0),
@@ -1162,7 +1267,7 @@ fn pen_nib(painter: &Painter, tip: Pos2) {
     let outline = nib_outline(tip);
     painter.add(Shape::closed_line(outline.clone(), Stroke::new(2.5, HALO)));
     painter.add(Shape::convex_polygon(outline, INK, Stroke::NONE));
-    let u = Vec2::new(1.0, -1.0).normalized();
+    let u = nib_along();
     painter.line_segment([tip + u * 2.5, tip + u * 8.0], Stroke::new(1.0, HALO));
     painter.circle_filled(tip + u * 9.5, 1.6, HALO);
     // The tip: a dot ringed in white, exactly on the hot spot.
@@ -1464,6 +1569,42 @@ pub fn paint_color_readout(ctx: &egui::Context, p: Pos2, r: &crate::eyedropper::
     }
 }
 
+/// A short note beside the pointer at `p`, as the colour readout sits
+/// (below and right of it, on the other side where the window ends),
+/// wrapped to a narrow box: the Variable Outline tool's word on why the
+/// outline comes to a point.
+pub fn paint_pointer_note(ctx: &egui::Context, p: Pos2, note: &str) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("pointer_note"),
+    ));
+    let text = crate::theme::Tokens::text();
+    let galley = painter.layout(
+        note.to_owned(),
+        egui::FontId::proportional(11.0),
+        text,
+        260.0,
+    );
+    const PAD: f32 = 6.0;
+    let size = galley.size() + Vec2::splat(PAD * 2.0);
+    let screen = ctx.content_rect();
+    let mut at = p + Vec2::new(18.0, 20.0);
+    if at.x + size.x > screen.right() {
+        at.x = p.x - 8.0 - size.x;
+    }
+    if at.y + size.y > screen.bottom() {
+        at.y = p.y - 8.0 - size.y;
+    }
+    painter.rect(
+        Rect::from_min_size(at, size),
+        CornerRadius::same(3),
+        crate::theme::Tokens::panel(),
+        Stroke::new(1.0, crate::theme::Tokens::control_border()),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(at + Vec2::splat(PAD), galley, text);
+}
+
 /// A 9-point square with a plus, its top left at `at`.
 fn copy_plus(painter: &Painter, at: Pos2) {
     let s = Rect::from_min_size(at, Vec2::splat(9.0));
@@ -1589,6 +1730,56 @@ fn bucket(painter: &Painter, spot: Pos2) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_paste_shows_progress_and_restores_the_tool_pointer() {
+        let mut app = App::headless();
+        app.tool = Tool::Rectangle;
+        crate::clipboard::expect_handed();
+        let cursor = for_tool_with_ctrl(&app, false, false, false, false, None);
+        assert_eq!(cursor, ToolCursor::System(egui::CursorIcon::Progress));
+        let ctx = crate::theme::ui_context();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(ui.ctx(), cursor, None);
+            finish_frame(ui.ctx());
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            output.platform_output.cursor_icon,
+            egui::CursorIcon::Progress
+        );
+        assert!(output.platform_output.cursor_image.is_none());
+        crate::clipboard::hand_over(crate::clipboard::Handed::default());
+        app.take_handed_pastes();
+        assert!(!app.clipboard_paste_busy());
+        assert_ne!(
+            for_tool_with_ctrl(&app, false, false, false, false, None),
+            ToolCursor::System(egui::CursorIcon::Progress)
+        );
+    }
+
+    /// With the option on, the cross hair's lines run from edge to edge
+    /// of the drawing window through the pointer; pointers without a
+    /// cross hair get none (#2996).
+    #[test]
+    fn the_cross_hair_reaches_the_window_edges() {
+        let area = egui::Rect::from_min_max(Pos2::new(40.0, 30.0), Pos2::new(840.0, 630.0));
+        let [h, v] = edge_lines(Pos2::new(200.2, 300.7), area, 1.0);
+        assert_eq!(h, [Pos2::new(40.0, 300.5), Pos2::new(840.0, 300.5)]);
+        assert_eq!(v, [Pos2::new(200.5, 30.0), Pos2::new(200.5, 630.0)]);
+        assert!(has_cross_hair(ToolCursor::Cross));
+        assert!(has_cross_hair(ToolCursor::Badge(Tool::Rectangle)));
+        assert!(!has_cross_hair(ToolCursor::IBeam));
+        assert!(!has_cross_hair(ToolCursor::System(egui::CursorIcon::Default)));
+        // The Shape tool's arrow has no cross hair of its own, but the
+        // lines to the edges run through its tip too.
+        assert!(has_edge_lines(ToolCursor::Cross));
+        assert!(has_edge_lines(ToolCursor::ShapeArrow(ShapeMark::Nothing)));
+        assert!(has_edge_lines(ToolCursor::ShapeArrow(ShapeMark::Node)));
+        assert!(!has_edge_lines(ToolCursor::IBeam));
+        assert!(!has_edge_lines(ToolCursor::System(egui::CursorIcon::Default)));
+        assert!(!crate::settings::Settings::default().crosshair_to_edges);
+    }
 
     /// On a software adapter the drawn pointers give way to the system's
     /// nearest (#616): the cross hair for the drawing tools, the I-beam
@@ -1844,6 +2035,10 @@ mod tests {
         let (icon, image, _) = frame(rect, Some(C::Text));
         assert_eq!(icon, C::Text);
         assert!(image.is_none());
+        // A paste preparing a large picture overrides a tool bitmap too.
+        let (icon, image, _) = frame(rect, Some(C::Progress));
+        assert_eq!(icon, C::Progress);
+        assert!(image.is_none());
         // The system's own pointers stay the system's.
         let (icon, image, _) = frame(ToolCursor::System(C::Default), None);
         assert_eq!(icon, C::Default);
@@ -1991,6 +2186,37 @@ mod tests {
                     let path = format!("{dir}/pointer-{i:02}-{ppp}.png");
                     img.save(path).expect("saved");
                 }
+            }
+        }
+    }
+
+    /// A pointer's bitmap is the same whichever pointer was drawn before
+    /// it: the Pen's nib, whose tip dots egui draws from its font atlas,
+    /// drawn after another pointer came out with square dots, so the Pen
+    /// pointer changed from one start to the next (#2871).
+    #[test]
+    fn a_pointer_bitmap_does_not_depend_on_the_pointer_drawn_before() {
+        let fresh = || {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::theme::bundled_font_definitions());
+            (ctx, crate::soft_canvas::Textures::default())
+        };
+        for ppp in [1.0f32, 2.5] {
+            for cursor in [
+                ToolCursor::PenNib(None),
+                ToolCursor::PenNib(Some(CurveMark::Close)),
+                ToolCursor::Badge(Tool::Text),
+            ] {
+                let (ctx, mut tex) = fresh();
+                let first = draw_bitmap(&ctx, &mut tex, cursor, ppp).expect("first");
+                let (ctx, mut tex) = fresh();
+                for before in [ToolCursor::Cross, ToolCursor::Badge(Tool::Rectangle)] {
+                    draw_bitmap(&ctx, &mut tex, before, ppp).expect("before");
+                }
+                let after = draw_bitmap(&ctx, &mut tex, cursor, ppp).expect("after");
+                assert_eq!(first.size, after.size, "{cursor:?} at {ppp}");
+                assert_eq!(first.hotspot, after.hotspot, "{cursor:?} at {ppp}");
+                assert!(first.rgba[..] == after.rgba[..], "{cursor:?} at {ppp}");
             }
         }
     }
@@ -2245,16 +2471,20 @@ mod tests {
             for_tool(&app, false, false, false, Some(away)),
             ToolCursor::PenNib(None)
         );
-        // Its tip is the hot spot: the outline starts there and leans up
-        // and to the right of it.
+        // Its tip is the hot spot: the outline starts there and runs down
+        // and to the right of it, as an arrow pointer's body does, so the
+        // tip is the upper left point (#362).
         let tip = egui::pos2(50.0, 50.0);
         let o = nib_outline(tip);
         assert_eq!(o[0], tip);
         assert!(
-            o.iter().all(|q| q.x >= tip.x - 4.0 && q.y <= tip.y + 4.0),
+            o.iter().all(|q| q.x >= tip.x - 4.0 && q.y >= tip.y - 4.0),
             "{o:?}"
         );
-        assert!(o.iter().any(|q| q.x > tip.x + 8.0 && q.y < tip.y - 8.0));
+        assert!(o.iter().any(|q| q.x > tip.x + 8.0 && q.y > tip.y + 8.0));
+        // The sign sits clear of the nib: no outline point is near it.
+        let sign = tip + PEN_MARK_AT;
+        assert!(o.iter().all(|q| q.distance(sign) > 9.0), "{o:?}");
         // Picking the frame for Place Inside Frame: the target arrow.
         app.pending_clip_frame = true;
         assert_eq!(

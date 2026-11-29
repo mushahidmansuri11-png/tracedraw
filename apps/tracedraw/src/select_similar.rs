@@ -18,14 +18,23 @@ pub enum Similar {
     TextFormat,
     /// The same kind of object (rectangles, curves, artistic text...).
     Kind,
+    /// A look close to it within the tolerance: fill colours, outline
+    /// colours and widths, and opacity near enough, as a click with a
+    /// wand that picks what looks alike.
+    Look,
+    /// The same size: width and height within a hundredth of a
+    /// millimetre, as the object's box on the page reads them (#4238).
+    Size,
 }
 
 impl Similar {
-    pub const ALL: [Similar; 4] = [
+    pub const ALL: [Similar; 6] = [
         Similar::Fill,
         Similar::Outline,
         Similar::TextFormat,
         Similar::Kind,
+        Similar::Size,
+        Similar::Look,
     ];
 
     /// The menu item's key.
@@ -35,6 +44,20 @@ impl Similar {
             Similar::Outline => "menu.edit.similar_outline",
             Similar::TextFormat => "menu.edit.similar_text_format",
             Similar::Kind => "menu.edit.similar_kind",
+            Similar::Look => "menu.edit.similar_look",
+            Similar::Size => "menu.edit.similar_size",
+        }
+    }
+
+    /// The Edit > Repeat on Similar item's key.
+    pub fn repeat_key(self) -> &'static str {
+        match self {
+            Similar::Fill => "menu.edit.repeat_similar_fill",
+            Similar::Outline => "menu.edit.repeat_similar_outline",
+            Similar::TextFormat => "menu.edit.repeat_similar_text_format",
+            Similar::Kind => "menu.edit.repeat_similar_kind",
+            Similar::Look => "menu.edit.repeat_similar_look",
+            Similar::Size => "menu.edit.repeat_similar_size",
         }
     }
 }
@@ -89,9 +112,59 @@ fn members<'a>(shape: &'a Shape, groups: bool, out: &mut Vec<&'a Shape>) {
     }
 }
 
-/// Whether `candidate` is like `reference` in the way `how` asks.
-pub fn is_similar(reference: &Shape, candidate: &Shape, how: Similar) -> bool {
+/// How far apart two colours are, 0 (the same) to 1 (black and white):
+/// the largest difference of their red, green and blue.
+fn color_gap(a: tracedraw_core::Color, b: tracedraw_core::Color) -> f64 {
+    let (a, b) = (a.to_rgb8(), b.to_rgb8());
+    (0..3)
+        .map(|i| (a[i] as f64 - b[i] as f64).abs() / 255.0)
+        .fold(0.0, f64::max)
+}
+
+/// Whether two fills look alike within `tol` (0 to 1): solid colours
+/// that far apart at most; any other fill the same.
+fn fills_close(a: &tracedraw_core::Fill, b: &tracedraw_core::Fill, tol: f64) -> bool {
+    use tracedraw_core::Fill;
+    match (a, b) {
+        (Fill::Solid(x), Fill::Solid(y)) => color_gap(*x, *y) <= tol + 1e-9,
+        _ => a == b,
+    }
+}
+
+/// Whether two outlines look alike within `tol` (0 to 1): both none, or
+/// colours that far apart at most and widths within `tol` of the wider.
+fn strokes_close(
+    a: &Option<tracedraw_core::Stroke>,
+    b: &Option<tracedraw_core::Stroke>,
+    tol: f64,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let wide = x.width.max(y.width);
+            color_gap(x.color, y.color) <= tol + 1e-9
+                && (x.width - y.width).abs() <= wide * tol + 1e-9
+        }
+        _ => false,
+    }
+}
+
+/// Whether two boxes have the same width and height, to a hundredth of
+/// a millimetre (#4238).
+fn same_size(a: tracedraw_core::Rect, b: tracedraw_core::Rect) -> bool {
+    let near = |x: f64, y: f64| x.is_finite() && y.is_finite() && (x - y).abs() <= 0.01;
+    near(a.width(), b.width()) && near(a.height(), b.height())
+}
+
+/// Whether `candidate` is like `reference` in the way `how` asks; `tol`
+/// (0 to 1) for [`Similar::Look`].
+pub fn is_similar(reference: &Shape, candidate: &Shape, how: Similar, tol: f64) -> bool {
     match how {
+        Similar::Look => {
+            fills_close(&reference.fill, &candidate.fill, tol)
+                && strokes_close(&reference.stroke, &candidate.stroke, tol)
+                && (reference.opacity - candidate.opacity).abs() <= tol + 1e-9
+        }
         Similar::Fill => reference.fill == candidate.fill,
         Similar::Outline => reference.stroke == candidate.stroke,
         Similar::TextFormat => {
@@ -99,6 +172,7 @@ pub fn is_similar(reference: &Shape, candidate: &Shape, how: Similar) -> bool {
             !want.is_empty() && text_formats(candidate).iter().any(|f| want.contains(f))
         }
         Similar::Kind => kind_of(reference) == kind_of(candidate),
+        Similar::Size => same_size(reference.bounds(), candidate.bounds()),
     }
 }
 
@@ -144,14 +218,44 @@ impl SelectionSteps {
     }
 }
 
+/// Whether `s` is locked or holds a locked object (in a group or a
+/// clip frame, however deep).
+pub fn holds_locked(s: &Shape) -> bool {
+    s.locked
+        || match &s.kind {
+            ShapeKind::Group { children } => children.iter().any(holds_locked),
+            ShapeKind::ClipFrame { frame, contents } => {
+                holds_locked(frame) || contents.iter().any(holds_locked)
+            }
+            _ => false,
+        }
+}
+
+/// Select Similar's Tolerance, for Close Look: a field in its submenu.
+pub fn tolerance_row(ui: &mut egui::Ui, tolerance: &mut u32) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(crate::i18n::tr("menu.edit.similar_tolerance"));
+        ui.add(
+            crate::ui::field::NumField::new(tolerance)
+                .range(0..=100)
+                .suffix(" %"),
+        );
+    });
+}
+
 impl App {
-    /// The objects Select All takes: those of the current page's unlocked
-    /// layers (the contents only while a clip frame's are edited).
+    /// The objects Select All takes: those of the current page's
+    /// unlocked layers neither locked nor holding a locked object (the
+    /// contents only while a clip frame's are edited).
     pub fn selectable_ids(&self) -> Vec<ShapeId> {
         self.page_layers()
             .into_iter()
-            .filter(|l| !l.locked)
+            .filter(|l| !l.locked && self.layer_in_reach(l.id))
             .flat_map(|l| &l.shapes)
+            // A locked object is never taken, nor a group holding one,
+            // which would carry it along (#2901).
+            .filter(|s| !holds_locked(s))
             .map(|s| s.id)
             .filter(|id| !self.outside_clip_edit(*id))
             .collect()
@@ -161,9 +265,9 @@ impl App {
     fn selectable_shapes(&self) -> Vec<&Shape> {
         self.page_layers()
             .into_iter()
-            .filter(|l| !l.locked)
+            .filter(|l| !l.locked && self.layer_in_reach(l.id))
             .flat_map(|l| &l.shapes)
-            .filter(|s| !self.outside_clip_edit(s.id))
+            .filter(|s| !holds_locked(s) && !self.outside_clip_edit(s.id))
             .collect()
     }
 
@@ -188,11 +292,23 @@ impl App {
             return;
         }
         let selected: Vec<Shape> = self.selected_shapes();
+        let ids = self.similar_ids(&selected, how);
+        if ids.is_empty() {
+            return;
+        }
+        self.selection_command(how.key(), ids);
+    }
+
+    /// The objects of the page Select All would take, and the objects in
+    /// their groups, that are like one of `shapes` in the way `how` asks
+    /// (`shapes` among them when they are on the page).
+    pub(crate) fn similar_ids(&self, shapes: &[Shape], how: Similar) -> Vec<ShapeId> {
         // Object Type compares a selected group as a group; the other ways
         // compare the objects in it.
         let kind = how == Similar::Kind;
+        let tol = f64::from(self.settings.similar_tolerance.min(100)) / 100.0;
         let mut refs = Vec::new();
-        for s in &selected {
+        for s in shapes {
             if kind {
                 refs.push(s);
             } else {
@@ -204,19 +320,114 @@ impl App {
         for s in self.selectable_shapes() {
             members(s, kind, &mut candidates);
         }
-        let ids: Vec<ShapeId> = candidates
+        candidates
             .into_iter()
-            .filter(|c| refs.iter().any(|r| is_similar(r, c, how)))
+            .filter(|c| refs.iter().any(|r| is_similar(r, c, how, tol)))
             .map(|c| c.id)
-            .collect();
-        if ids.is_empty() {
-            return;
+            .collect()
+    }
+
+    /// Edit > Repeat on Similar: what Edit > Repeat would repeat, done
+    /// again to every object of the page like the objects it was done to
+    /// (as they were before it) in the way `how` asks, those objects and
+    /// the objects in them left out. A move, turn or resize, or a copy, is
+    /// repeated on each object on its own (a turn about each object's own
+    /// centre); fills, outlines, opacity and Recolor on all of them at
+    /// once. One undo step; the objects it was done to become the
+    /// selection. The number of objects.
+    pub fn repeat_on_similar(&mut self, how: Similar) -> usize {
+        let entries = self.repeat_group_entries();
+        let Some(first) = entries.first() else {
+            return 0;
+        };
+        let refs: Vec<Shape> = if first.refs.is_empty() {
+            first
+                .before
+                .iter()
+                .filter_map(|id| self.doc().find_shape(*id).cloned())
+                .collect()
+        } else {
+            first.refs.clone()
+        };
+        // What was done already: the objects of every action of the group,
+        // before and after (a copy), and everything inside them.
+        let mut done: Vec<ShapeId> = Vec::new();
+        for e in &entries {
+            for id in e.before.iter().chain(&e.after) {
+                if let Some(s) = self.doc().find_shape(*id) {
+                    let mut inside = Vec::new();
+                    members(s, true, &mut inside);
+                    done.extend(inside.iter().map(|m| m.id));
+                }
+                done.push(*id);
+            }
         }
-        self.selection_command(how.key(), ids);
+        let mut group: Vec<crate::app::Repeatable> = Vec::new();
+        for e in &entries {
+            match &e.action {
+                crate::app::Repeatable::Group(actions) => group.extend(actions.iter().cloned()),
+                a => group.push(a.clone()),
+            }
+        }
+        let targets: Vec<ShapeId> = self
+            .similar_ids(&refs, how)
+            .into_iter()
+            .filter(|id| !done.contains(id))
+            .collect();
+        if targets.is_empty() {
+            self.status = crate::i18n::tr("status.repeat_on_similar_none");
+            return 0;
+        }
+        // An object inside another target goes with it (a group's members
+        // matched with the group by Object Type).
+        let targets: Vec<ShapeId> = targets
+            .iter()
+            .copied()
+            .filter(|id| {
+                !targets.iter().any(|other| {
+                    other != id
+                        && self.doc().find_shape(*other).is_some_and(|s| {
+                            let mut inside = Vec::new();
+                            members(s, true, &mut inside);
+                            inside.iter().any(|m| m.id == *id && m.id != s.id)
+                        })
+                })
+            })
+            .collect();
+        let each = group.iter().any(|a| {
+            !matches!(a, crate::app::Repeatable::Command(c)
+                if !matches!(**c, tracedraw_core::Command::TransformShapes { .. }))
+        });
+        let mark = self.engine.begin_group();
+        let mut after = Vec::new();
+        if each {
+            for id in &targets {
+                self.select(vec![*id]);
+                for a in &group {
+                    self.replay(a.clone());
+                }
+                after.extend(self.selection.iter().copied());
+            }
+        } else {
+            self.select(targets.clone());
+            for a in &group {
+                self.replay(a.clone());
+            }
+            after = self.selection.clone();
+        }
+        self.engine.end_group(mark, "Repeat on Similar");
+        self.select(after);
+        // Edit > Repeat after it repeats the same actions again.
+        if self.engine.last_step_id() != mark {
+            self.note_repeatable_from(crate::app::Repeatable::Group(group), targets.clone());
+        }
+        let n = targets.len();
+        self.status = crate::i18n::trf("status.repeat_on_similar_done", &[("n", &n.to_string())]);
+        n
     }
 
     /// Select `ids` as the selection command `key`, kept on the Undo list.
-    fn selection_command(&mut self, key: &'static str, ids: Vec<ShapeId>) {
+    pub(crate) fn selection_command(&mut self, key: &'static str, ids: Vec<ShapeId>) {
         if !self.has_document() || ids == self.selection {
             return;
         }
@@ -340,6 +551,92 @@ mod tests {
             },
         )
         .expect("rect")
+    }
+
+    /// Close Look picks the objects that look alike within the
+    /// tolerance: near fill colours, near outline colours and widths and
+    /// near opacity, not a far colour, a missing outline or a gradient;
+    /// at 0 % only the same look, and one undo puts the selection back.
+    #[test]
+    fn close_look_picks_what_looks_alike_within_the_tolerance() {
+        let mut app = App::headless();
+        let line = |c: Color, w: f64| Some(Stroke::new(c, w));
+        let red = Color::rgb8(200, 30, 30);
+        let a = rect(&mut app, 0.0, Fill::Solid(red), line(Color::BLACK, 1.0));
+        // 10 % of 255 is 25.5: 20 levels off is close, 40 is not.
+        let near = rect(
+            &mut app,
+            20.0,
+            Fill::Solid(Color::rgb8(220, 40, 20)),
+            line(Color::rgb8(10, 10, 10), 1.05),
+        );
+        let far = rect(
+            &mut app,
+            40.0,
+            Fill::Solid(Color::rgb8(240, 30, 30)),
+            line(Color::BLACK, 1.0),
+        );
+        let thick = rect(&mut app, 60.0, Fill::Solid(red), line(Color::BLACK, 2.0));
+        let bare = rect(&mut app, 80.0, Fill::Solid(red), None);
+        let faint = rect(&mut app, 100.0, Fill::Solid(red), line(Color::BLACK, 1.0));
+        app.run(tracedraw_core::Command::SetOpacity {
+            shapes: vec![faint],
+            opacity: 0.5,
+        });
+        let _ = (far, thick, bare);
+        assert_eq!(app.settings.similar_tolerance, 10);
+        app.select(vec![a]);
+        app.select_similar(Similar::Look);
+        let mut got = app.selection.clone();
+        got.sort();
+        let mut want = vec![a, near];
+        want.sort();
+        assert_eq!(got, want);
+        app.undo();
+        assert_eq!(app.selection, vec![a]);
+        app.settings.similar_tolerance = 0;
+        app.select_similar(Similar::Look);
+        assert_eq!(app.selection, vec![a]);
+        assert!(Similar::ALL.contains(&Similar::Look));
+    }
+
+    /// Same Size picks the objects as wide and as tall as a selected one,
+    /// whatever their kind or look; a wider one or a turned-around one
+    /// (tall where it was wide) stays out (#4238).
+    #[test]
+    fn same_size_picks_objects_of_the_same_width_and_height() {
+        let mut s = scene();
+        let app = &mut s.app;
+        let wide = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 100.0, 20.0, 110.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("wide");
+        let tall = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(30.0, 100.0, 40.0, 120.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("tall");
+        app.select(vec![s.red_a]);
+        app.select_similar(Similar::Size);
+        let picked = sorted(app.selection.clone());
+        for id in [s.red_a, s.red_b, s.blue_r, s.red_e] {
+            assert!(picked.contains(&id), "10 x 10 objects of any kind");
+        }
+        assert!(!picked.contains(&wide) && !picked.contains(&tall));
+        app.select(vec![wide]);
+        app.select_similar(Similar::Size);
+        assert_eq!(app.selection, vec![wide], "nothing else 20 x 10");
+        assert_eq!(
+            Similar::Size.key(),
+            "menu.edit.similar_size",
+            "listed in Select Similar"
+        );
+        assert!(Similar::ALL.contains(&Similar::Size));
     }
 
     fn ellipse(app: &mut App, x: f64, fill: Fill) -> ShapeId {
@@ -628,5 +925,186 @@ mod tests {
         assert_eq!(app.selection.len(), 4);
         assert!(!app.selection.contains(&s.red_a));
         let _ = (s.red_b, s.red_e);
+    }
+
+    /// The object's context menu offers Select Similar too, and its Fill
+    /// item selects the objects of the same fill (#3203).
+    #[test]
+    fn the_context_menu_selects_similar_objects() {
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, target: Option<usize>| {
+            if let Some(t) = target {
+                crate::ui::menus::replay::start(t);
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut close = false;
+                crate::ui::context::object_menu(app, ui, &mut close);
+            });
+            out.textures_delta.clear();
+            crate::ui::menus::replay::finish()
+        };
+        let fresh = || {
+            let mut s = scene();
+            s.app.select(vec![s.red_a]);
+            s
+        };
+        let mut s = fresh();
+        let (_, rows) = frame(&mut s.app, Some(usize::MAX));
+        let mut found = false;
+        for t in 0..rows {
+            let mut s = fresh();
+            let (hit, _) = frame(&mut s.app, Some(t));
+            if hit.as_deref() == Some("menu.edit.similar_fill") {
+                found = true;
+                assert_eq!(s.app.selection.len(), 3);
+                assert!(s.app.selection.contains(&s.red_b));
+            }
+        }
+        assert!(found, "Select Similar > Fill is in the context menu");
+    }
+
+    fn fill_of(app: &App, id: ShapeId) -> Option<Fill> {
+        app.doc().find_shape(id).map(|s| s.fill.clone())
+    }
+
+    /// A fill change of one red rectangle, repeated on the objects with
+    /// the fill it had (red), not on the blue one; one undo step; the
+    /// objects it was done to become the selection.
+    #[test]
+    fn repeat_on_similar_fill_uses_the_fill_before_the_change() {
+        let mut s = scene();
+        let app = &mut s.app;
+        let green = Fill::Solid(Color::rgb8(0, 200, 0));
+        app.select(vec![s.red_a]);
+        app.apply_fill(green.clone());
+        let steps = app.engine.history_labels().0.len();
+        assert_eq!(app.repeat_on_similar(Similar::Fill), 2);
+        assert_eq!(fill_of(app, s.red_b), Some(green.clone()));
+        assert_eq!(fill_of(app, s.red_e), Some(green.clone()));
+        assert_eq!(fill_of(app, s.blue_r), Some(blue()));
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        assert_eq!(
+            sorted(app.selection.clone()),
+            sorted(vec![s.red_b, s.red_e])
+        );
+        app.undo();
+        assert_eq!(fill_of(app, s.red_b), Some(red()));
+        assert_eq!(fill_of(app, s.red_a), Some(green), "the first change stays");
+    }
+
+    /// By object type: a move of one rectangle moves the other
+    /// rectangles, each by the same distance; the ellipse stays.
+    #[test]
+    fn repeat_on_similar_kind_moves_each_object() {
+        let mut s = scene();
+        let app = &mut s.app;
+        let x = |app: &App, id| {
+            app.doc()
+                .find_shape(id)
+                .map(|s| s.bounds().x0)
+                .unwrap_or(0.0)
+        };
+        let (b0, blue0, e0) = (x(app, s.red_b), x(app, s.blue_r), x(app, s.red_e));
+        app.select(vec![s.red_a]);
+        app.run(tracedraw_core::Command::TransformShapes {
+            shapes: vec![s.red_a],
+            transform: tracedraw_core::geometry::Affine::translate((5.0, 0.0)),
+        });
+        assert_eq!(app.repeat_on_similar(Similar::Kind), 2);
+        assert!((x(app, s.red_b) - b0 - 5.0).abs() < 1e-6);
+        assert!((x(app, s.blue_r) - blue0 - 5.0).abs() < 1e-6);
+        assert!((x(app, s.red_e) - e0).abs() < 1e-6);
+    }
+
+    /// A Recolor of one object repeats on the others with its colours,
+    /// and nothing like it leaves the drawing as it was.
+    #[test]
+    fn repeat_on_similar_recolor_and_nothing_similar() {
+        let mut s = scene();
+        let app = &mut s.app;
+        app.select(vec![s.blue_r]);
+        let r = tracedraw_core::recolor::Recolor {
+            hue: 90.0,
+            ..Default::default()
+        };
+        assert!(app.recolor_shapes(vec![s.blue_r], r.clone()));
+        assert_eq!(app.repeat_on_similar(Similar::Fill), 0, "no other blue");
+        app.select(vec![s.red_a]);
+        assert!(app.recolor_shapes(vec![s.red_a], r));
+        assert_eq!(app.repeat_on_similar(Similar::Fill), 2);
+        assert_eq!(fill_of(app, s.red_b), fill_of(app, s.red_a));
+        assert_ne!(fill_of(app, s.red_b), Some(red()));
+    }
+
+    /// Ctrl+A (Select All), Invert Selection, a click, Shift+click, a
+    /// marquee and the Objects docker take no locked object, and no group
+    /// or clip frame holding one, which a move would carry along (#2901).
+    #[test]
+    fn select_all_skips_locked_objects_and_groups_holding_one() {
+        use tracedraw_core::geometry::Point;
+        let mut app = App::headless();
+        let free = rect(&mut app, 0.0, red(), None);
+        let locked = rect(&mut app, 20.0, red(), None);
+        let a = rect(&mut app, 40.0, blue(), None);
+        let b = rect(&mut app, 60.0, blue(), None);
+        let frame = rect(&mut app, 80.0, red(), None);
+        let inside = ellipse(&mut app, 82.0, blue());
+        app.select(vec![locked]);
+        app.set_locked(true);
+        // A group whose child is then locked (Objects docker).
+        app.select(vec![a, b]);
+        app.group_selection();
+        let group = app.selection[0];
+        // A clip frame whose contents are then locked.
+        app.place_inside(vec![inside], frame);
+        let clip = frame;
+        for id in [a, inside] {
+            app.run(tracedraw_core::Command::SetLocked {
+                shapes: vec![id],
+                locked: true,
+            });
+        }
+        // Ctrl+A and Invert Selection.
+        app.select(Vec::new());
+        app.select_all();
+        assert_eq!(app.selection, vec![free]);
+        app.select(Vec::new());
+        app.invert_selection();
+        assert_eq!(app.selection, vec![free]);
+        // A click on the group, Shift+click on the clip frame, the docker
+        // picking them, a marquee round everything: still only `free`.
+        app.select(Vec::new());
+        app.click_select(Point::new(65.0, 15.0), Default::default());
+        assert!(app.selection.is_empty(), "click took {:?}", app.selection);
+        app.select(vec![free]);
+        app.select_add(clip);
+        app.select_add(group);
+        assert_eq!(app.selection, vec![free]);
+        app.select(vec![group, clip, locked, free]);
+        assert_eq!(app.selection, vec![free]);
+        app.select(Vec::new());
+        app.select_in_region(
+            crate::select_region::Region::Rect(Rect::new(-50.0, -50.0, 300.0, 300.0)),
+            false,
+            false,
+        );
+        assert_eq!(app.selection, vec![free]);
+        // Unlocked again, every one comes back.
+        app.run(tracedraw_core::Command::SetLocked {
+            shapes: vec![locked, a, inside],
+            locked: false,
+        });
+        app.select_all();
+        assert_eq!(
+            sorted(app.selection.clone()),
+            sorted(vec![free, locked, group, clip])
+        );
     }
 }

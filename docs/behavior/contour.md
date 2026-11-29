@@ -8,15 +8,17 @@ Contour panel share the controls in `ui/contour_bar.rs`.
 
 | Control | Default | Range |
 |---|---|---|
-| To centre, Inside, Outside | Outside | |
+| To centre, Inside, Outside, Both | Outside | |
 | Steps | 3 | 1 to 999 (to centre: as many as fit); a slider on a logarithmic scale with its number box |
 | Offset | 2 mm | 0.001 to 1000 mm, between steps |
 | Corners | Mitred | Mitred, Round, Bevelled |
 | Colour direction | Direct | Direct, Clockwise, Counterclockwise (through the hues) |
 | Last step's fill and outline colours | white, black | |
+| Last fill colour (the end of a fountain fill, #1265) | white | |
 | Object acceleration, colour acceleration | 0 % | -100 to 100 % |
 
-The two colour buttons of the bar open the colour palette's swatches
+The colour buttons of the bar (fill, outline and last fill colour)
+open the colour palette's swatches
 and, under Other, the colour's swatch: a click on it closes the list
 and opens the colour picker beside the button (viewer, Model list,
 eyedropper, sliders), which stays open while it is used and closes on a
@@ -66,27 +68,59 @@ step count, side and end colours, and the steps the file stores go
   of the way from the object's fill (and outline) colour to the last
   step's colours, mixed directly or through the hues clockwise or
   counterclockwise. An object without fill gives unfilled steps.
+- A fountain-filled object's steps keep its fountain (kind, angle,
+  stops' places) and change its colours (#1265): each stop at place `s`
+  (0 at the start, 1 at the end) goes the step's share of the way to
+  the colour `s` of the way from the fill colour to the last fill
+  colour, so on the last step the fountain runs from the fill colour to
+  the last fill colour. Contours from older files have no last fill
+  colour and take the fill colour for both ends. Other fills (solid,
+  pattern, texture, mesh) give solid steps from their first colour, as
+  before.
 - Outside steps are drawn behind the object, farthest first; inside
   steps in front of it, outermost first.
+- Both (#3085): the steps go inside and outside at once, as many on
+  each side, with the same offset, corners, colours and accelerations;
+  each side is drawn exactly as the one-sided contour draws it (the
+  outside steps behind, the inside ones in front). Saved as `both: true`
+  on the effect, with `outside` true; a contour without it (older files,
+  and every one-sided contour, which does not write it) is one-sided, so
+  older versions read a both-sided contour as an outside one
+  (`live::tests::a_contour_can_go_inside_and_outside_at_once`,
+  `contour_tool::tests::the_contour_can_go_both_ways`).
 
 ## The tool
 
 - A drag starting on an object (inside it counts, filled or not): away
   from the object's middle gives an outside contour, toward it an
-  inside one (To centre stays to centre); the distance from the start
+  inside one (To centre and Both stay as they are); the distance from the start
   is `steps * offset` (the steps kept, the offset following). The
   contour is drawn live while dragging; one undo step.
-- A click selects the object under the pointer (or nothing). Groups and
-  bitmaps get no contour.
+- A click selects the object under the pointer (or nothing).
+- A picture takes a contour (#3245): with see-through pixels the steps go
+  round its opaque pixels (read at most 512 cells along its longer side,
+  a cell opaque when any pixel in it is at least half opaque, steps
+  straightened within 0.75 of a cell, specks under 4 cells left out),
+  otherwise round its box; they are filled from white toward the last
+  step's colour (`live::tests::a_picture_takes_its_contour_round_what_shows`,
+  `contour_tool::tests::a_picture_takes_a_contour`).
+- A group takes a contour (#3245): the steps go round the area its
+  objects cover as one (their union, so overlapping objects make one
+  outline), in the fill and outline of the first object in it that has a
+  fill (else an outline) (`live::tests::a_group_takes_a_contour_round_all_its_objects`,
+  `contour_tool::tests::a_group_takes_a_contour`).
 
 ## Handles
 
 With the tool and one object selected that has a contour, the canvas
 shows its handles (#1265, `ContourHandles`, `canvas::draw_contour_handles`,
-plain segments and two small rectangles):
+plain segments and two small rectangles, the offset square 11 screen
+pixels wide, or the node size of Options > Nodes and Handles and two
+pixels more when that is larger, #2731):
 
 - A line from the middle of the object's right edge (page bounds, `a`),
-  to the right for Outside, to the left for Inside and To centre.
+  to the right for Outside and Both, to the left for Inside and To
+  centre.
 - The offset handle (a square) at its end: `a + d * steps * offset`
   (To centre: `a + d * offset`), `d` being 1 or -1. Dragging it sets the
   distance `t` along the line from `a` (the pointer's height is
@@ -96,7 +130,8 @@ plain segments and two small rectangles):
   first step's distance without acceleration (none To centre). Dragging
   it to `t` gives `steps = round(steps * offset / t)` (1 to 999) and the
   offset that keeps the last step where it was.
-- A press within 9 screen pixels takes a handle, the steps handle first
+- A press within 12 screen pixels (or the pick distance of Options >
+  Nodes and Handles, when larger, #2731) takes a handle, the steps handle first
   where they meet; the pointer shows a sideways arrow over them. A drag
   from anywhere else draws a new contour as before.
 - The contour is drawn live at every move; the first move of a drag
@@ -107,9 +142,18 @@ plain segments and two small rectangles):
 
 - The controls show the selected object's contour and edit the selected
   contours live (a run of changes is one undo step). Apply (shown when
-  a selected object has no contour) adds the contour; Clear Contour
+  a selected object has no contour) adds the contour, as Enter does in
+  a number box of the bar or panel (d#2945,
+  `contour_bar::tests::enter_in_a_box_of_the_panel_applies_the_contour`);
+  Clear Contour
   removes it; Break Apart turns the steps into objects, grouped beside
-  the object when there are several (`App::break_effect_groups`).
+  the object when there are several (`App::break_effect_groups`). Apply
+  is offered for a selected group too; it was not, so a group seemed
+  unable to take a contour from the bar (d#3667). Copy Contour From...
+  waits for a click on another object and gives the selected objects
+  its contour, as Object > Copy Effect > Contour From does; a right
+  click cancels (d#3667,
+  `contour_bar::tests::a_group_is_offered_apply_and_a_contour_can_be_copied`).
 - Object > Break Contour Group Apart (Ctrl+K, and the right-click
   menu), which takes the place of Break Apart while a selected object
   has a contour, does the same (#424;
@@ -122,6 +166,7 @@ plain segments and two small rectangles):
 
 - `live::tests::contour_outside_three_steps`
 - `live::tests::contour_offset_is_measured_on_the_page`
+- `live::tests::contour_steps_keep_a_fountain_toward_both_end_colours`
 - `shaping::tests::offset_corners_are_mitred_round_or_bevelled`
 - `shaping::tests::offset_reads_overlapping_strokes_with_the_fill_rule_given`
 - `live::tests::effects_read_text_with_the_nonzero_rule`

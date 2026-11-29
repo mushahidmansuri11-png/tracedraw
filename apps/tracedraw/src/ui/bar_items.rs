@@ -4,6 +4,9 @@
 //! moves there, and dragged off the bars goes away; a command or a tool
 //! dragged from the Commands page onto a bar joins it (#563). Bars Reset
 //! (Options > Command Bars, or a bar's menu) brings the first buttons back.
+//! The toolbars the user makes (Command Bars, New) take buttons the same
+//! way, menu commands without a picture too, named in words (#3264).
+//! The toolbox takes commands the same way, after its tools (#3211).
 
 use crate::app::App;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
@@ -13,6 +16,13 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 pub enum ItemBar {
     Standard,
     Zoom,
+    /// A toolbar the user made, by its slot (`bars::CUSTOM_IDS`, #3264).
+    Custom(u8),
+    /// The commands put on the toolbox, after its tools (#3211).
+    Toolbox,
+    /// The standard bar of the image editing mode (Bitmaps > Edit
+    /// Inside): its own buttons, moved and chosen as the others'.
+    Image,
 }
 
 /// A separator between buttons.
@@ -73,13 +83,17 @@ const ZOOM: [&str; 10] = [
 ];
 
 impl ItemBar {
-    pub const ALL: [ItemBar; 2] = [ItemBar::Standard, ItemBar::Zoom];
+    /// The built-in bars whose buttons can be changed.
+    pub const ALL: [ItemBar; 3] = [ItemBar::Standard, ItemBar::Zoom, ItemBar::Toolbox];
 
     /// The key the bar's list is kept under in the settings.
     pub fn id(self) -> &'static str {
         match self {
             ItemBar::Standard => "standard",
             ItemBar::Zoom => "zoom",
+            ItemBar::Custom(n) => crate::ui::bars::Bar::Custom(n).id(),
+            ItemBar::Toolbox => "toolbox",
+            ItemBar::Image => "image_standard",
         }
     }
 
@@ -88,6 +102,10 @@ impl ItemBar {
         match self {
             ItemBar::Standard => &STANDARD,
             ItemBar::Zoom => &ZOOM,
+            ItemBar::Image => &crate::ui::pixel_mode::IMAGE_BAR,
+            // Made empty: the user drags its buttons onto it. The
+            // toolbox's tools are its own; it starts with no commands.
+            ItemBar::Custom(_) | ItemBar::Toolbox => &[],
         }
     }
 }
@@ -181,13 +199,21 @@ pub struct Slot {
     pub bar: ItemBar,
     pub rect: Rect,
     pub items: Vec<Rect>,
+    /// Its buttons go down a column (the toolbox on a side).
+    pub vertical: bool,
+}
+
+/// The Customization pages of the options are open: a click on a bar's
+/// button picks it in the Commands page's list (#3890).
+pub fn customization_open(app: &App) -> bool {
+    matches!(app.dialog, crate::ui::dialogs::Dialog::Options)
+        && app.options_page.set() == crate::ui::options::OptionsSet::Customization
 }
 
 /// Buttons can be moved now: the Customization pages of the options are
 /// open, or Alt is held.
 pub fn customizing(app: &App, ctx: &egui::Context) -> bool {
-    let options = matches!(app.dialog, crate::ui::dialogs::Dialog::Options)
-        && app.options_page.set() == crate::ui::options::OptionsSet::Customization;
+    let options = customization_open(app);
     // Alt held from the toolbar (#1499) is no Alt held on the keyboard:
     // the bars would take its own button's tap as the start of a move.
     let alt = ctx.input(|i| i.modifiers.alt) && !crate::touch_modifiers::alt_from_toolbar(app);
@@ -239,6 +265,9 @@ pub fn draw_bar(app: &mut App, ui: &mut Ui, bar: ItemBar, draw: fn(&mut App, &mu
                     from: Some((bar, i)),
                 });
             }
+            if resp.clicked() && customization_open(app) {
+                crate::ui::options::pick_bar_item(app, id);
+            }
         }
         rects.push(rect);
     }
@@ -250,22 +279,33 @@ pub fn draw_bar(app: &mut App, ui: &mut Ui, bar: ItemBar, draw: fn(&mut App, &mu
         bar,
         rect,
         items: rects,
+        vertical: false,
     });
 }
 
 /// The bar and place a button dropped at `p` goes to, and where to mark
-/// it (the x of the gap).
+/// it (the x of the gap; its y on a column of buttons).
 pub fn drop_target(slots: &[Slot], p: Pos2) -> Option<(ItemBar, usize, f32)> {
     let slot = slots.iter().find(|s| s.rect.expand(4.0).contains(p))?;
-    let index = slot.items.iter().filter(|r| r.center().x < p.x).count();
+    // Along the bar: x on a row, y down a column.
+    let (lo, hi, at, start): (fn(&Rect) -> f32, fn(&Rect) -> f32, f32, f32) = if slot.vertical {
+        (Rect::top, Rect::bottom, p.y, slot.rect.top())
+    } else {
+        (Rect::left, Rect::right, p.x, slot.rect.left())
+    };
+    let index = slot
+        .items
+        .iter()
+        .filter(|r| (lo(r) + hi(r)) / 2.0 < at)
+        .count();
     let x = match (
         index.checked_sub(1).and_then(|i| slot.items.get(i)),
         slot.items.get(index),
     ) {
-        (Some(a), Some(b)) => (a.right() + b.left()) / 2.0,
-        (Some(a), None) => a.right() + 1.0,
-        (None, Some(b)) => b.left() - 1.0,
-        (None, None) => slot.rect.left() + 2.0,
+        (Some(a), Some(b)) => (hi(a) + lo(b)) / 2.0,
+        (Some(a), None) => hi(a) + 1.0,
+        (None, Some(b)) => lo(b) - 1.0,
+        (None, None) => start + 2.0,
     };
     Some((slot.bar, index, x))
 }
@@ -316,7 +356,19 @@ pub fn drop_overlay(app: &mut App, ctx: &egui::Context) {
 }
 
 fn drag_frame(app: &mut App, ctx: &egui::Context, slots: &[Slot], drag: &ItemDrag) {
-    let (pointer, down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+    let (now, down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+    // A finger lifted from a touch screen leaves no pointer in the frame
+    // it is lifted: the drop goes where it was last (#4259), or a button
+    // dragged with a finger or a pen never reached a bar.
+    let last_id = egui::Id::new("bar_item_drag_last");
+    let pointer = now.or_else(|| ctx.data(|d| d.get_temp::<Pos2>(last_id)));
+    if down {
+        if let Some(p) = now {
+            ctx.data_mut(|d| d.insert_temp(last_id, p));
+        }
+    } else {
+        ctx.data_mut(|d| d.remove::<Pos2>(last_id));
+    }
     let target = pointer.and_then(|p| drop_target(slots, p));
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
@@ -340,13 +392,18 @@ fn drag_frame(app: &mut App, ctx: &egui::Context, slots: &[Slot], drag: &ItemDra
     }
     if let Some((bar, _, x)) = target {
         if let Some(s) = slots.iter().find(|s| s.bar == bar) {
-            painter.line_segment(
+            let ends = if s.vertical {
+                [
+                    Pos2::new(s.rect.left() + 2.0, x),
+                    Pos2::new(s.rect.right() - 2.0, x),
+                ]
+            } else {
                 [
                     Pos2::new(x, s.rect.top() + 2.0),
                     Pos2::new(x, s.rect.bottom() - 2.0),
-                ],
-                Stroke::new(2.0, crate::theme::Tokens::ACCENT),
-            );
+                ]
+            };
+            painter.line_segment(ends, Stroke::new(2.0, crate::theme::Tokens::ACCENT));
         }
     }
     if !down {
@@ -396,6 +453,7 @@ mod tests {
             bar,
             rect: Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(n as f32 * 30.0, 28.0)),
             items,
+            vertical: false,
         }
     }
 
@@ -457,6 +515,41 @@ mod tests {
         assert!(app.settings.bar_items.is_empty());
     }
 
+    /// #4259: a command dragged with a finger reaches the bar it is lifted
+    /// over, though a touch screen leaves no pointer in that frame.
+    #[test]
+    fn a_command_dragged_with_a_finger_joins_the_bar() {
+        let mut app = App::headless();
+        let ctx = egui::Context::default();
+        let slots = vec![slot(ItemBar::Zoom, 2, 40.0)];
+        app.bar_item_drag = Some(ItemDrag {
+            item: "menu.object.group_group".into(),
+            from: None,
+        });
+        let over = Pos2::new(5.0, 50.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| drag_frame(app, ui.ctx(), &slots, &app.bar_item_drag.clone().unwrap())).textures_delta.clear();
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: over,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(200.0, 200.0)), button(true)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(over)]);
+        assert!(app.bar_item_drag.is_some());
+        frame(&mut app, vec![button(false), egui::Event::PointerGone]);
+        assert!(app.bar_item_drag.is_none());
+        assert_eq!(items(&app, ItemBar::Zoom)[0], "menu.object.group_group");
+    }
+
     #[test]
     fn the_drop_place_is_the_gap_under_the_pointer() {
         let slots = vec![
@@ -476,6 +569,30 @@ mod tests {
             Some((ItemBar::Zoom, 2))
         );
         assert!(drop_target(&slots, Pos2::new(500.0, 300.0)).is_none());
+        // Down the toolbox column (#3211): the gap by y, after the tools
+        // when it holds no commands yet.
+        let column = vec![Slot {
+            bar: ItemBar::Toolbox,
+            rect: Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(30.0, 400.0)),
+            items: (0..2)
+                .map(|i| {
+                    Rect::from_min_size(Pos2::new(0.0, 300.0 + i as f32 * 30.0), Vec2::splat(28.0))
+                })
+                .collect(),
+            vertical: true,
+        }];
+        assert_eq!(
+            drop_target(&column, Pos2::new(10.0, 100.0)).map(|t| (t.0, t.1)),
+            Some((ItemBar::Toolbox, 0))
+        );
+        assert_eq!(
+            drop_target(&column, Pos2::new(10.0, 320.0)).map(|t| (t.0, t.1, t.2)),
+            Some((ItemBar::Toolbox, 1, 329.0))
+        );
+        assert_eq!(
+            drop_target(&column, Pos2::new(10.0, 395.0)).map(|t| (t.0, t.1)),
+            Some((ItemBar::Toolbox, 2))
+        );
         assert_eq!(tool_of("tool:rectangle").map(|t| t.id()), Some("rectangle"));
     }
 }

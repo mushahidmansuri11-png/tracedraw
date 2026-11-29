@@ -13,10 +13,14 @@ pub mod html;
 pub mod pdf;
 pub mod pdf_crypt;
 pub(crate) mod pdf_glyphs;
+mod pdf_calc;
 pub mod pdf_import;
 mod pdf_indic;
+mod pdf_indic_shapes;
+pub mod pdf_paragraphs;
 pub mod picture_crop;
 pub mod plt;
+pub mod pmd_import;
 pub mod psd;
 pub mod svg;
 pub mod svg_import;
@@ -39,6 +43,61 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Whether the nonzero fill rule can fill `path` differently from
+/// even-odd: when it has more than one subpath, or one subpath that
+/// crosses itself (a glyph drawn as one outline looping over itself, such
+/// as the 9 and the 6 of a bold face, showed slivers of holes where the
+/// loop overlapped, #3868). Importers set
+/// [`FillRule::NonZero`](tracedraw_core::shaping::FillRule) only then,
+/// so a plain shape stays as it always was.
+pub(crate) fn nonzero_matters(path: &tracedraw_core::geometry::BezPath) -> bool {
+    use tracedraw_core::geometry::{PathEl, Point};
+    let moves = path
+        .elements()
+        .iter()
+        .filter(|e| matches!(e, PathEl::MoveTo(_)))
+        .count();
+    if moves != 1 {
+        return moves > 1;
+    }
+    // The outline as straight segments, closed back to its start.
+    let bounds = kurbo::Shape::bounding_box(path);
+    let scale = bounds.width().max(bounds.height()).max(1e-9);
+    let mut pts: Vec<Point> = Vec::new();
+    tracedraw_core::geometry::flatten(path, scale * 1e-4, &mut |e| match e {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) => pts.push(p),
+        _ => {}
+    });
+    if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+        if (first - last).hypot() > 1e-12 {
+            pts.push(first);
+        }
+    }
+    pts.dedup_by(|a, b| (*a - *b).hypot() < 1e-12);
+    let n = pts.len().saturating_sub(1);
+    // Too long an outline to check: the rule that fills it right.
+    if n > 4000 {
+        return true;
+    }
+    let cross = |o: Point, a: Point, b: Point| (a - o).cross(b - o);
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[i + 1]);
+        for j in i + 2..n {
+            // The last segment meets the first at the start.
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let (c, d) = (pts[j], pts[j + 1]);
+            let (d1, d2) = (cross(a, b, c), cross(a, b, d));
+            let (d3, d4) = (cross(c, d, a), cross(c, d, b));
+            if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The document as vector exports should see it: unless the document
 /// fills open curves, an open curve's fill is kept for its closed subpaths
 /// only (the curve becomes a group of the filled closed part and the
@@ -56,6 +115,53 @@ pub fn resolve_open_fills(doc: &Document) -> std::borrow::Cow<'_, Document> {
         }
     }
     fn fix(s: &mut Shape) {
+        // Objects an effect draws from the curve (contour steps, an
+        // extrusion's faces) are drawn with the curve's fill wherever they
+        // close, as on screen: they go out as objects of their own, and
+        // the fill is dropped from the curve alone. Dropped from the curve
+        // first, the steps went out empty.
+        if s.kind.is_open_curve() && !matches!(s.fill, Fill::None) && !s.effects.is_empty() {
+            let ev = tracedraw_core::live::evaluate(s);
+            if !(ev.below.is_empty() && ev.above.is_empty()) {
+                let plain = |mut c: Shape| {
+                    c.effects.clear();
+                    fix(&mut c);
+                    c
+                };
+                let mut main = ev.main;
+                // Only what the exports apply to the curve itself stays.
+                main.effects = s
+                    .effects
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e,
+                            tracedraw_core::live::Effect::Transparency { .. }
+                                | tracedraw_core::live::Effect::Lens(_)
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                // The shadow goes once, beneath everything.
+                let shadow = main.shadow.take();
+                let mut children: Vec<Shape> = ev.below.into_iter().map(plain).collect();
+                fix(&mut main);
+                children.push(main);
+                children.extend(ev.above.into_iter().map(plain));
+                for c in &mut children {
+                    c.shadow = None;
+                }
+                let mut group = Shape::new(s.id, ShapeKind::Group { children });
+                group.name = s.name.take();
+                group.link = s.link.take();
+                group.shadow = shadow;
+                group.visible = s.visible;
+                group.fill = Fill::None;
+                group.stroke = None;
+                *s = group;
+                return;
+            }
+        }
         // An arc is an open curve: unfilled, as on screen (a live test of
         // 0.41). One whose ends meet is a whole ellipse and keeps it.
         if matches!(s.kind, ShapeKind::Ellipse { .. }) {
@@ -119,13 +225,36 @@ pub fn resolve_open_fills(doc: &Document) -> std::borrow::Cow<'_, Document> {
     std::borrow::Cow::Owned(out)
 }
 
-/// The document as vector exports should see it: open curves' fills as
+/// An output-only copy with excluded layer contents removed. The editor
+/// and native saves keep those layers visible and editable according to
+/// their own state; output exclusion must not mutate the source drawing.
+pub fn for_output(doc: &Document) -> std::borrow::Cow<'_, Document> {
+    exclude_output_layers(std::borrow::Cow::Borrowed(doc))
+}
+
+fn exclude_output_layers(
+    mut doc: std::borrow::Cow<'_, Document>,
+) -> std::borrow::Cow<'_, Document> {
+    if doc
+        .all_layers()
+        .any(|l| !l.printable && (l.visible || !l.shapes.is_empty()))
+    {
+        for layer in doc.to_mut().all_layers_mut().filter(|l| !l.printable) {
+            layer.visible = false;
+            layer.shapes.clear();
+        }
+    }
+    doc
+}
+
+/// The document as vector exports should see it: excluded layer content
+/// removed ([`for_output`]), open curves' fills as
 /// the screen shows them ([`resolve_open_fills`]) and the pictures in
 /// clip frames without the pixels their frames hide
 /// ([`picture_crop::trim_framed_pictures`]), of page `page` (by index)
 /// alone or of every page.
 pub fn for_export(doc: &Document, page: Option<usize>) -> std::borrow::Cow<'_, Document> {
-    match resolve_open_fills(doc) {
+    let out = match resolve_open_fills(doc) {
         std::borrow::Cow::Borrowed(d) => picture_crop::trim_framed_pictures(d, page),
         std::borrow::Cow::Owned(d) => {
             let trimmed = match picture_crop::trim_framed_pictures(&d, page) {
@@ -134,21 +263,24 @@ pub fn for_export(doc: &Document, page: Option<usize>) -> std::borrow::Cow<'_, D
             };
             std::borrow::Cow::Owned(trimmed.unwrap_or(d))
         }
-    }
+    };
+    exclude_output_layers(out)
 }
 
-/// Native format: pretty JSON with a `.tdraw` extension.
+/// Native format: JSON with a `.tdraw` extension, packed and
+/// gzip-compressed (#2849, `Document::write_tdraw_version`).
 pub fn save_native(doc: &Document, path: impl AsRef<Path>) -> Result<()> {
     // Written as it is made, not gathered in memory first.
     let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
-    doc.write_json_version(&mut w, tracedraw_core::document::TDRAW_FORMAT_VERSION)?;
+    doc.write_tdraw_version(&mut w, tracedraw_core::document::TDRAW_FORMAT_VERSION)?;
     std::io::Write::flush(&mut w)?;
     Ok(())
 }
 
+/// A `.tdraw` file of any version, packed or plain JSON.
 pub fn load_native(path: impl AsRef<Path>) -> Result<Document> {
-    let s = std::fs::read_to_string(path)?;
-    Ok(Document::from_json(&s)?)
+    let bytes = std::fs::read(path)?;
+    Ok(Document::from_tdraw_bytes(&bytes)?)
 }
 
 /// Write every page to a PDF file.
@@ -226,9 +358,69 @@ pub fn page_pictures(doc: &Document, max_side: u32) -> Vec<(Vec<u8>, u32, u32)> 
     out
 }
 
+/// The first page with what lies beside it on the desktop as a PNG, its
+/// longer side `max_side` pixels: the file's thumbnail (#2357). Width
+/// and height go with it; `None` for a drawing without a page.
+pub fn whole_page_picture(doc: &Document, max_side: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let page = doc.pages.first()?;
+    let pm = tracedraw_render::render_whole_page_image(doc, page.id, f64::from(max_side.max(1)))?;
+    let (w, h) = (pm.width(), pm.height());
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for p in pm.pixels() {
+        let c = p.demultiply();
+        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    let png = svg::encode_png(w, h, &rgba);
+    (!png.is_empty()).then_some((png, w, h))
+}
+
 /// The resolution of the drop shadow pictures [`shadow_pictures`] makes
 /// for files: enough for a printed page, small enough for a file.
 pub const SHADOW_PICTURE_DPI: f64 = 150.0;
+
+pub(crate) fn bitmap_fill_png(
+    shape: &tracedraw_core::Shape,
+    parent: tracedraw_core::Affine,
+) -> Option<Vec<u8>> {
+    tracedraw_render::render_bitmap_alpha_fill(shape, parent)?
+        .encode_png()
+        .ok()
+}
+
+/// Painted bitmap fills for file formats that only store the bitmap's
+/// pixels. The drawing still holds the original, editable fill.
+pub fn bitmap_fill_pictures(
+    doc: &Document,
+) -> std::collections::HashMap<tracedraw_core::ShapeId, tracedraw_core::SharedBytes> {
+    use tracedraw_core::{Affine, ShapeKind};
+    fn collect(
+        shapes: &[tracedraw_core::Shape],
+        parent: Affine,
+        out: &mut std::collections::HashMap<tracedraw_core::ShapeId, tracedraw_core::SharedBytes>,
+    ) {
+        for shape in shapes {
+            if let Some(png) = bitmap_fill_png(shape, parent) {
+                out.insert(shape.id, png.into());
+            }
+            let transform = parent * shape.transform;
+            match &shape.kind {
+                ShapeKind::Group { children } => collect(children, transform, out),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    collect(std::slice::from_ref(frame), transform, out);
+                    collect(contents, transform, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    for page in &doc.pages {
+        for layer in &page.layers {
+            collect(&layer.shapes, Affine::IDENTITY, &mut out);
+        }
+    }
+    out
+}
 
 /// The drop shadows of the drawing's visible objects as pictures at
 /// `dpi`, for file formats that keep no shadows (`.cdr` writes each as a
@@ -307,6 +499,39 @@ mod tests {
         Color, Fill, Pattern, Stroke,
     };
 
+    /// One outline that loops over itself fills differently under the
+    /// two rules (the 9 of a bold face, #3868); a plain one does not.
+    #[test]
+    fn a_self_crossing_outline_needs_the_nonzero_rule() {
+        use tracedraw_core::geometry::{BezPath, Point};
+        let poly = |pts: &[(f64, f64)]| {
+            let mut p = BezPath::new();
+            p.move_to(Point::new(pts[0].0, pts[0].1));
+            for q in &pts[1..] {
+                p.line_to(Point::new(q.0, q.1));
+            }
+            p.close_path();
+            p
+        };
+        let square = poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        assert!(!nonzero_matters(&square));
+        // A tail that runs back across the body, as a 9's does.
+        let looped = poly(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (2.0, 10.0),
+            (2.0, -5.0),
+            (4.0, -5.0),
+            (4.0, 8.0),
+            (0.0, 8.0),
+        ]);
+        assert!(nonzero_matters(&looped));
+        let mut two = square.clone();
+        two.extend(poly(&[(2.0, 2.0), (4.0, 2.0), (4.0, 4.0)]));
+        assert!(nonzero_matters(&two));
+    }
+
     /// #1331: an inverted star (negative sharpness) reopens as it was
     /// saved, and the SVG export
     /// draws the inverted outline.
@@ -324,6 +549,7 @@ mod tests {
                 sharpness: -0.7,
                 complex: None,
                 twist: 0.0,
+                bend: 0.0,
             },
         );
         s.fill = Fill::Solid(Color::rgb8(255, 0, 0));
@@ -334,10 +560,10 @@ mod tests {
             std::thread::current().id()
         ));
         save_native(&doc, &path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = tracedraw_core::document::tdraw_text(&std::fs::read(&path).unwrap()).unwrap();
         let back = load_native(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert!(text.contains("\"sharpness\": -0.7"), "{text}");
+        assert!(text.contains("\"sharpness\":-0.7"), "{text}");
         assert_eq!(back, doc);
         // SVG: the outline as the model draws it, inner points past the
         // centre (y flipped to the SVG's top-left origin).
@@ -384,6 +610,69 @@ mod tests {
         ));
     }
 
+    /// The contour steps of a filled open curve close round it and show
+    /// the curve's fill blending to the contour's colour, as on screen;
+    /// the vector exports dropped the fill from the curve before drawing
+    /// its steps, so they went out empty. The curve itself stays unfilled.
+    #[test]
+    fn an_open_curve_s_contour_steps_keep_their_fill() {
+        use tracedraw_core::geometry::{BezPath, Point};
+        use tracedraw_core::live::Effect;
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let mut path = BezPath::new();
+        path.move_to(Point::new(10.0, 10.0));
+        path.curve_to(
+            Point::new(30.0, 60.0),
+            Point::new(60.0, -10.0),
+            Point::new(90.0, 40.0),
+        );
+        let mut open = Shape::new(
+            tracedraw_core::ShapeId(5),
+            ShapeKind::Path {
+                path,
+                closed: false,
+            },
+        );
+        open.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+        open.stroke = Some(Stroke::new(Color::BLACK, 0.5));
+        open.effects.push(Effect::Contour {
+            steps: 3,
+            offset: 2.0,
+            outside: true,
+            to_center: false,
+            both: false,
+            fill_to: Color::rgb8(0, 0, 255),
+            outline_to: None,
+            fill_end_to: None,
+            color_blend: 0,
+            corners: None,
+            accel_objects: 0.0,
+            accel_colors: 0.0,
+        });
+        doc.layer_mut(layer).unwrap().shapes.push(open);
+        let resolved = resolve_open_fills(&doc);
+        let ShapeKind::Group { children } = &resolved.pages[0].layers[0].shapes[0].kind else {
+            panic!("{:?}", resolved.pages[0].layers[0].shapes[0].kind);
+        };
+        let curve = children
+            .iter()
+            .find(|c| c.kind.is_open_curve())
+            .expect("the curve");
+        assert!(matches!(curve.fill, Fill::None), "{:?}", curve.fill);
+        assert!(curve.effects.is_empty());
+        let steps: Vec<_> = children
+            .iter()
+            .filter(|c| !c.kind.is_open_curve())
+            .collect();
+        assert_eq!(steps.len(), 3, "{children:#?}");
+        assert!(steps.iter().all(|c| !matches!(c.fill, Fill::None)));
+        // The outermost step is the contour colour, in every export.
+        let svg = svg::page_to_svg(&doc, 0);
+        assert!(svg.contains("fill=\"#0000ff\""), "{svg}");
+        assert!(!svg.contains("fill=\"#ff0000\""), "{svg}");
+    }
+
     /// A live test of 0.41: an ellipse made an arc with the Shape tool
     /// kept its fill. It is an open curve: unfilled in SVG and PDF while
     /// the document does not fill open curves; a pie keeps its fill.
@@ -401,6 +690,7 @@ mod tests {
                         start_deg: 200.0,
                         end_deg: 90.0,
                         pie,
+                        inner: 0.0,
                     }),
                 },
             );
@@ -524,6 +814,7 @@ mod tests {
                 skew: 5.0,
                 shift_percent: 25.0,
                 shift: TileShift::Column,
+                overlap_percent: 10.0,
                 size: Some(Size::new(8.0, 4.0)),
                 transform_with_object: true,
             },
@@ -538,7 +829,7 @@ mod tests {
         let back = load_native(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(back, doc);
-        let text = String::from_utf8_lossy(&bytes);
+        let text = tracedraw_core::document::tdraw_text(&bytes).unwrap();
         assert_eq!(
             text.matches("placement").count(),
             1,
@@ -666,12 +957,12 @@ mod tests {
             std::thread::current().id()
         ));
         save_native(&doc, &path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = tracedraw_core::document::tdraw_text(&std::fs::read(&path).unwrap()).unwrap();
         let back = load_native(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(back, doc);
         assert!(text.contains("\"double_thin_word\""), "{text}");
-        assert!(text.contains("\"underline\": true"), "{text}");
+        assert!(text.contains("\"underline\":true"), "{text}");
         let ShapeKind::Text { spans, .. } = &back.pages[0].layers[0].shapes[0].kind else {
             panic!("not text");
         };
@@ -798,9 +1089,9 @@ mod tests {
         let json = doc.to_json().unwrap();
         for what in [
             "\"blend_direction\"",
-            "\"steps\": 24",
-            "\"smooth\": true",
-            "\"acceleration\": 35",
+            "\"steps\":24",
+            "\"smooth\":true",
+            "\"acceleration\":35",
         ] {
             assert!(json.contains(what), "{what} in {json}");
         }
@@ -849,7 +1140,7 @@ mod tests {
         doc.layer_mut(layer).unwrap().shapes.push(s);
         // Native: the flag is written and read back.
         let json = doc.to_json().unwrap();
-        assert!(json.contains("\"fixed\": true"), "{json}");
+        assert!(json.contains("\"fixed\":true"), "{json}");
         assert_eq!(Document::from_json(&json).unwrap(), doc);
         // SVG and PDF draw the outline the rectangle shows.
         let mut ids = tracedraw_core::id::IdSource::default();
@@ -996,7 +1287,7 @@ mod tests {
         // Written by a version before #1201: the features as they were,
         // the characters on the baseline.
         let json = doc.to_json().unwrap();
-        let old = json.replace("\"position\": \"superscript\"", "\"features\": []");
+        let old = json.replace("\"position\":\"superscript\"", "\"features\":[]");
         assert_ne!(old, json);
         let back = Document::from_json(&old).unwrap();
         let ShapeKind::Text { spans, .. } = &back.pages[0].layers[0].shapes[0].kind else {

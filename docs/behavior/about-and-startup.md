@@ -135,16 +135,20 @@ the version on the right).
   (GNOME's) leaves the title bar to the program, and the windowing
   layer draws a plain one; it answers a finger and a pen as it does the
   mouse (vendor/README.md). Options > General > Use the desktop's title
-  bar (off by default) opens the window through XWayland on such a
-  desktop from the next start, where the desktop draws its own title
-  bar; on a desktop that offers title bars, on X11 or without
-  `DISPLAY` it changes nothing. Before the window is made, one
-  connection to the compositor asks whether it offers title bars
-  (`title_bar::compositor_offers_title_bars`); the log says
+  bar (on by default since #2486) opens the window through XWayland on
+  such a desktop from the next start, where the desktop draws its own
+  title bar and files dropped from the file manager arrive (the native
+  Wayland window took none there); on a desktop that offers title bars,
+  on X11 or without `DISPLAY` it changes nothing. Turned off, or with
+  `--wayland` for one start, the window stays native Wayland. Before
+  the window is made, one connection to the compositor asks whether it
+  offers title bars (`title_bar::compositor_offers_title_bars`); the log says
   `opening the window through X11 for the desktop's title bar` when it
   goes through XWayland (`title_bar::tests`). Through XWayland a monitor
-  scaled by a fraction shows the window slightly blurred, which is why
-  the option is off unless chosen.
+  scaled by a fraction shows the window slightly blurred, which is what
+  turning the option off is for. Preferences saved before 0.47 get it
+  on once (`Settings::upgrade`, step 8); turned off afterwards it stays
+  off.
 - The browser build has no splash: the page shows its own loader.
 
 ## One window for every start (#646)
@@ -183,6 +187,12 @@ and `--reset-settings` starts open windows of their own.
   `instance::tests::the_window_comes_up_when_the_files_arrive_and_before_they_are_read`;
   the Windows call itself is not covered by a test). It is asked to
   come up once more when the files have been opened, as before.
+- A minimized window comes up for the files too: it draws nothing, so
+  it runs the app's logic and no ui, and the files are taken and the
+  window restored from the logic (`instance::bring_up_for_handed_over`).
+  When this ran with the ui, a minimized window took nothing until the
+  user restored it from the taskbar (#2129, still so on 0.44.0;
+  `instance::tests::a_minimized_window_comes_up_for_the_files_from_its_logic`).
 - A start with the next renderer after a failed one (see below) takes the
   place over. Portable copies and `TRACEDRAW_CONFIG_DIR` each have their
   own window.
@@ -406,6 +416,39 @@ and `--reset-settings` starts open windows of their own.
   shown in a message box naming that file, once; the Windows build has
   no console, so a start that failed showed nothing (#570,
   `startup_log::tests::the_log_and_the_crash_report_go_in_the_settings_folder`).
+- A TraceDraw that closed with an error offers its report at the next
+  start; a step that takes long never brings a message
+  (`hang_watch.rs`, desktop and Android; not in the browser). The frame
+  marks when it begins and ends and the steps it passes
+  (`frame_stats::mark`); a watch thread looks every second, and a frame
+  still being built after 10 s has `hang.log` written in the settings
+  folder, once: the version, the system, the renderer, the last step
+  the frame got through, the tool, the last command, how many drawings
+  are open and how many pages, objects and pictures the active one
+  holds (never its name or contents), and the last 40 lines of
+  `tracedraw.log`; the log gets a warning line. A frame that comes
+  through adds "Responding again after N s.". That file is there for a
+  report the user chooses to make: no message is shown for it, in that
+  run or at the next start, where it is moved to `last-hang.log`. From
+  0.50.3 to 0.51.0 a message offered it, which made every long step (a
+  big file saved, a heavy effect) read as a crash (#4011, #4018, #4025,
+  #4035, #4048). A `crash.log` (a panic) is offered at the next start,
+  once: it is moved to `last-crash.log`; one older than 14 days, or
+  written by another version (#4042), is moved aside without asking.
+  The first panic of a run starts `crash.log` and is the one shown;
+  one that follows it is added under "After that:" (on macOS a panic
+  in the window's code is followed by "panic in a function that cannot
+  unwind", which alone reached the reports of #4017 and #4042). The
+  message (Help: "When TraceDraw closes with an error") has Send Report
+  (a new issue on GitHub from the bug report form, with the title, the
+  summary, the system and the version filled in, never the log, and
+  the folder holding the report opened for it to be attached), Show
+  Report (the report in the system's viewer) and Not Now. Nothing is
+  sent by itself (#3687, #3665, #3883,
+  `hang_watch::tests::a_long_step_is_noted_in_the_file_once`,
+  `only_a_crash_of_this_version_is_offered`,
+  `the_issue_is_filled_in_with_the_summary`,
+  `startup_log::tests::a_second_error_is_added_under_the_first`).
 - At start the log names the processor and its threads (and on Windows
   the version and build, from `RtlGetVersion`), and wgpu's own lines on
   which backends started and which adapters it left out
@@ -420,6 +463,16 @@ and `--reset-settings` starts open windows of their own.
   debug off nothing is measured (#616,
   `frame_stats::tests::frames_are_summed_up_every_ten_seconds`,
   `startup_log::tests::the_log_names_the_computer`).
+- Slow frames are logged at every level (d#2729, d#2670: a delay after
+  every click on some Windows computers): a frame that took 250 ms or
+  more to build names its slowest steps (before the interface, the
+  menus, the bars, the dockers, the drawing, the dialogs, after the
+  interface), and a frame asked for at once that came 250 ms or more
+  after the one before says how long that one took to reach the screen
+  (drawn on the graphics card and shown) and which renderer draws the
+  window. At most one line every 5 s, counting the slow frames in
+  between ("slow frame: built in 1946 ms (the drawing 1900 ms, ...)";
+  `frame_stats::tests::slow_frames_name_their_slowest_steps`).
 - The Windows builds link the C runtime statically (`.cargo/config.toml`,
   `+crt-static`): they do not need `vcruntime140.dll` (#570).
 - The browser build draws with WebGL.
@@ -444,6 +497,21 @@ and `--reset-settings` starts open windows of their own.
   never paced (`gpu::tests::frames_are_paced_to_the_cap`,
   `gpu::tests::software_renderers_are_recognised`,
   `ui::cursors::tests::a_software_adapter_shows_the_system_pointers`).
+- With Use hardware acceleration off, when working on the drawing turns
+  out slow on the software adapter and this computer has a graphics
+  card, TraceDraw says so once a run (`ui::gpu_hint`): of the last 60
+  frames of a drag, a scroll or a zoom (a frame following another one of
+  work, gaps over a second left out as pauses), 30 or more came over
+  0.1 s apart (under ten a second). The card is the first separate or
+  built-in one the system lists, never a virtual or software adapter,
+  looked for on a thread of its own (`gpu::card_found`). The message
+  shows once the work stops and no other dialog is open; it names the
+  card and offers Turn On (ticks the option, from the next start), Options
+  (Options > General) and Not Now, with "Do not show this message again",
+  which clears "When drawing is slow and hardware acceleration is off" in
+  Options > Global > Warnings (on by default, desktop only). With the
+  option on and the window still on the CPU, the card's driver failed, so
+  no hint shows (`ui::gpu_hint::tests`).
 
 ## Back to the defaults
 

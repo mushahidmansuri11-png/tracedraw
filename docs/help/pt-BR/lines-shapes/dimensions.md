@@ -55,6 +55,21 @@ cada objeto selecionado ganha seu próprio par. As cotas da seleção não são
 medidas, e um objeto sem altura (ou largura) não ganha cota para ela. As
 cotas novas ficam selecionadas e um desfazer tira todas.
 
+## Tamanhos e áreas {#sizes-areas}
+
+**Ferramentas > [[menu.tools.sizes_areas]]** lista os tamanhos dos objetos
+selecionados, a largura por altura da caixa de cada um, com os objetos do
+mesmo tamanho contados juntos (`[3x] 50.00 x 30.00 mm`), quantos objetos e
+tamanhos há, a área total das caixas e a área que os objetos fechados
+cobrem de fato (sem os furos), em metros quadrados (e pés quadrados com
+unidades imperiais). A aba **[[sizes.pages]]** lista o tamanho de cada
+página e a área total das páginas. Os tamanhos ficam na unidade do
+documento, pela escala do desenho para os objetos; as páginas, como
+impressas. **[[sizes.copy]]** põe a lista na área de transferência como
+texto, para um orçamento ou um pedido, e
+**[[menu.object.add_dimensions_each]]** marca em cada objeto selecionado a
+largura e a altura (veja acima).
+
 ## Estilo da cota {#dimension-style}
 
 A barra de propriedades mostra estas configurações com as ferramentas de cota e
@@ -81,8 +96,11 @@ selecionadas e para as próximas que você fizer.
   linha** (2 mm), **texto horizontal** para cotas lineares (desligado),
   **unir linhas nos cantos** (desligado), que faz das linhas de extensão e da
   linha de cota (ou do arco de um ângulo) uma linha só que dobra o canto em
-  vez de passar dele, e um **raio do canto** (0 a 100 mm) que arredonda esses
-  cantos. O menu fica aberto enquanto você digita nele.
+  vez de passar dele, um **raio do canto** (0 a 100 mm) que arredonda esses
+  cantos, um **fundo do texto** (desligado) que põe uma cor atrás do rótulo,
+  e a **distância de Adicionar cotas** (5 mm), a que distância
+  [[menu.object > menu.object.insert > menu.object.add_dimensions]] põe as
+  linhas dos objetos. O menu fica aberto enquanto você digita nele.
 
 O rótulo sempre se lê da esquerda para a direita e fica em pé. Clique duas
 vezes nele com a ferramenta [[tool.pick]] para editá-lo no lugar: um texto que

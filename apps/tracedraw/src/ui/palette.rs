@@ -48,8 +48,8 @@ pub fn row_h(app: &App) -> f32 {
 }
 
 /// What a strip follows: the default palette's settings for the default
-/// palette (and the document palette row under it), a palette bar's own
-/// for a further one.
+/// palette (and the document palette row under it, but for its own
+/// swatch size), a palette bar's own for a further one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StripPrefs {
     pub dock: crate::ui::bars::Dock,
@@ -69,10 +69,11 @@ pub fn strip_prefs(app: &App, which: Row) -> StripPrefs {
     };
     match which {
         Row::Main => main,
-        // A row under the drawing, one line, the default palette's size.
+        // A row under the drawing, one line, of its own swatch size.
         Row::Document => StripPrefs {
             dock: crate::ui::bars::Dock::Bottom,
             rows: 1,
+            swatch: p.document_swatch(),
             ..main
         },
         Row::Extra(k) => match app.settings.palette_bars.get(k) {
@@ -91,6 +92,64 @@ pub fn strip_prefs(app: &App, which: Row) -> StripPrefs {
 pub fn swatch_side_of(app: &App, which: Row) -> f32 {
     let s = strip_prefs(app, which).swatch;
     f32::from(s.clamp(crate::settings::SWATCH_MIN, crate::settings::SWATCH_MAX))
+}
+
+/// The height of a line of the list of colour names (#3512).
+const NAME_LINE: f32 = 18.0;
+
+/// The palette opened out as a list (#3512): each colour's swatch and
+/// its name (its values when it has none), scrolling; a click fills, a
+/// right click sets the outline. The colour picked and whether it is for
+/// the outline.
+fn name_list(
+    ui: &mut Ui,
+    id: egui::Id,
+    colors: &[(String, Color)],
+    size: egui::Vec2,
+) -> Option<(Color, bool)> {
+    let mut picked = None;
+    ui.set_width(size.x);
+    egui::ScrollArea::vertical()
+        .id_salt(id.with("names"))
+        .max_height(size.y)
+        .auto_shrink([false, true])
+        .show_rows(ui, NAME_LINE, colors.len(), |ui, range| {
+            for i in range {
+                let (name, c) = &colors[i];
+                let (line, resp) =
+                    ui.allocate_exact_size(vec2(size.x - 12.0, NAME_LINE), Sense::click());
+                let painter = ui.painter();
+                if resp.hovered() {
+                    painter.rect_filled(line, 2.0, Tokens::tool_hover());
+                }
+                let cell = Rect::from_min_size(
+                    line.min + vec2(2.0, 2.0),
+                    vec2(NAME_LINE - 4.0, NAME_LINE - 4.0),
+                );
+                painter.rect_filled(cell, 0.0, crate::canvas::to_color32(*c));
+                painter.rect_stroke(cell, 0.0, Stroke::new(1.0, FRAME), egui::StrokeKind::Outside);
+                let label = if name.trim().is_empty() {
+                    color_values(*c)
+                } else {
+                    name.clone()
+                };
+                painter.with_clip_rect(line).text(
+                    pos2(cell.right() + 6.0, line.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(12.0),
+                    Tokens::text(),
+                );
+                let resp = resp.rich_tip(swatch_tip(name, *c));
+                if resp.clicked() {
+                    picked = Some((*c, false));
+                }
+                if resp.secondary_clicked() {
+                    picked = Some((*c, true));
+                }
+            }
+        });
+    picked
 }
 
 /// From one swatch of `which` to the next.
@@ -349,6 +408,20 @@ fn colors_of(app: &App, which: Row) -> Vec<(String, Color)> {
     }
 }
 
+/// The value the palette itself holds at `i` when an RGB drawing shows
+/// its bar `which` in RGB; `None` otherwise (#4128).
+fn palette_value(app: &App, which: Row, i: usize) -> Option<Color> {
+    if !rgb_drawing(app) || which == Row::Document || shows_document(app, which) {
+        return None;
+    }
+    let own = match which {
+        Row::Main => &app.palette,
+        Row::Extra(k) => &app.extra_palettes.get(k)?.colors,
+        Row::Document => return None,
+    };
+    own.get(i).map(|(_, c)| *c)
+}
+
 /// `palette` as an RGB drawing shows it: the default palette's colours
 /// take the RGB default palette's values, defined directly, found by name
 /// and colour so a palette edited in the Palette Editor keeps them (#620);
@@ -409,12 +482,84 @@ pub fn name_of(app: &App, c: Color) -> String {
             }
         }
     }
+    // A name given to it in the document palette (#2187).
+    if let Some(n) = app
+        .has_document()
+        .then(|| app.doc().palette_name_of(c))
+        .flatten()
+    {
+        return n.to_string();
+    }
+    palette_name_of(app, c)
+}
+
+/// The name a palette (the default one, then the others) gives colour
+/// `c`, or an empty one.
+pub fn palette_name_of(app: &App, c: Color) -> String {
     app.palette
         .iter()
         .chain(app.palettes.iter().flat_map(|p| p.colors.iter()))
         .find(|(_, pc)| *pc == c)
         .map(|(n, _)| n.clone())
         .unwrap_or_default()
+}
+
+/// The mark of a spot colour's swatch: a small dot in its lower right
+/// corner, white on a dark colour and black on a light one, so a spot
+/// ink stands out from the process colours beside it (#2321).
+pub fn spot_mark(painter: &egui::Painter, cell: Rect, c: tracedraw_core::Color) {
+    let side = cell.width().min(cell.height());
+    if side < 6.0 {
+        return;
+    }
+    let r = (side * 0.14).clamp(1.5, 3.0);
+    let at = cell.right_bottom() - vec2(r + 2.0, r + 2.0);
+    let (dot, ring) = mark_colors(c);
+    painter.circle(at, r, dot, Stroke::new(0.5, ring));
+}
+
+/// The colours of a mark on a swatch of `c`: the mark itself and its thin
+/// edge, black on a light colour and white on a dark one.
+fn mark_colors(c: tracedraw_core::Color) -> (Color32, Color32) {
+    let [red, green, blue] = c.to_rgb8();
+    let light = 0.299 * red as f32 + 0.587 * green as f32 + 0.114 * blue as f32 > 140.0;
+    if light {
+        (Color32::BLACK, Color32::WHITE)
+    } else {
+        (Color32::WHITE, Color32::BLACK)
+    }
+}
+
+/// The mark of an overprinting fill or outline on a swatch: a small ring
+/// in its lower left corner (the spot colour's dot sits in the lower
+/// right), so a colour that prints over the inks beneath it is told from
+/// one that knocks them out (#2455).
+pub fn overprint_mark(painter: &egui::Painter, cell: Rect, c: tracedraw_core::Color) {
+    let side = cell.width().min(cell.height());
+    if side < 6.0 {
+        return;
+    }
+    let r = (side * 0.14).clamp(1.5, 3.0);
+    let at = cell.left_bottom() + vec2(r + 2.0, -(r + 2.0));
+    let (ring, edge) = mark_colors(c);
+    painter.circle_stroke(at, r + 0.5, Stroke::new(0.5, edge));
+    painter.circle_stroke(at, r, Stroke::new(1.0, ring));
+}
+
+/// The marks a fill or outline swatch of `c` carries: the spot colour's
+/// dot, and the ring when the colour overprints.
+pub fn swatch_marks(
+    painter: &egui::Painter,
+    cell: Rect,
+    c: tracedraw_core::Color,
+    overprint: bool,
+) {
+    if matches!(c, tracedraw_core::Color::Spot { .. }) {
+        spot_mark(painter, cell, c);
+    }
+    if overprint {
+        overprint_mark(painter, cell, c);
+    }
 }
 
 /// Tooltip of a swatch: the colour's name, then its values.
@@ -645,22 +790,46 @@ fn row(app: &mut App, ui: &mut Ui, which: Row, vertical: bool) {
         Stroke::NONE,
     ));
     let menu_resp = menu_resp.rich_tip(tr("palette.menu_tip"));
-    egui::Popup::menu(&menu_resp)
-        .id(egui::Id::new(("palette_menu_popup", which.key())))
-        .style(crate::ui::menus::menu_popup_style)
-        .show(|ui| crate::ui::menus::body(ui, |ui| menu(app, ui, which)));
+    crate::ui::context_menus::filter_popup_with(
+        egui::Popup::menu(&menu_resp)
+            .id(egui::Id::new(("palette_menu_popup", which.key())))
+            .style(crate::ui::menus::menu_popup_style),
+        &app.settings.context_menus,
+        menu_location(app, which),
+        &menu_dynamic_items(app, which, menu_location(app, which)),
+    )
+    .show(|ui| {
+        let _scope = crate::ui::context_menus::Scope::new(
+            &app.settings.context_menus,
+            menu_location(app, which),
+        );
+        crate::ui::menus::body(ui, |ui| menu(app, ui, which));
+    });
     // A double click on the row outside the swatches edits its palette
     // (#2138).
     if bg.double_clicked() {
         if let Some(i) = palette_index_of(app, which) {
             app.open_palette_editor(i);
+        } else if shows_document(app, which) {
+            app.open_palette_editor(crate::ui::palette_editor::DOCUMENT);
         }
     }
     // A right click on the row outside the swatches opens the same menu.
-    egui::Popup::context_menu(&bg)
-        .id(egui::Id::new(("palette_context_popup", which.key())))
-        .style(crate::ui::menus::menu_popup_style)
-        .show(|ui| crate::ui::menus::body(ui, |ui| menu(app, ui, which)));
+    crate::ui::context_menus::filter_popup_with(
+        egui::Popup::context_menu(&bg)
+            .id(egui::Id::new(("palette_context_popup", which.key())))
+            .style(crate::ui::menus::menu_popup_style),
+        &app.settings.context_menus,
+        menu_location(app, which),
+        &menu_dynamic_items(app, which, menu_location(app, which)),
+    )
+    .show(|ui| {
+        let _scope = crate::ui::context_menus::Scope::new(
+            &app.settings.context_menus,
+            menu_location(app, which),
+        );
+        crate::ui::menus::body(ui, |ui| menu(app, ui, which));
+    });
 
     // The eyedropper: only the document palette takes new colours.
     let drop_rect = ax.rect(34.0, EDGE + 2.0, 18.0, 18.0);
@@ -777,8 +946,8 @@ fn row(app: &mut App, ui: &mut Ui, which: Row, vertical: bool) {
         );
     }
     px.paint(&painter);
-    // Ctrl+wheel over the strip sizes the swatches (every palette row
-    // follows); the plain wheel scrolls it.
+    // Ctrl+wheel over the strip sizes its swatches, no other palette's
+    // (#2900); the plain wheel scrolls it.
     if let Some(steps) = crate::ui::bars::ctrl_wheel_steps(
         ui,
         rect,
@@ -904,6 +1073,9 @@ fn swatch(
         }
         Some((_, c)) => {
             painter.rect_filled(cell, 0.0, crate::canvas::to_color32(*c));
+            if matches!(c, tracedraw_core::Color::Spot { .. }) {
+                spot_mark(painter, cell, *c);
+            }
         }
     }
     let current = shows_document(app, which)
@@ -933,7 +1105,26 @@ fn swatch(
     }
     let resp = match entry {
         None => resp.rich_tip(tr("palette.no_color_tip")),
-        Some((name, c)) => resp.on_hover_ui(|ui| swatch_tip_ui(ui, name, *c)),
+        Some((name, c)) => {
+            let source = color_index.and_then(|i| palette_value(app, which, i));
+            resp.on_hover_ui(|ui| {
+                swatch_tip_ui(ui, name, *c);
+                // A CMYK palette in an RGB drawing applies RGB: the
+                // palette's own values show too, so it is seen as the
+                // palette chosen (#4128).
+                if let Some(p) = source.filter(|p| p != c) {
+                    let size = ui.style().text_styles[&egui::TextStyle::Small].size;
+                    ui.label(
+                        egui::RichText::new(crate::i18n::trf(
+                            "palette.rgb_drawing_source",
+                            &[("v", &color_values(p))],
+                        ))
+                        .size(size)
+                        .color(Tokens::text_dim()),
+                    );
+                }
+            })
+        }
     };
 
     // Dragging the colour: inside an object it fills it, on its outline
@@ -1020,6 +1211,7 @@ fn swatch(
             app.doc_palette_current = color_index;
         }
         match entry {
+            None if app.pixel_edit.is_some() => {}
             None => app.apply_fill(Fill::None),
             Some((_, c)) => {
                 if ui.input(|i| i.modifiers.ctrl) {
@@ -1030,6 +1222,23 @@ fn swatch(
             }
         }
     }
+    // A double click on a colour edits it in the Palette Editor: its
+    // name, value and whether it is a spot ink (#2580). The first click
+    // has applied it, as in the reference program.
+    if resp.double_clicked() && !touch_outline {
+        if let Some(ci) = color_index.filter(|_| entry.is_some()) {
+            if shows_document(app, which) {
+                app.open_palette_editor_at(crate::ui::palette_editor::DOCUMENT, ci);
+            } else if let Some(i) = palette_index_of(app, which) {
+                app.open_palette_editor_at(i, ci);
+            }
+        }
+    }
+    let scene = if shows_document(app, which) {
+        "palette_document_swatch"
+    } else {
+        "palette_swatch"
+    };
     let menu_id = egui::Id::new(("palette_swatch_menu", which.key(), index));
     if app.settings.palette.right_click_outline {
         // A right click sets the outline; held for a second it opens the
@@ -1059,19 +1268,60 @@ fn swatch(
             && !hold_open
             && !app.transforming()
         {
-            app.apply_outline_color(entry.map(|(_, c)| *c));
+            right_click_outline(app, ui, entry);
         }
-        egui::Popup::menu(&resp)
-            .id(menu_id)
-            .open_memory(hold_open.then_some(egui::SetOpenCommand::Bool(true)))
-            .at_pointer_fixed()
-            .style(crate::ui::menus::menu_popup_style)
-            .show(|ui| crate::ui::menus::body(ui, |ui| swatch_menu(app, ui, which, color_index)));
+        crate::ui::context_menus::filter_popup_with(
+            egui::Popup::menu(&resp)
+                .id(menu_id)
+                .open_memory(hold_open.then_some(egui::SetOpenCommand::Bool(true)))
+                .at_pointer_fixed()
+                .style(crate::ui::menus::menu_popup_style),
+            &app.settings.context_menus,
+            scene,
+            &menu_dynamic_items(app, which, scene),
+        )
+        .show(|ui| {
+            let _scope = crate::ui::context_menus::Scope::new(&app.settings.context_menus, scene);
+            crate::ui::menus::body(ui, |ui| swatch_menu(app, ui, which, color_index));
+        });
     } else {
-        egui::Popup::context_menu(&resp)
-            .id(menu_id)
-            .style(crate::ui::menus::menu_popup_style)
-            .show(|ui| crate::ui::menus::body(ui, |ui| swatch_menu(app, ui, which, color_index)));
+        // With the menu on a right click, Ctrl or Alt held sets the
+        // outline instead, without the menu (#2132).
+        let keyed = ui.input(|i| i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command);
+        if keyed && resp.secondary_clicked() && !app.transforming() {
+            right_click_outline(app, ui, entry);
+            return;
+        }
+        crate::ui::context_menus::filter_popup_with(
+            egui::Popup::context_menu(&resp)
+                .id(menu_id)
+                .style(crate::ui::menus::menu_popup_style),
+            &app.settings.context_menus,
+            scene,
+            &menu_dynamic_items(app, which, scene),
+        )
+        .show(|ui| {
+            let _scope = crate::ui::context_menus::Scope::new(&app.settings.context_menus, scene);
+            crate::ui::menus::body(ui, |ui| swatch_menu(app, ui, which, color_index));
+        });
+    }
+}
+
+/// A right click on a swatch that sets the outline: Ctrl held mixes a
+/// tenth of the colour into the outline, as Ctrl+click mixes into the
+/// fill; otherwise the outline takes the colour (#2132).
+fn right_click_outline(app: &mut App, ui: &Ui, entry: Option<&(String, Color)>) {
+    // The image editing mode: the outline colour of the shapes.
+    if let Some(pe) = app.pixel_edit.as_mut() {
+        if let Some((_, c)) = entry {
+            let [r, g, b] = c.to_rgb8();
+            pe.opts.outline_color = [r, g, b, 255];
+        }
+        return;
+    }
+    match entry {
+        Some((_, c)) if ui.input(|i| i.modifiers.ctrl) => app.mix_into_outline(*c),
+        _ => app.apply_outline_color(entry.map(|(_, c)| *c)),
     }
 }
 
@@ -1276,73 +1526,205 @@ fn double_chevron(painter: &egui::Painter, c: Pos2, color: Color32, vertical: bo
     }
 }
 
-/// The palette menu (the arrow button, or a right click on the row).
-pub fn menu(app: &mut App, ui: &mut Ui, which: Row) {
-    menu_of(app, ui, which, false);
+/// The settings location shared by a palette's menu button and right click.
+pub(crate) fn menu_location(app: &App, which: Row) -> &'static str {
+    if shows_document(app, which) {
+        "palette_document"
+    } else {
+        "palette"
+    }
 }
 
-/// The palette menu; under a swatch's own Delete Color (`swatch`), the
-/// document palette's Delete Color of the current colour is left out.
-fn menu_of(app: &mut App, ui: &mut Ui, which: Row, swatch: bool) {
-    use crate::ui::menus::{check, item, sep};
+/// Dynamic rows actually offered by this palette's menu, before it is drawn.
+pub(crate) fn menu_dynamic_items(app: &App, which: Row, scene: &str) -> [(&'static str, bool); 2] {
+    let strip = which != Row::Document;
+    [
+        (
+            "palette.size",
+            strip && crate::settings::swatch_step_of(strip_prefs(app, which).swatch).is_none(),
+        ),
+        (
+            "palette.position",
+            strip
+                && which != Row::Main
+                && app
+                    .settings
+                    .context_menus
+                    .is_visible(scene, "palette.among_toolbars"),
+        ),
+    ]
+}
+
+/// The palette menu (the arrow button, or a right click on the row).
+pub fn menu(app: &mut App, ui: &mut Ui, which: Row) {
+    menu_of(app, ui, which, None);
+}
+
+/// Draw one sibling sequence, including the swatch action when applicable.
+/// The default order stays unchanged; customization can move rows across groups.
+fn menu_of(app: &mut App, ui: &mut Ui, which: Row, color_index: Option<usize>) {
+    use crate::ui::menus::{check, item, item_tip, sep};
     ui.set_min_width(220.0);
     let document = shows_document(app, which);
-    if which == Row::Main || !document {
-        if which == Row::Main && item(ui, "menu.window.palette_open", "", true) {
-            app.open_palette_file();
-        }
-        // Edit Palette...: the Palette Editor on this bar's palette
-        // (#2138).
-        if let Some(i) = palette_index_of(app, which) {
-            if item(ui, "palette.edit", "", true) {
-                app.open_palette_editor(i);
+    let swatch = color_index.is_some();
+    let keys = [
+        if swatch { "palette.delete_color" } else { "" },
+        "menu.window.palette_open",
+        "palette.edit",
+        "menu.window.palette_manager",
+        "palette.auto_update",
+        "palette.add_from_selection",
+        "palette.add_from_document",
+        if document {
+            "palette.add_from_bitmap"
+        } else {
+            ""
+        },
+        if !swatch && document {
+            "palette.delete_color"
+        } else {
+            ""
+        },
+        "palette.palette",
+        "palette.show_document",
+        "palette.show_names",
+        "palette.size",
+        "palette.rows",
+        "palette.position",
+        "palette.open_bar",
+        "palette.new",
+        "palette.fit_selection",
+        "palette.add_selection_to_palette",
+        if !document {
+            "palette.add_from_bitmap"
+        } else {
+            ""
+        },
+        "palette.rename",
+        "palette.close",
+    ];
+    for &key in crate::ui::context_menu_filter::ordered_keys(&keys).iter() {
+        match key {
+            "palette.delete_color" => {
+                if let Some(ci) = color_index {
+                    if document {
+                        let doc = app.has_document() && ci < app.doc().palette.len();
+                        if item(ui, key, "", doc) {
+                            delete_document_color(app, ci);
+                        }
+                        sep(ui);
+                    } else if let Some(i) = palette_index_of(app, which) {
+                        let takes = app.palette_takes_colors(i);
+                        let why = if app.palettes.get(i).is_some_and(|p| p.builtin) {
+                            tr("dialog.builtin_palette_hint")
+                        } else {
+                            tr("dialog.locked_palette_hint")
+                        };
+                        if item_tip(ui, key, "", takes, Some(&why)) {
+                            app.delete_palette_color(i, ci);
+                        }
+                        sep(ui);
+                    }
+                } else if document {
+                    document_item(app, ui, key);
+                }
             }
+            "menu.window.palette_open" => {
+                if which == Row::Main && item(ui, key, "", true) {
+                    app.open_palette_file();
+                }
+            }
+            "palette.edit" => {
+                if document {
+                    if item(ui, key, "", app.has_document()) {
+                        app.open_palette_editor(crate::ui::palette_editor::DOCUMENT);
+                    }
+                } else if let Some(i) = palette_index_of(app, which) {
+                    if item(ui, key, "", true) {
+                        app.open_palette_editor(i);
+                    }
+                }
+            }
+            "menu.window.palette_manager" => {
+                if !document {
+                    if item(ui, key, "", true) {
+                        app.show_dockers = true;
+                        app.docker_tab = crate::app::DockerTab::Palettes;
+                    }
+                    sep(ui);
+                }
+            }
+            "palette.auto_update"
+            | "palette.add_from_selection"
+            | "palette.add_from_document"
+            | "palette.palette" => {
+                if document {
+                    document_item(app, ui, key);
+                }
+            }
+            "palette.show_document" => {
+                if which == Row::Main && check(ui, key, "", app.settings.palette.show_document) {
+                    app.settings.palette.show_document = !app.settings.palette.show_document;
+                    app.settings.save();
+                }
+            }
+            "palette.show_names" => {
+                if check(ui, key, "", app.settings.palette.show_names) {
+                    app.settings.palette.show_names = !app.settings.palette.show_names;
+                    app.settings.save();
+                }
+            }
+            "palette.size" | "palette.rows" | "palette.position" => {
+                if which != Row::Document {
+                    crate::ui::palette_bars::strip_item(app, ui, which, key);
+                }
+            }
+            "palette.open_bar" => crate::ui::palette_bars::open_bar_items(app, ui),
+            "palette.new" => {
+                if item(ui, key, "", true) {
+                    crate::ui::palette_bars::start_new_palette(app);
+                }
+            }
+            "palette.fit_selection" => {
+                if let Some(i) = palette_index_of(app, which) {
+                    let selection = app.has_document() && !app.selection.is_empty();
+                    if item(ui, key, "", selection) {
+                        app.fit_selection_to_palette(i);
+                    }
+                }
+            }
+            "palette.add_selection_to_palette" => {
+                if let Some(i) = user_palette_of(app, which) {
+                    let sel = app.has_document() && !app.selection.is_empty();
+                    if item(ui, key, "", sel) {
+                        app.add_selection_colors_to_palette(i);
+                    }
+                }
+            }
+            "palette.add_from_bitmap" => {
+                if document {
+                    bitmap_colors_items(app, ui, None);
+                } else if let Some(i) = user_palette_of(app, which) {
+                    bitmap_colors_items(app, ui, Some(i));
+                }
+            }
+            "palette.rename" => {
+                if matches!(which, Row::Extra(_)) {
+                    sep(ui);
+                }
+                if which != Row::Document && item(ui, key, "", true) {
+                    crate::ui::palette_bars::start_rename(app, which);
+                }
+            }
+            "palette.close" => {
+                if let Row::Extra(k) = which {
+                    if item(ui, key, "", k < app.settings.palette_bars.len()) {
+                        crate::ui::palette_bars::close_bar(app, k);
+                    }
+                }
+            }
+            _ => {}
         }
-        if item(ui, "menu.window.palette_manager", "", true) {
-            app.show_dockers = true;
-            app.docker_tab = crate::app::DockerTab::Palettes;
-        }
-        sep(ui);
-    }
-    if document {
-        document_items(app, ui, swatch);
-        sep(ui);
-    }
-    if which == Row::Main
-        && check(
-            ui,
-            "palette.show_document",
-            "",
-            app.settings.palette.show_document,
-        )
-    {
-        app.settings.palette.show_document = !app.settings.palette.show_document;
-        app.settings.save();
-    }
-    if which != Row::Document {
-        crate::ui::palette_bars::strip_items(app, ui, which);
-    }
-    crate::ui::palette_bars::open_bar_items(app, ui);
-    if item(ui, "palette.new", "", true) {
-        crate::ui::palette_bars::start_new_palette(app);
-    }
-    if let Some(i) = user_palette_of(app, which) {
-        let sel = app.has_document() && !app.selection.is_empty();
-        if item(ui, "palette.add_selection_to_palette", "", sel) {
-            app.add_selection_colors_to_palette(i);
-        }
-        bitmap_colors_items(app, ui, Some(i));
-    }
-    if let Row::Extra(k) = which {
-        sep(ui);
-        if item(ui, "palette.rename", "", true) {
-            crate::ui::palette_bars::start_rename(app, which);
-        }
-        if item(ui, "palette.close", "", k < app.settings.palette_bars.len()) {
-            crate::ui::palette_bars::close_bar(app, k);
-        }
-    } else if which == Row::Main && item(ui, "palette.rename", "", true) {
-        crate::ui::palette_bars::start_rename(app, which);
     }
 }
 
@@ -1350,28 +1732,152 @@ fn menu_of(app: &mut App, ui: &mut Ui, which: Row, swatch: bool) {
 /// palette's menu. A built-in or locked palette shows Delete Color
 /// greyed, its tooltip saying why.
 pub fn swatch_menu(app: &mut App, ui: &mut Ui, which: Row, color_index: Option<usize>) {
-    use crate::ui::menus::{item, item_tip, sep};
-    if let Some(ci) = color_index {
-        if shows_document(app, which) {
-            let doc = app.has_document() && ci < app.doc().palette.len();
-            if item(ui, "palette.delete_color", "", doc) {
-                delete_document_color(app, ci);
-            }
-            sep(ui);
-        } else if let Some(i) = palette_index_of(app, which) {
-            let takes = app.palette_takes_colors(i);
-            let why = if app.palettes.get(i).is_some_and(|p| p.builtin) {
-                tr("dialog.builtin_palette_hint")
-            } else {
-                tr("dialog.locked_palette_hint")
-            };
-            if item_tip(ui, "palette.delete_color", "", takes, Some(&why)) {
-                app.delete_palette_color(i, ci);
-            }
-            sep(ui);
+    menu_of(app, ui, which, color_index);
+}
+
+#[cfg(test)]
+mod context_menu_order_tests {
+    use super::*;
+
+    #[test]
+    fn context_menu_palette_editor_defaults_match_each_real_menu() {
+        for (scene, which, swatch) in [
+            ("palette", Row::Extra(0), false),
+            ("palette_swatch", Row::Extra(0), true),
+            ("palette_document", Row::Document, false),
+            ("palette_document_swatch", Row::Document, true),
+        ] {
+            let mut app = App::headless();
+            app.palettes.push(crate::palette::Palette {
+                name: "Test palette".to_string(),
+                key: "",
+                colors: Vec::new(),
+                builtin: false,
+                path: Some(std::path::PathBuf::from("test.tdpal")),
+            });
+            app.open_palette_bar("test.tdpal");
+            let ctx = crate::theme::ui_context();
+            crate::ui::menus::ROWS.with(|rows| rows.borrow_mut().clear());
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let _scope =
+                    crate::ui::context_menus::Scope::new(&app.settings.context_menus, scene);
+                menu_of(&mut app, ui, which, swatch.then_some(0));
+            });
+            output.textures_delta.clear();
+            let actual = crate::ui::menus::ROWS.with(|rows| {
+                rows.borrow()
+                    .iter()
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>()
+            });
+            let expected: Vec<_> = crate::ui::context_menu_branches::siblings(scene, &[])
+                .into_iter()
+                .filter(|key| actual.iter().any(|k| k == key))
+                .collect();
+            assert_eq!(actual, expected, "{scene}");
         }
     }
-    menu_of(app, ui, which, color_index.is_some());
+
+    fn frame(
+        app: &mut App,
+        ctx: &egui::Context,
+        scene: &str,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, Rect)> {
+        crate::ui::menus::ROWS.with(|rows| rows.borrow_mut().clear());
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let _scope =
+                    crate::ui::context_menus::Scope::new(&app.settings.context_menus, scene);
+                crate::ui::menus::body(ui, |ui| {
+                    if scene == "palette_swatch" {
+                        swatch_menu(app, ui, Row::Main, Some(0));
+                    } else {
+                        menu(app, ui, Row::Main);
+                    }
+                });
+            },
+        );
+        output.textures_delta.clear();
+        crate::ui::menus::ROWS.with(|rows| rows.borrow().clone())
+    }
+
+    #[test]
+    fn context_menu_palette_root_order_moves_real_rows_and_click_targets() {
+        for scene in ["palette", "palette_swatch"] {
+            let mut app = App::headless();
+            let ctx = crate::theme::ui_context();
+            app.settings.context_menus.set_order(
+                scene,
+                "",
+                &["palette.new", "palette.delete_color", "palette.edit"],
+            );
+            frame(&mut app, &ctx, scene, Vec::new());
+            let rows = frame(&mut app, &ctx, scene, Vec::new());
+            assert_eq!(rows.first().map(|row| row.0.as_str()), Some("palette.new"));
+            if scene == "palette_swatch" {
+                assert_eq!(
+                    rows.get(1).map(|row| row.0.as_str()),
+                    Some("palette.delete_color")
+                );
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| row.0 == "palette.delete_color")
+                        .count(),
+                    1
+                );
+            }
+            let at = rows.first().expect("new palette row").1.center();
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    &ctx,
+                    scene,
+                    vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert!(
+                app.palette_new.is_some(),
+                "the moved row still runs its own action"
+            );
+        }
+    }
+
+    #[test]
+    fn context_menu_document_submenu_uses_its_own_order() {
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        app.settings.context_menus.set_order(
+            "palette_document",
+            "palette.palette",
+            &["palette.rename", "palette.reset"],
+        );
+        crate::ui::menus::replay::start(0);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let _scope = crate::ui::context_menus::Scope::new(
+                &app.settings.context_menus,
+                "palette_document",
+            );
+            document_item(&mut app, ui, "palette.palette");
+        });
+        output.textures_delta.clear();
+        let (hit, _) = crate::ui::menus::replay::finish();
+        assert_eq!(hit.as_deref(), Some("palette.rename"));
+        assert!(app.palette_rename.is_some());
+    }
 }
 
 /// Colour `i` leaves the document palette (one undo step).
@@ -1394,67 +1900,76 @@ pub const BITMAP_COLOR_COUNTS: [u32; 4] = [8, 16, 32, 64];
 /// selected picture join the user's palette `palette`, or the document
 /// palette when None; greyed without a picture selected.
 fn bitmap_colors_items(app: &mut App, ui: &mut Ui, palette: Option<usize>) {
-    use crate::ui::menus::{item_label, sub_if};
+    use crate::ui::menus::{item_label_keyed, sub_if};
     let picture = app.has_document() && app.selected_bitmap().is_some();
     sub_if(ui, "palette.add_from_bitmap", picture, |ui| {
         for n in BITMAP_COLOR_COUNTS {
             let label = crate::i18n::trf("palette.count", &[("n", &n.to_string())]);
-            if item_label(ui, &label, "", picture) {
+            if item_label_keyed(ui, "palette.add_from_bitmap", &label, "", picture) {
                 app.add_bitmap_colors_to_palette(palette, n);
             }
         }
     });
 }
 
-/// The document palette's own items.
-fn document_items(app: &mut App, ui: &mut Ui, swatch: bool) {
+/// Draw one document action within the surrounding menu's ordered sequence.
+fn document_item(app: &mut App, ui: &mut Ui, key: &str) {
     use crate::ui::menus::{check, item, sep, sub};
     let doc = app.has_document();
-    if check(
-        ui,
-        "palette.auto_update",
-        "",
-        app.settings.palette.auto_update_document,
-    ) {
-        app.settings.palette.auto_update_document = !app.settings.palette.auto_update_document;
-        app.settings.save();
-    }
-    sep(ui);
-    if item(
-        ui,
-        "palette.add_from_selection",
-        "",
-        doc && !app.selection.is_empty(),
-    ) {
-        app.palette_from_selection();
-    }
-    if item(ui, "palette.add_from_document", "", doc) {
-        app.add_document_colors_to_palette();
-    }
-    bitmap_colors_items(app, ui, None);
-    let current = if doc {
-        app.doc_palette_current
-            .filter(|i| *i < app.doc().palette.len())
-    } else {
-        None
-    };
-    if !swatch && item(ui, "palette.delete_color", "", doc && current.is_some()) {
-        if let Some(i) = current {
-            delete_document_color(app, i);
-            app.doc_palette_current = None;
+    match key {
+        "palette.auto_update" => {
+            if check(ui, key, "", app.settings.palette.auto_update_document) {
+                app.settings.palette.auto_update_document =
+                    !app.settings.palette.auto_update_document;
+                app.settings.save();
+            }
+            sep(ui);
         }
+        "palette.add_from_selection" => {
+            if item(ui, key, "", doc && !app.selection.is_empty()) {
+                app.palette_from_selection();
+            }
+        }
+        "palette.add_from_document" => {
+            if item(ui, key, "", doc) {
+                app.add_document_colors_to_palette();
+            }
+        }
+        "palette.delete_color" => {
+            let current = if doc {
+                app.doc_palette_current
+                    .filter(|i| *i < app.doc().palette.len())
+            } else {
+                None
+            };
+            if item(ui, key, "", doc && current.is_some()) {
+                if let Some(i) = current {
+                    delete_document_color(app, i);
+                    app.doc_palette_current = None;
+                }
+            }
+        }
+        "palette.palette" => {
+            sep(ui);
+            sub(ui, "palette.palette", |ui| {
+                crate::ui::context_menu_filter::ordered_menu! { ui;
+                    "palette.reset" => {
+                        // Ask before removing colours the drawing does not use.
+                        if item(ui, "palette.reset", "", doc) {
+                            app.dialog = crate::ui::dialogs::Dialog::ConfirmResetPalette;
+                        }
+                    },
+                    "palette.rename" => {
+                        if item(ui, "palette.rename", "", true) {
+                            crate::ui::palette_bars::start_rename(app, Row::Document);
+                        }
+                    }
+                }
+            });
+            sep(ui);
+        }
+        _ => {}
     }
-    sep(ui);
-    sub(ui, "palette.palette", |ui| {
-        // Reset Palette takes every colour the drawing does not use out:
-        // asked first, apart from deleting a colour (#2138).
-        if item(ui, "palette.reset", "", doc) {
-            app.dialog = crate::ui::dialogs::Dialog::ConfirmResetPalette;
-        }
-        if item(ui, "palette.rename", "", true) {
-            crate::ui::palette_bars::start_rename(app, Row::Document);
-        }
-    });
 }
 
 /// Pop-ups drawn over the window: a colour's shades and the expanded
@@ -1538,11 +2053,18 @@ pub fn popups(app: &mut App, ctx: &egui::Context) {
         let vertical = ctx
             .data(|d| d.get_temp::<bool>(egui::Id::new(("palette_strip_vertical", which.key()))))
             .unwrap_or(false);
+        let names = app.settings.palette.show_names;
+        // A list of names: one line a colour, scrolling past 20 lines.
+        let list = vec2(240.0, (colors.len().max(1) as f32 * NAME_LINE).min(20.0 * NAME_LINE) + 8.0);
         let (cols, size, pos) = if vertical {
             // Beside a column: towards the middle of the window.
             let cols = 12usize;
             let rows = colors.len().div_ceil(cols).max(1);
-            let size = vec2(cols as f32 * st + 1.0, rows as f32 * st + 1.0);
+            let size = if names {
+                list
+            } else {
+                vec2(cols as f32 * st + 1.0, rows as f32 * st + 1.0)
+            };
             let x = if strip.x > screen.center().x {
                 strip.x - size.x - 24.0
             } else {
@@ -1556,7 +2078,11 @@ pub fn popups(app: &mut App, ctx: &egui::Context) {
         } else {
             let cols = (((screen.right() - strip.x - 24.0) / st).floor() as usize).clamp(1, 33);
             let rows = colors.len().div_ceil(cols).max(1);
-            let size = vec2(cols as f32 * st + 1.0, rows as f32 * st + 1.0);
+            let size = if names {
+                list
+            } else {
+                vec2(cols as f32 * st + 1.0, rows as f32 * st + 1.0)
+            };
             // Above the row, or below it when it is docked at the top.
             let above = strip.y - size.y - 16.0;
             let y = if above < screen.top() {
@@ -1572,6 +2098,10 @@ pub fn popups(app: &mut App, ctx: &egui::Context) {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    if names {
+                        picked = name_list(ui, id, &colors, size);
+                        return;
+                    }
                     let (r, _) = ui.allocate_exact_size(size, Sense::hover());
                     let painter = ui.painter();
                     painter.rect_filled(r, 0.0, FRAME);
@@ -1732,6 +2262,73 @@ pub fn mix(a: Color, b: Color, share: f32) -> Color {
 mod tests {
     use super::*;
 
+    /// How many circles `paint` draws: each mark of a swatch is made of them.
+    fn circles_painted(paint: impl Fn(&egui::Painter)) -> usize {
+        let ctx = crate::theme::ui_context();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| paint(ui.painter()),
+        );
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Circle(_)))
+            .count()
+    }
+
+    /// A spot colour's swatch carries its dot and an overprinting one its
+    /// ring; a process colour carries neither unless it overprints, and a
+    /// swatch too small to hold a mark carries none (#2455).
+    #[test]
+    fn swatches_carry_the_spot_and_overprint_marks() {
+        let cell = Rect::from_min_size(pos2(10.0, 10.0), vec2(24.0, 24.0));
+        let spot = crate::palette::spot_color("Gold 871", Color::cmyk_pct(0.0, 20.0, 80.0, 10.0));
+        let plain = Color::cmyk_pct(0.0, 100.0, 100.0, 0.0);
+        let marks = |c, over| circles_painted(|p| swatch_marks(p, cell, c, over));
+        assert_eq!(marks(plain, false), 0);
+        assert_eq!(marks(spot, false), 1, "the dot");
+        assert_eq!(marks(plain, true), 2, "the ring");
+        assert_eq!(marks(spot, true), 3, "the dot and the ring");
+        let tiny = Rect::from_min_size(pos2(10.0, 10.0), vec2(4.0, 4.0));
+        assert_eq!(circles_painted(|p| swatch_marks(p, tiny, spot, true)), 0);
+    }
+
+    /// The ring sits in the lower left corner and the dot in the lower
+    /// right, so the two never cover each other; both stay in the swatch.
+    #[test]
+    fn the_overprint_ring_and_the_spot_dot_keep_apart() {
+        let cell = Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 24.0));
+        let spot = crate::palette::spot_color("Gold 871", Color::BLACK);
+        let ctx = crate::theme::ui_context();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| swatch_marks(ui.painter(), cell, spot, true),
+        );
+        out.textures_delta.clear();
+        let circles: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        let dot = circles.first().expect("dot");
+        let ring = circles.last().expect("ring");
+        assert!(dot.center.x > cell.center().x, "{dot:?}");
+        assert!(ring.center.x < cell.center().x, "{ring:?}");
+        for c in [dot, ring] {
+            assert!(cell.contains(c.center), "{c:?}");
+            assert!(c.center.y > cell.center().y, "{c:?}");
+        }
+    }
+
     /// A drawing with a picture of four colours (red, green, blue and
     /// white quarters), selected when `select`.
     fn app_with_picture(select: bool) -> App {
@@ -1762,13 +2359,13 @@ mod tests {
             replay::start(target);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| menu(&mut probe, ui, which));
             out.textures_delta.clear();
-            let (hit, seen) = replay::finish();
-            if hit.as_deref() == Some(label) {
+            let (hit, shown_label, seen) = replay::finish_labelled();
+            if hit.as_deref() == Some(label) || shown_label.as_deref() == Some(label) {
                 replay::start(target);
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| menu(app, ui, which));
                 out.textures_delta.clear();
-                replay::finish();
-                return true;
+                let fired = replay::finish_labelled();
+                return fired.0 == hit && fired.1 == shown_label;
             }
             if target >= seen {
                 break;
@@ -1976,7 +2573,11 @@ mod tests {
     #[test]
     fn the_default_palette_has_greys_process_colours_and_tints() {
         let app = App::headless();
-        assert_eq!(app.palette.len(), 94);
+        assert_eq!(app.palette.len(), 95);
+        assert_eq!(
+            app.palette.last().map(|(n, _)| n.as_str()),
+            Some(crate::palette::REGISTRATION_BLACK)
+        );
         let names: Vec<&str> = app.palette.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(&names[..3], &["Black", "90% Black", "80% Black"]);
         assert_eq!(names[10], "White");
@@ -2065,6 +2666,185 @@ mod tests {
         app.settings.palette.auto_update_document = false;
         app.apply_fill(Fill::Solid(Color::cmyk_pct(0.0, 100.0, 0.0, 0.0)));
         assert_eq!(app.doc().palette, vec![green]);
+    }
+
+    /// A colour applied any other way than from a palette or the colour
+    /// panel joins the document palette too, in the step that applied it:
+    /// the Color Eyedropper, the Object Properties outline and fill
+    /// commands, an outline colour copied over. A colour being dragged in
+    /// a picker joins only when it is let go (#2378).
+    #[test]
+    fn every_colour_applied_joins_the_document_palette() {
+        use tracedraw_core::{geometry::Point, geometry::Rect as R, Command, ShapeKind, Stroke};
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: R::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("shape");
+        app.select(vec![id]);
+        assert!(app.doc().palette.is_empty());
+        let steps = app.engine.history_labels().0.len();
+        // The Color Eyedropper's colour put on the object.
+        let picked = Color::rgb8(12, 34, 56);
+        assert!(app.apply_color_at(Point::new(5.0, 5.0), picked, false));
+        assert_eq!(app.doc().palette, vec![picked]);
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1, "one step");
+        app.undo();
+        assert!(app.doc().palette.is_empty(), "undone with the fill");
+        app.redo();
+        // An outline given by a command, as the dockers give it.
+        let pen = Color::rgb8(200, 100, 0);
+        app.run(Command::SetStroke {
+            shapes: vec![id],
+            stroke: Some(Stroke::new(pen, 0.5)),
+        });
+        assert_eq!(app.doc().palette, vec![picked, pen]);
+        // Only the width copied over: no colour joins.
+        let other = Color::rgb8(1, 2, 3);
+        app.run(Command::PatchStroke {
+            shapes: vec![id],
+            stroke: Stroke::new(other, 2.0),
+            fields: vec![tracedraw_core::patch::StrokeField::Width],
+        });
+        assert_eq!(app.doc().palette, vec![picked, pen]);
+        // A drag in a colour picker: only the colour let go on joins.
+        app.apply_fill_live(Fill::Solid(Color::rgb8(0, 255, 0)));
+        app.apply_fill_live(Fill::Solid(Color::rgb8(0, 0, 255)));
+        assert_eq!(app.doc().palette, vec![picked, pen]);
+        app.end_live_fill();
+        assert_eq!(app.doc().palette, vec![picked, pen, Color::rgb8(0, 0, 255)]);
+        // Off in the options: nothing joins.
+        app.settings.palette.auto_update_document = false;
+        app.run(Command::SetFill {
+            shapes: vec![id],
+            fill: Fill::Solid(other),
+        });
+        assert_eq!(app.doc().palette.len(), 3);
+    }
+
+    /// A right click with Ctrl held on a palette colour mixes a tenth of
+    /// it into the outline, as Ctrl+click mixes into the fill; with the
+    /// menu set for a right click, Ctrl or Alt held sets the outline
+    /// without the menu (#2132).
+    #[test]
+    fn ctrl_or_alt_right_click_sets_the_outline_without_the_menu() {
+        use tracedraw_core::{geometry::Rect as R, ShapeKind, Stroke};
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: R::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("shape");
+        let white = Color::rgb8(255, 255, 255);
+        app.run(tracedraw_core::Command::SetStroke {
+            shapes: vec![id],
+            stroke: Some(Stroke::new(white, 0.5)),
+        });
+        app.select(vec![id]);
+        let ctx = crate::theme::ui_context();
+        let clock = std::cell::Cell::new(0.0);
+        let right_click = |app: &mut App, x: f32, modifiers: egui::Modifiers| {
+            clock.set(clock.get() + 1.0);
+            for (i, pressed) in [(0, false), (1, true), (2, false), (3, false)] {
+                let mut events = vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::PointerMoved(egui::pos2(x, 10.0)),
+                ];
+                if i == 1 || i == 2 {
+                    events.push(egui::Event::PointerButton {
+                        pos: egui::pos2(x, 10.0),
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers,
+                    });
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 100.0),
+                    )),
+                    events,
+                    time: Some({
+                        clock.set(clock.get() + 0.05);
+                        clock.get()
+                    }),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| palette_row(app, ui));
+                out.textures_delta.clear();
+            }
+        };
+        let pen = |app: &App| {
+            app.doc()
+                .find_shape(id)
+                .expect("shape")
+                .stroke
+                .as_ref()
+                .map(|s| s.color)
+        };
+        // A swatch whose right click sets the outline to a colour.
+        let (x, swatch) = (0..30)
+            .map(|k| 30.0 + k as f32 * 21.0)
+            .find_map(|x| {
+                right_click(&mut app, x, egui::Modifiers::NONE);
+                let now = pen(&app);
+                if now != Some(white) {
+                    app.undo();
+                }
+                now.filter(|c| *c != white).map(|c| (x, c))
+            })
+            .expect("a coloured swatch");
+        assert_eq!(pen(&app), Some(white));
+        // Ctrl: a tenth of the colour mixes into the outline.
+        right_click(&mut app, x, egui::Modifiers::CTRL);
+        let mixed = pen(&app).expect("an outline");
+        assert_eq!(mixed, mix(white, swatch, 0.1));
+        assert_ne!(mixed, swatch);
+        assert!(!egui::Popup::is_any_open(&ctx), "no menu");
+        app.undo();
+        // The menu on a right click: Alt sets the outline, Ctrl mixes,
+        // and neither opens the menu.
+        app.settings.palette.right_click_outline = false;
+        right_click(&mut app, x, egui::Modifiers::ALT);
+        assert_eq!(pen(&app), Some(swatch));
+        assert!(!egui::Popup::is_any_open(&ctx), "no menu with Alt");
+        app.undo();
+        right_click(&mut app, x, egui::Modifiers::CTRL);
+        assert_eq!(pen(&app), Some(mix(white, swatch, 0.1)));
+        assert!(!egui::Popup::is_any_open(&ctx), "no menu with Ctrl");
+        app.undo();
+        // Without keys the menu opens and the outline stays.
+        right_click(&mut app, x, egui::Modifiers::NONE);
+        assert_eq!(pen(&app), Some(white));
+        assert!(egui::Popup::is_any_open(&ctx), "the menu");
+        // Hiding every operation closes an existing popup and suppresses new ones.
+        let definition = crate::ui::context_menus::CATALOG
+            .iter()
+            .find(|menu| menu.id == "palette_swatch")
+            .expect("swatch menu");
+        for key in definition.items {
+            app.settings
+                .context_menus
+                .set_visible("palette_swatch", key, false);
+        }
+        right_click(&mut app, x, egui::Modifiers::NONE);
+        assert!(!egui::Popup::is_any_open(&ctx), "no empty swatch menu");
+        assert_eq!(pen(&app), Some(white));
+        // Direct outline gestures retain their behavior with the popup hidden.
+        app.settings.palette.right_click_outline = true;
+        right_click(&mut app, x, egui::Modifiers::NONE);
+        assert_eq!(pen(&app), Some(swatch));
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "outline click opens no menu"
+        );
+        app.undo();
+        assert_eq!(pen(&app), Some(white));
     }
 
     /// On the Welcome Screen the palette takes no clicks: a click on a
@@ -2193,6 +2973,40 @@ mod tests {
             area.top() >= thickness(&app, Row::Main),
             "{area:?} over the rows"
         );
+    }
+
+    /// Show Color Names opens the palette out as a scrolling list of
+    /// names, narrow and no taller than 20 lines, clear of the row
+    /// (#3512).
+    #[test]
+    fn show_color_names_opens_the_palette_as_a_list() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.settings.palette.show_names = true;
+        let run = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                palette_row(app, ui);
+                popups(app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        };
+        run(&mut app);
+        app.palette_expanded = Some(Row::Main);
+        run(&mut app);
+        run(&mut app);
+        let area = ctx
+            .memory(|m| m.area_rect(egui::Id::new("palette_expanded")))
+            .expect("the list shown");
+        assert!(area.width() < 300.0, "{area:?}");
+        assert!(area.height() < 20.0 * NAME_LINE + 40.0, "{area:?}");
+        assert!(area.top() >= thickness(&app, Row::Main), "{area:?}");
     }
 
     /// With two rows the default palette is twice as thick and fills line
@@ -2398,6 +3212,13 @@ mod tests {
         assert_eq!(rgb[0].0, "Cyan");
         assert_eq!(rgb[0].1, Color::rgb8(0, 255, 255));
         assert_eq!(rgb[1].1, Color::rgb8(10, 20, 30));
+        // The tooltip names the palette's own CMYK value beside the RGB
+        // one applied (#4128); none for the document palette.
+        assert_eq!(
+            palette_value(&app, Row::Main, 0),
+            Some(Color::cmyk_pct(100.0, 0.0, 0.0, 0.0))
+        );
+        assert_eq!(palette_value(&app, Row::Document, 0), None);
     }
 
     /// The default palette in an RGB drawing holds clean RGB values: black
@@ -2416,8 +3237,11 @@ mod tests {
                 .map(|(_, c)| *c)
                 .expect(name)
         };
-        assert_eq!(rgb.len(), 94);
+        assert_eq!(rgb.len(), 95);
         assert_eq!(of("Black"), Color::rgb8(0, 0, 0));
+        // Registration Black, an ink mix, is plain black on screen
+        // (#3666).
+        assert_eq!(of(crate::palette::REGISTRATION_BLACK), Color::rgb8(0, 0, 0));
         assert_eq!(of("White"), Color::rgb8(255, 255, 255));
         assert_eq!(of("50% Black"), Color::rgb8(128, 128, 128));
         assert_eq!(of("Red"), Color::rgb8(255, 0, 0));
@@ -2489,6 +3313,69 @@ mod tests {
             in_rgb(Color::cmyk_pct(0.0, 0.0, 0.0, 100.0)),
             Color::rgb8(0, 0, 0)
         );
+    }
+
+    /// Ctrl+wheel over a palette sizes that palette's swatches alone: the
+    /// document palette row kept the default palette's size and changed
+    /// with it, both ways (#2900).
+    #[test]
+    fn ctrl_wheel_sizes_only_the_palette_under_the_pointer() {
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let clock = std::cell::Cell::new(0.0);
+        let frame = |app: &mut App, which: Row, events: Vec<egui::Event>| {
+            clock.set(clock.get() + 0.1);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 100.0),
+                )),
+                events,
+                time: Some(clock.get()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| row(app, ui, which, false));
+            out.textures_delta.clear();
+        };
+        let over = egui::pos2(LEAD + 60.0, 12.0);
+        let wheel = |dy: f32| {
+            vec![
+                egui::Event::PointerMoved(over),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+            ]
+        };
+        assert_eq!(swatch_side_of(&app, Row::Document), 20.0);
+        // Over the default palette: it grows, the document row stays.
+        frame(&mut app, Row::Main, vec![egui::Event::PointerMoved(over)]);
+        frame(&mut app, Row::Main, wheel(1.0));
+        assert_eq!(swatch_side_of(&app, Row::Main), 22.0);
+        assert_eq!(swatch_side_of(&app, Row::Document), 20.0);
+        assert_eq!(app.doc_palette_scroll, 0);
+        // Over the document row: it shrinks, the default palette stays.
+        frame(
+            &mut app,
+            Row::Document,
+            vec![egui::Event::PointerMoved(over)],
+        );
+        frame(&mut app, Row::Document, wheel(-1.0));
+        assert_eq!(swatch_side_of(&app, Row::Document), 18.0);
+        assert_eq!(swatch_side_of(&app, Row::Main), 22.0);
+        assert_eq!(app.palette_scroll, 0);
+        // Preferences written before the document row had a size of its
+        // own: it shows the default palette's until either is sized.
+        let mut old = crate::settings::PalettePrefs {
+            swatch_size: 24,
+            document_swatch_size: 0,
+            ..Default::default()
+        };
+        assert_eq!(old.document_swatch(), 24);
+        old.document_swatch_size = 30;
+        assert_eq!(old.document_swatch(), 30);
     }
 
     /// Ctrl+wheel over a palette row sizes its swatches (up larger, down
@@ -2904,5 +3791,94 @@ mod tests {
         );
         assert_eq!(app.palette_scroll, 3);
         assert_eq!(fill(&app), fill0);
+    }
+}
+
+#[cfg(test)]
+mod dynamic_root_menu_tests {
+    use super::*;
+
+    fn keep_only(app: &mut App, scene: &str, visible: &[&str]) {
+        let menu = crate::ui::context_menus::CATALOG
+            .iter()
+            .find(|menu| menu.id == scene)
+            .expect("palette scene");
+        for item in menu.items {
+            app.settings
+                .context_menus
+                .set_visible(scene, item, visible.contains(item));
+        }
+    }
+
+    fn has_items(app: &App, which: Row, scene: &str) -> bool {
+        crate::ui::context_menus::has_visible_items_with(
+            &app.settings.context_menus,
+            scene,
+            &menu_dynamic_items(app, which, scene),
+        )
+    }
+
+    #[test]
+    fn a_custom_size_keeps_the_root_only_when_its_dynamic_row_exists() {
+        let mut app = App::headless();
+        for scene in ["palette", "palette_swatch"] {
+            keep_only(&mut app, scene, &["palette.size"]);
+            app.settings.palette.swatch_size = 20;
+            assert!(
+                !has_items(&app, Row::Main, scene),
+                "named size has no dynamic row"
+            );
+            app.settings.palette.swatch_size = 22;
+            assert!(
+                has_items(&app, Row::Main, scene),
+                "custom size is still shown"
+            );
+            app.settings
+                .context_menus
+                .set_visible(scene, "palette.size", false);
+            assert!(
+                !has_items(&app, Row::Main, scene),
+                "hidden parent hides the custom row"
+            );
+        }
+        keep_only(&mut app, "palette_document", &["palette.size"]);
+        app.settings.palette.document_swatch_size = 22;
+        assert!(!has_items(&app, Row::Document, "palette_document"));
+    }
+
+    #[test]
+    fn among_toolbars_keeps_only_a_palette_bar_root_with_a_visible_parent() {
+        let mut app = App::headless();
+        app.settings
+            .palette_bars
+            .push(crate::settings::PaletteBarPrefs::default());
+        for scene in ["palette", "palette_swatch"] {
+            keep_only(
+                &mut app,
+                scene,
+                &["palette.position", "palette.among_toolbars"],
+            );
+            assert!(
+                !has_items(&app, Row::Main, scene),
+                "main strip has no among-toolbars row"
+            );
+            assert!(
+                has_items(&app, Row::Extra(0), scene),
+                "extra bar offers the row"
+            );
+            app.settings
+                .context_menus
+                .set_visible(scene, "palette.position", false);
+            assert!(
+                !has_items(&app, Row::Extra(0), scene),
+                "hidden parent hides its dynamic choice"
+            );
+        }
+        keep_only(
+            &mut app,
+            "palette_document",
+            &["palette.position", "palette.among_toolbars"],
+        );
+        assert!(!has_items(&app, Row::Document, "palette_document"));
     }
 }

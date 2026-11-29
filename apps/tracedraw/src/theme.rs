@@ -247,6 +247,51 @@ pub fn shadow(s: egui::epaint::Shadow) -> egui::epaint::Shadow {
     }
 }
 
+/// Customization > Appearance > Translucent menus: the opacity of open
+/// menus' bodies, 0 to 255 (255 is solid, the default). Each test thread
+/// keeps its own, as with the theme.
+#[cfg(not(test))]
+static MENU_ALPHA: AtomicU8 = AtomicU8::new(255);
+#[cfg(test)]
+thread_local! {
+    static MENU_ALPHA: AtomicU8 = const { AtomicU8::new(255) };
+}
+
+/// The most see-through a translucent menu may be, so its rows stay
+/// readable over any drawing.
+pub const MENU_OPACITY_MIN: f32 = 0.5;
+
+/// Open menus solid (`None`) or at `opacity` (0.5 to 1).
+pub fn set_menu_opacity(opacity: Option<f32>) {
+    let a = match opacity {
+        Some(o) if o.is_finite() => (o.clamp(MENU_OPACITY_MIN, 1.0) * 255.0).round() as u8,
+        _ => 255,
+    };
+    #[cfg(not(test))]
+    MENU_ALPHA.store(a, Ordering::Relaxed);
+    #[cfg(test)]
+    MENU_ALPHA.with(|m| m.store(a, Ordering::Relaxed));
+}
+
+/// The opacity of open menus' bodies, 0 to 255.
+pub fn menu_alpha() -> u8 {
+    #[cfg(not(test))]
+    let a = MENU_ALPHA.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let a = MENU_ALPHA.with(|m| m.load(Ordering::Relaxed));
+    a
+}
+
+/// `c` at the open menus' opacity (the body and its gutter).
+pub fn menu_fill(c: Color32) -> Color32 {
+    let a = menu_alpha();
+    if a == 255 {
+        c
+    } else {
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+    }
+}
+
 /// The theme in use.
 pub fn theme() -> Theme {
     #[cfg(not(test))]
@@ -301,41 +346,41 @@ struct Palette {
 }
 
 const LIGHT: Palette = Palette {
-    panel: rgb(0xF7F8FA),
-    menu_bar: rgb(0xFFFFFF),
-    panel_dark: rgb(0xEEF0F3),
-    border: rgb(0xE3E6EB),
-    icon_off: rgb(0xC5CAD3),
-    text: rgb(0x1F2430),
-    text_dim: rgb(0x6B7280),
-    page_shadow: rgb(0xC9CDD6),
-    page_border: rgb(0xB8BEC9),
-    ruler_bg: rgb(0xF7F8FA),
-    tool_active: rgb(0xDBE7FF),
-    tool_hover: rgb(0xEEF3FF),
-    icon: rgb(0x2B3140),
-    button: rgb(0xEDEFF3),
-    control_border: rgb(0xCDD2DA),
-    slider_rail: rgb(0xD5D9E0),
+    panel: rgb(0xF4F4F4),
+    menu_bar: rgb(0xD8D8D8),
+    panel_dark: rgb(0xE1E1E1),
+    border: rgb(0xD8D8D8),
+    icon_off: rgb(0xC8C8C8),
+    text: rgb(0x1E1E1E),
+    text_dim: rgb(0x6E6E6E),
+    page_shadow: rgb(0xBFBFBF),
+    page_border: rgb(0xAAAAAA),
+    ruler_bg: rgb(0xF4F4F4),
+    tool_active: rgb(0xCCE4F7),
+    tool_hover: rgb(0xE5F1FB),
+    icon: rgb(0x2A2A2A),
+    button: rgb(0xE1E1E1),
+    control_border: rgb(0xADADAD),
+    slider_rail: rgb(0xC4C4C4),
     field: rgb(0xFFFFFF),
     menu: rgb(0xFFFFFF),
-    menu_gutter: rgb(0xF7F8FA),
-    menu_hover: rgb(0xE8F0FF),
-    menu_hover_line: rgb(0x3B82F6),
-    menu_text_off: rgb(0xC5CAD3),
+    menu_gutter: rgb(0xF4F4F4),
+    menu_hover: rgb(0xE0F0FF),
+    menu_hover_line: rgb(0x00ADFE),
+    menu_text_off: rgb(0xC8C8C8),
     title_bar: rgb(0xFFFFFF),
-    window_border: rgb(0xD5D9E0),
-    selected_row: rgb(0xDBE7FF),
-    hovered_row: rgb(0xEEF3FF),
-    selected_row_line: rgb(0x9DBCFA),
-    control_fill: rgb(0xEDEFF3),
-    tab_strip: rgb(0xEEF0F3),
-    tab: rgb(0xE3E6EB),
-    tab_active: rgb(0xDBE7FF),
-    ruler_tick: rgb(0x9AA1AD),
-    ruler_label: rgb(0x6B7280),
-    ruler_marker: rgb(0x111827),
-    desktop: rgb(0xEBEDF1),
+    window_border: rgb(0xB2B2B2),
+    selected_row: rgb(0xCCE8FF),
+    hovered_row: rgb(0xE5F3FF),
+    selected_row_line: rgb(0x99D1FF),
+    control_fill: rgb(0xEAEAEA),
+    tab_strip: rgb(0xEAEAEA),
+    tab: rgb(0xD8D8D8),
+    tab_active: rgb(0xCEE3FF),
+    ruler_tick: rgb(0x8C8C8C),
+    ruler_label: rgb(0x767676),
+    ruler_marker: rgb(0x0B0B0B),
+    desktop: rgb(0xFFFFFF),
 };
 
 const MEDIUM_LIGHT: Palette = Palette {
@@ -415,41 +460,41 @@ const MEDIUM_DARK: Palette = Palette {
 };
 
 const DARK: Palette = Palette {
-    panel: rgb(0x1E2128),
-    menu_bar: rgb(0x171A20),
-    panel_dark: rgb(0x191C22),
-    border: rgb(0x2B2F38),
-    icon_off: rgb(0x4B515E),
-    text: rgb(0xE6E8EC),
-    text_dim: rgb(0x9AA1AD),
-    page_shadow: rgb(0x0E1014),
-    page_border: rgb(0x0A0B0E),
-    ruler_bg: rgb(0x1E2128),
-    tool_active: rgb(0x2F4F8F),
-    tool_hover: rgb(0x2A2F3A),
-    icon: rgb(0xDDE1E8),
-    button: rgb(0x2A2F3A),
-    control_border: rgb(0x3A404C),
-    slider_rail: rgb(0x3A404C),
-    field: rgb(0x14161B),
-    menu: rgb(0x1E2128),
-    menu_gutter: rgb(0x191C22),
-    menu_hover: rgb(0x2F4F8F),
-    menu_hover_line: rgb(0x5B8DEF),
-    menu_text_off: rgb(0x5B6270),
-    title_bar: rgb(0x171A20),
-    window_border: rgb(0x0E1014),
-    selected_row: rgb(0x2F4F8F),
-    hovered_row: rgb(0x262B35),
-    selected_row_line: rgb(0x5B8DEF),
-    control_fill: rgb(0x2A2F3A),
-    tab_strip: rgb(0x191C22),
-    tab: rgb(0x2A2F3A),
-    tab_active: rgb(0x2F4F8F),
-    ruler_tick: rgb(0x7B8290),
-    ruler_label: rgb(0xA0A6B2),
-    ruler_marker: rgb(0xF5F6F8),
-    desktop: rgb(0x2B2F38),
+    panel: rgb(0x2B2B2B),
+    menu_bar: rgb(0x1F1F1F),
+    panel_dark: rgb(0x252525),
+    border: rgb(0x1A1A1A),
+    icon_off: rgb(0x5A5A5A),
+    text: rgb(0xE0E0E0),
+    text_dim: rgb(0x9A9A9A),
+    page_shadow: rgb(0x1A1A1A),
+    page_border: rgb(0x111111),
+    ruler_bg: rgb(0x2B2B2B),
+    tool_active: rgb(0x2A5C8A),
+    tool_hover: rgb(0x3A3A3A),
+    icon: rgb(0xD8D8D8),
+    button: rgb(0x3A3A3A),
+    control_border: rgb(0x505050),
+    slider_rail: rgb(0x4A4A4A),
+    field: rgb(0x1E1E1E),
+    menu: rgb(0x2B2B2B),
+    menu_gutter: rgb(0x262626),
+    menu_hover: rgb(0x2A5C8A),
+    menu_hover_line: rgb(0x3D7AB8),
+    menu_text_off: rgb(0x6A6A6A),
+    title_bar: rgb(0x1F1F1F),
+    window_border: rgb(0x0F0F0F),
+    selected_row: rgb(0x2A5C8A),
+    hovered_row: rgb(0x353535),
+    selected_row_line: rgb(0x3D7AB8),
+    control_fill: rgb(0x333333),
+    tab_strip: rgb(0x252525),
+    tab: rgb(0x333333),
+    tab_active: rgb(0x2A5C8A),
+    ruler_tick: rgb(0x8A8A8A),
+    ruler_label: rgb(0xA8A8A8),
+    ruler_marker: rgb(0xF0F0F0),
+    desktop: rgb(0x3D3D3D),
 };
 
 pub struct Tokens;
@@ -526,12 +571,12 @@ tokens!(
 
 impl Tokens {
     /// Accents, the page and the selection stay the same in every theme.
-    pub const ACCENT: Color32 = Color32::from_rgb(0x25, 0x63, 0xEB);
+    pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0x78, 0xD7);
     pub const PAGE: Color32 = Color32::WHITE;
     /// Screen offset of the page shadow, pixels.
     pub const PAGE_SHADOW_OFFSET: egui::Vec2 = egui::vec2(6.0, 4.0);
     pub const HANDLE: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
-    pub const SELECTION: Color32 = Color32::from_rgb(0x25, 0x63, 0xEB);
+    pub const SELECTION: Color32 = Color32::from_rgb(0x00, 0x78, 0xD7);
     /// The outline that shows where a dragged selection would go.
     pub const DRAG_OUTLINE: Color32 = Color32::from_rgb(0x1E, 0x64, 0xFF);
 
@@ -797,13 +842,12 @@ pub fn visuals() -> Visuals {
         v.hyperlink_color = col(c.hot_light);
         v.warn_fg_color = col(c.hot_light);
     }
-    v.widgets.noninteractive.corner_radius = 6.0.into();
-    v.widgets.inactive.corner_radius = 6.0.into();
-    v.widgets.hovered.corner_radius = 6.0.into();
-    v.widgets.active.corner_radius = 6.0.into();
-    v.widgets.open.corner_radius = 6.0.into();
-    v.window_corner_radius = 10.0.into();
-    v.menu_corner_radius = 8.0.into();
+    v.widgets.noninteractive.corner_radius = 2.0.into();
+    v.widgets.inactive.corner_radius = 2.0.into();
+    v.widgets.hovered.corner_radius = 2.0.into();
+    v.widgets.active.corner_radius = 2.0.into();
+    v.window_corner_radius = 2.0.into();
+    v.menu_corner_radius = 2.0.into();
     v
 }
 
@@ -965,7 +1009,10 @@ pub fn bundled_font_definitions() -> egui::FontDefinitions {
 /// script (the bundled one covers Latin, Greek and Cyrillic).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn needs_system_font(code: &str) -> bool {
-    matches!(code, "zh-CN" | "zh-TW" | "ja" | "ar" | "hi" | "bn" | "lo")
+    matches!(
+        code,
+        "zh-CN" | "zh-TW" | "ja" | "ar" | "hi" | "bn" | "lo" | "vi" | "eo"
+    )
 }
 
 /// The family of the font folder (browser build) that covers the script
@@ -977,6 +1024,9 @@ pub fn ui_script_family(code: &str) -> Option<&'static str> {
         "zh-TW" => Some("Noto Sans TC"),
         "ja" => Some("Noto Sans JP"),
         "lo" => Some("Noto Sans Lao"),
+        // The bundled font lacks the Vietnamese letters with two marks
+        // and the Esperanto ones with a circumflex or a breve.
+        "vi" | "eo" => Some("Noto Sans"),
         _ => None,
     }
 }
@@ -1063,6 +1113,18 @@ const UI_SCRIPT_FONTS: &[&[&str]] = &[
         "Leelawadee UI",
         "Saysettha OT",
     ],
+    // Vietnamese and Esperanto: the letters with two marks (ấ, ể, ợ and
+    // the like) and with a circumflex or a breve (ĉ, ŝ, ŭ), which the
+    // bundled font lacks.
+    &[
+        "Noto Sans",
+        "Segoe UI",
+        "Arial",
+        "Helvetica Neue",
+        "DejaVu Sans",
+        "Liberation Sans",
+        "FreeSans",
+    ],
     // Thai: file names, layer and page names typed in it (#2168).
     &[
         "Noto Sans Thai",
@@ -1078,12 +1140,105 @@ const UI_SCRIPT_FONTS: &[&[&str]] = &[
         "Norasi",
         "FreeSerif",
     ],
+    // The other scripts of India, for file, layer and page names typed in
+    // them, which showed as boxes (#4277): Malayalam, Tamil, Telugu,
+    // Kannada, Gujarati and Gurmukhi.
+    &[
+        "Noto Sans Malayalam",
+        "Nirmala UI",
+        "Kartika",
+        "Malayalam Sangam MN",
+        "Malayalam MN",
+        "Lohit Malayalam",
+    ],
+    &[
+        "Noto Sans Tamil",
+        "Nirmala UI",
+        "Latha",
+        "Tamil Sangam MN",
+        "Tamil MN",
+        "Lohit Tamil",
+    ],
+    &[
+        "Noto Sans Telugu",
+        "Nirmala UI",
+        "Gautami",
+        "Telugu Sangam MN",
+        "Telugu MN",
+        "Lohit Telugu",
+    ],
+    &[
+        "Noto Sans Kannada",
+        "Nirmala UI",
+        "Tunga",
+        "Kannada Sangam MN",
+        "Kannada MN",
+        "Lohit Kannada",
+    ],
+    &[
+        "Noto Sans Gujarati",
+        "Nirmala UI",
+        "Shruti",
+        "Gujarati Sangam MN",
+        "Gujarati MT",
+        "Lohit Gujarati",
+    ],
+    &[
+        "Noto Sans Gurmukhi",
+        "Nirmala UI",
+        "Raavi",
+        "Gurmukhi Sangam MN",
+        "Gurmukhi MN",
+        "Lohit Gurmukhi",
+    ],
 ];
+
+/// The first family of the CJK group the interface language `code` reads
+/// its Han characters with, when that is not the Simplified Chinese one.
+fn cjk_lead(code: &str) -> Option<&'static str> {
+    match code {
+        "ja" => Some("Noto Sans CJK JP"),
+        "zh-TW" => Some("Noto Sans CJK TC"),
+        _ => None,
+    }
+}
+
+/// [`UI_SCRIPT_FONTS`] in the order the interface language `code` wants
+/// them. Chinese and Japanese share the Han characters, which take the
+/// shapes of the first CJK font installed, so a Japanese interface puts
+/// its own font before the Chinese ones (it showed Chinese shapes of the
+/// kanji, #2634), as Traditional Chinese does.
+fn script_groups_for(code: &str) -> Vec<&'static [&'static str]> {
+    let mut groups: Vec<&'static [&'static str]> = UI_SCRIPT_FONTS.to_vec();
+    let Some(lead) = cjk_lead(code) else {
+        return groups;
+    };
+    let Some(i) = groups.iter().position(|g| g.first() == Some(&lead)) else {
+        return groups;
+    };
+    let group = groups.remove(i);
+    let at = groups
+        .iter()
+        .position(|g| g.first() == Some(&"Noto Sans CJK SC"))
+        .unwrap_or(0);
+    groups.insert(at, group);
+    groups
+}
+
+/// After the interface language changed from `old` to `new`: read the
+/// system fonts again in the new order when the two languages want the
+/// Han characters from different fonts (see [`script_groups_for`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn language_changed(ctx: &egui::Context, old: &str, new: &str) {
+    if cjk_lead(old) != cjk_lead(new) {
+        install_fonts(ctx);
+    }
+}
 
 /// Add the system fonts covering the non-Latin UI languages to `defs`;
 /// returns their keys.
 fn fallback_fonts(defs: &mut egui::FontDefinitions) -> Vec<String> {
-    let groups = UI_SCRIPT_FONTS;
+    let groups = script_groups_for(&crate::i18n::language());
     let fs = tracedraw_text::fonts();
     let mut added = Vec::new();
     for group in groups {
@@ -1129,6 +1284,48 @@ mod theme_tests {
         .join()
         .expect("the other test");
         assert_eq!(theme(), Theme::Light);
+    }
+
+    /// The Vietnamese interface shows its letters with two marks when the
+    /// system has a font for them (the bundled one has none of them).
+    #[test]
+    fn vietnamese_letters_have_an_interface_font() {
+        let vi = UI_SCRIPT_FONTS
+            .iter()
+            .find(|g| g.first() == Some(&"Noto Sans"))
+            .expect("a group of fonts with the Vietnamese letters");
+        assert!(vi.contains(&"Segoe UI") && vi.contains(&"Arial"));
+        if tracedraw_text::fonts().first_face_data(vi).is_some() {
+            let ctx = ui_context();
+            let mut out = ctx.run_ui(Default::default(), |_| {});
+            out.textures_delta.clear();
+            let font = egui::FontId::proportional(14.0);
+            for c in "Tiếng Việt ợ ể".chars().filter(|c| !c.is_whitespace()) {
+                assert!(ctx.fonts_mut(|f| f.has_glyph(&font, c)), "{c}");
+            }
+        }
+    }
+
+    /// The Esperanto interface shows its letters with a circumflex or a
+    /// breve when the system has a font for them (the bundled one has
+    /// none of them).
+    #[test]
+    fn esperanto_letters_have_an_interface_font() {
+        assert!(needs_system_font("eo"));
+        assert_eq!(ui_script_family("eo"), Some("Noto Sans"));
+        let eo = UI_SCRIPT_FONTS
+            .iter()
+            .find(|g| g.first() == Some(&"Noto Sans"))
+            .expect("a group of fonts with the Esperanto letters");
+        if tracedraw_text::fonts().first_face_data(eo).is_some() {
+            let ctx = ui_context();
+            let mut out = ctx.run_ui(Default::default(), |_| {});
+            out.textures_delta.clear();
+            let font = egui::FontId::proportional(14.0);
+            for c in "ĉĝĥĵŝŭĈĜĤĴŜŬ".chars() {
+                assert!(ctx.fonts_mut(|f| f.has_glyph(&font, c)), "{c}");
+            }
+        }
     }
 
     /// Names typed in Hebrew show in the interface (the file name field,
@@ -1190,6 +1387,25 @@ mod theme_tests {
             .find(|g| g.first() == Some(&"Noto Sans Thai"));
         for family in ["Leelawadee UI", "Tahoma", "Thonburi", "Loma"] {
             assert!(thai.is_some_and(|g| g.contains(&family)), "{family}");
+        }
+    }
+
+    /// Names typed in Malayalam and the other scripts of India have an
+    /// interface font on every system (#4277).
+    #[test]
+    fn the_scripts_of_india_have_interface_fonts() {
+        for (lead, families) in [
+            ("Noto Sans Malayalam", ["Nirmala UI", "Malayalam Sangam MN", "Lohit Malayalam"]),
+            ("Noto Sans Tamil", ["Nirmala UI", "Tamil Sangam MN", "Lohit Tamil"]),
+            ("Noto Sans Telugu", ["Nirmala UI", "Telugu Sangam MN", "Lohit Telugu"]),
+            ("Noto Sans Kannada", ["Nirmala UI", "Kannada Sangam MN", "Lohit Kannada"]),
+            ("Noto Sans Gujarati", ["Nirmala UI", "Gujarati Sangam MN", "Lohit Gujarati"]),
+            ("Noto Sans Gurmukhi", ["Nirmala UI", "Gurmukhi Sangam MN", "Lohit Gurmukhi"]),
+        ] {
+            let group = UI_SCRIPT_FONTS.iter().find(|g| g.first() == Some(&lead));
+            for family in families {
+                assert!(group.is_some_and(|g| g.contains(&family)), "{lead}: {family}");
+            }
         }
     }
 
@@ -1260,11 +1476,42 @@ mod theme_tests {
         assert_eq!(toggled(Theme::MediumDark), Theme::Light);
     }
 
+    /// A Japanese interface takes the kanji from a Japanese font, not a
+    /// Chinese one (#2634); Traditional Chinese from its own; the others
+    /// keep the list as it is.
+    #[test]
+    fn the_interface_language_picks_its_own_cjk_font_first() {
+        let lead = |code: &str| {
+            script_groups_for(code)
+                .iter()
+                .map(|g| g[0])
+                .find(|f| f.starts_with("Noto Sans CJK"))
+        };
+        assert_eq!(lead("ja"), Some("Noto Sans CJK JP"));
+        assert_eq!(lead("zh-TW"), Some("Noto Sans CJK TC"));
+        assert_eq!(lead("zh-CN"), Some("Noto Sans CJK SC"));
+        assert_eq!(lead("en"), Some("Noto Sans CJK SC"));
+        assert_eq!(script_groups_for("en"), UI_SCRIPT_FONTS.to_vec());
+        for code in ["ja", "zh-TW"] {
+            let mut a = script_groups_for(code);
+            let mut b = UI_SCRIPT_FONTS.to_vec();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b, "{code}: the same groups, reordered");
+        }
+        // The Japanese group holds the fonts Japanese systems have.
+        let ja = script_groups_for("ja");
+        let jp = ja.iter().find(|g| g[0] == "Noto Sans CJK JP").expect("JP");
+        for f in ["Meiryo", "Yu Gothic UI", "Hiragino Sans"] {
+            assert!(jp.contains(&f), "{f}");
+        }
+    }
+
     /// The browser build fetches a font for the interface languages no
     /// bundled font covers (#561), Lao among them.
     #[test]
     fn cjk_interface_languages_have_a_font_to_fetch() {
-        for code in ["zh-CN", "zh-TW", "ja", "lo"] {
+        for code in ["zh-CN", "zh-TW", "ja", "lo", "vi"] {
             assert!(needs_system_font(code));
             assert!(ui_script_family(code).is_some(), "{code}");
         }
@@ -1324,6 +1571,23 @@ mod shadow_tests {
         assert_eq!(visuals().window_shadow, egui::epaint::Shadow::NONE);
         set_shadows(true);
         assert_eq!(shadow(s), s);
+    }
+
+    #[test]
+    fn translucent_menus_are_off_by_default_and_kept_readable() {
+        let c = Color32::from_rgb(0x4B, 0x4B, 0x4B);
+        assert_eq!(menu_fill(c), c);
+        set_menu_opacity(Some(0.85));
+        assert_eq!(menu_fill(c).a(), 217);
+        let u = menu_fill(c).to_srgba_unmultiplied();
+        assert_eq!(&u[..3], &[0x4B, 0x4B, 0x4B]);
+        // Never below half, whatever the setting says.
+        set_menu_opacity(Some(0.1));
+        assert_eq!(menu_alpha(), 128);
+        set_menu_opacity(Some(f32::NAN));
+        assert_eq!(menu_alpha(), 255);
+        set_menu_opacity(None);
+        assert_eq!(menu_fill(c), c);
     }
 }
 
@@ -1447,7 +1711,9 @@ mod glyph_tests {
                 .strip_prefix(&root)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            if !name.ends_with(".rs") || name.ends_with("tests.rs") {
+            // The signs of formulas are drawn in the formula's own font
+            // (#2183), not in the interface's.
+            if !name.ends_with(".rs") || name.ends_with("tests.rs") || name == "formula.rs" {
                 continue;
             }
             let src = std::fs::read_to_string(&path).expect("source file");

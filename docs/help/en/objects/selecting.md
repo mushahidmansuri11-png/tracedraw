@@ -12,6 +12,9 @@ freehand loop.
   filled; an unfilled one on its outline. Text, groups, tables and pictures
   count anywhere inside their box.
 - <kbd>Shift</kbd>+click adds an object to the selection or takes it out.
+  With facing pages it also adds an object of the facing page, and a drag
+  around objects takes those of both pages: they move onto the current page,
+  where they show, so you can align them together.
 - **Drag** around objects, starting on an empty spot: the objects wholly
   inside the dashed frame are selected. Hold <kbd>Alt</kbd> as you finish the
   drag to select every object the frame touches; held from the start, the
@@ -57,23 +60,27 @@ Text tool keep their clicks.
 - Drag a corner handle to resize in proportion, a side handle to stretch in
   one direction. Hold <kbd>Shift</kbd> to resize from the center,
   <kbd>Ctrl</kbd> to resize in steps of 100% (crossing the other side
-  mirrors the object), <kbd>Alt</kbd> to resize freely.
+  mirrors the object), <kbd>Alt</kbd> to resize freely, or
+  <kbd>Ctrl</kbd>+<kbd>Alt</kbd> on a corner to add the same distance to the
+  width and the height, an even border (with <kbd>Shift</kbd> too, on
+  every side).
 - Click a selected object again to show the rotation handles: drag a curved
   corner arrow to rotate, a side arrow to skew. Hold <kbd>Ctrl</kbd> for steps
   of 15 degrees. Drag the ring in the middle to turn about another point;
   double-click it to put it back in the middle. In this rotate mode, a node of
   the selection (or the middle of a segment) dragged turns the selection
-  about the ring; let go near another object's edge and the node lands
-  exactly on it, so an arc turned about one end can be laid onto a line. The
-  rotate handle still snaps to other objects' nodes, midpoints and centres to
-  aim the turn at one.
+  about the ring; let go near another object's edge or a guideline and
+  the node lands exactly on it, so an arc turned about one end can be laid
+  onto a line. The rotate handle still snaps to other objects' nodes,
+  midpoints and centres to aim the turn at one.
 - While dragging, press <kbd>Space</kbd> or click the right button to leave
   a copy where the objects were; <kbd>Esc</kbd> cancels the drag.
 - The arrow keys nudge the selection by the nudge distance (2.54 mm at
   first), with <kbd>Shift</kbd> by the super nudge distance and with
   <kbd>Ctrl</kbd> by the micro nudge distance. Set them on the
   [[options.rulers]] page of the document options.
-- <kbd>+</kbd> duplicates the selection in place.
+- <kbd>+</kbd> duplicates the selection in place. Move, turn or scale the copy
+  while it is selected, and each <kbd>Ctrl+D</kbd> after that does the same again.
 
 ### Dragging with the right button {#right-drag}
 
@@ -81,6 +88,10 @@ Drag a selected object with the right mouse button. When you release, a menu
 offers to move it there, copy it there, copy its fill, outline or all its
 properties to the object under the pointer, or place it inside that object
 as a [clip frame](clip-frames.md).
+
+Hold a key as you release over another object to skip the menu: `Shift`
+copies the outline to that object, `Alt` the fill, and `Ctrl` (`Cmd` on a
+Mac) both.
 
 ### The property bar {#pick-property-bar}
 
@@ -117,6 +128,10 @@ that are like the selected ones:
   size as the selected text (in any of its characters).
 - [[menu.edit.similar_kind]]: the same kind of object (rectangles,
   ellipses, curves, artistic text, paragraph text, groups, bitmaps...).
+- **Close Look**: a look close to the selected object's within the
+  **Tolerance** at the bottom of the submenu (10 % at first): fill
+  colours, outline colours and widths, and transparency near enough.
+  Click an object, then choose it, to pick everything that looks alike.
 
 With several objects selected, an object like any of them is taken. The
 objects inside groups are compared too, each on its own, and a selected
@@ -128,6 +143,22 @@ Each of these commands is one step of [[menu.edit.undo]]: right after
 it, with nothing changed in the drawing, Undo puts the selection back as
 it was and Redo makes it again. Once the drawing changes, Undo goes back
 to the drawing's own steps.
+
+### Select Same {#select-same}
+
+Open [[docker.select_same]] from the Edit menu or Window > Panels.
+Select one or more reference objects, then check the
+properties to compare: fill, outline color, outline width, object type,
+dimensions, font family or font size. All checked properties must match the
+same reference object. With multiple references, matching any one is enough.
+
+Fill and object type are checked by default. Dimensions compare page-space
+width and height with a default tolerance of 0.5 mm, with equal, larger and
+smaller comparisons. Search the current page or only the current layer, and
+optionally exclude groups and clip frames. Hidden or locked objects stay out.
+
+Press [[same.apply]] to replace the selection with the matches. Undo restores
+the previous selection; selecting matches does not change or dirty the drawing.
 
 ## The Freehand Pick tool {#freehand-pick}
 

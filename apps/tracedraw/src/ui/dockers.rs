@@ -1,5 +1,6 @@
 //! Dockers: Properties, Objects (layer manager) and Hints.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::{App, DockerDrag, DockerPlace, DockerTab};
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
@@ -7,6 +8,10 @@ use crate::ui::pattern_pick::{PatternAction, PatternPickers};
 use crate::ui::slider::Settled;
 use crate::ui::tips::RichTip;
 use egui::Ui;
+
+#[path = "properties_classic.rs"]
+mod classic;
+use tracedraw_core::document::FillLook;
 use tracedraw_core::patch::{FillField, FillMix, StrokeField, StrokeMix};
 use tracedraw_core::{
     document::ShapeKind, Arrowhead, Color, ColorBlend, Command, Fill, Fountain, FountainKind,
@@ -32,10 +37,31 @@ pub fn tab_close_rect(bg: egui::Rect) -> egui::Rect {
 /// The width of a docker tab column.
 pub const STRIP_W: f32 = 27.0;
 
+/// The fill of a docker tab: the docker in front takes the theme's
+/// colour for the tab in front, the light blue of the document tab in
+/// front on the light themes (the High Contrast theme's highlight
+/// there). It was the frame colour of windows, a grey hardly apart from
+/// the other tabs (#2316).
+pub(crate) fn tab_fill(active: bool, hovered: bool) -> egui::Color32 {
+    use crate::theme::{Theme, Tokens};
+    if active {
+        if crate::theme::theme() == Theme::HighContrast {
+            Tokens::window_border()
+        } else {
+            Tokens::tab_active()
+        }
+    } else if hovered {
+        Tokens::icon_off()
+    } else {
+        Tokens::tab()
+    }
+}
+
 /// A docker tab column: the open dockers of the column at `place` as
 /// vertical tabs (an icon on top, the name running downwards), grey, the
-/// open one darker, then the button that adds a docker. A tab dragged
-/// moves its docker (see [`drag_overlay`]).
+/// open one in the colour of the tab in front ([`tab_fill`]), then the
+/// button that adds a docker. A tab dragged moves its docker (see
+/// [`drag_overlay`]).
 pub fn tab_strip(app: &mut App, ui: &mut Ui, place: DockerPlace) {
     let full = ui.max_rect();
     // The title bar's part and the line along the docker.
@@ -60,22 +86,32 @@ pub fn tab_strip(app: &mut App, ui: &mut Ui, place: DockerPlace) {
     crate::ui::overflow::column(ui, &salt, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         let (tabs, front, shown) = app.docker_column(place);
-        let tabs = tabs.to_vec();
+        let tabs = strip_order(tabs, app.docker_below(place));
         let mut laid = Vec::with_capacity(tabs.len());
-        for tab in tabs {
+        let galleys: Vec<_> = tabs
+            .iter()
+            .map(|tab| {
+                ui.painter().layout_no_wrap(
+                    tr(tab.key()),
+                    egui::FontId::proportional(12.0),
+                    Tokens::text(),
+                )
+            })
+            .collect();
+        let compact = icons_only(&tabs, app.settings.docker_tabs_icons_only);
+        for (tab, galley) in tabs.into_iter().zip(galleys) {
             let name = tr(tab.key());
-            let active = shown && front == tab;
-            let galley = ui.painter().layout_no_wrap(
-                name.clone(),
-                egui::FontId::proportional(12.0),
-                Tokens::text(),
-            );
+            let below = app.docker_below(place) == Some(tab);
+            let active = shown && (front == tab || below);
             let w = galley.size().x;
             let gh = galley.size().y;
             let icon_h = if tab_icon(tab).is_some() { 24.0 } else { 0.0 };
             // A slot at the top of the tab for the close cross, shown while
             // the pointer is over the tab.
-            let h = CLOSE_SLOT + 14.0 + icon_h + w;
+            // Pictures alone: the panel in front still shows its name, so
+            // the one open is read at a glance (#4121).
+            let named = !compact || active;
+            let h = tab_height(icon_h, w, !named);
             let (r, resp) =
                 ui.allocate_exact_size(egui::vec2(full.width(), h), egui::Sense::click_and_drag());
             laid.push((tab, r));
@@ -84,13 +120,7 @@ pub fn tab_strip(app: &mut App, ui: &mut Ui, place: DockerPlace) {
             } else {
                 egui::Rect::from_min_max(egui::pos2(r.min.x + 1.0, r.min.y), r.max)
             };
-            let fill = if active {
-                crate::theme::Tokens::window_border()
-            } else if resp.hovered() {
-                crate::theme::Tokens::icon_off()
-            } else {
-                crate::theme::Tokens::tab()
-            };
+            let fill = tab_fill(active, resp.hovered());
             ui.painter().rect_filled(bg, 0.0, fill);
             let close = tab_close_rect(bg);
             let over_close = resp.hover_pos().is_some_and(|p| close.contains(p));
@@ -119,17 +149,19 @@ pub fn tab_strip(app: &mut App, ui: &mut Ui, place: DockerPlace) {
                 );
                 icon(ui.painter(), ir);
             }
-            let text_top = r.min.y + CLOSE_SLOT + 7.0 + icon_h;
-            let mut ts = egui::epaint::TextShape::new(
-                egui::pos2(bg.center().x + gh / 2.0, text_top),
-                galley,
-                Tokens::text(),
-            );
-            if active && crate::theme::theme() == crate::theme::Theme::HighContrast {
-                ts.override_text_color = Some(crate::theme::on_highlight());
+            if named {
+                let text_top = r.min.y + CLOSE_SLOT + 7.0 + icon_h;
+                let mut ts = egui::epaint::TextShape::new(
+                    egui::pos2(bg.center().x + gh / 2.0, text_top),
+                    galley,
+                    Tokens::text(),
+                );
+                if active && crate::theme::theme() == crate::theme::Theme::HighContrast {
+                    ts.override_text_color = Some(crate::theme::on_highlight());
+                }
+                ts.angle = std::f32::consts::FRAC_PI_2;
+                ui.painter().add(ts);
             }
-            ts.angle = std::f32::consts::FRAC_PI_2;
-            ui.painter().add(ts);
             // A tab dragged moves its docker; not when a finger slides a
             // long column along its length to reach the tabs below (#1997).
             if resp.drag_started_by(egui::PointerButton::Primary)
@@ -149,26 +181,32 @@ pub fn tab_strip(app: &mut App, ui: &mut Ui, place: DockerPlace) {
                 let on_close = resp
                     .interact_pointer_pos()
                     .is_some_and(|p| close.contains(p));
+                // A locked docker keeps its place: its close button does
+                // nothing until it is unlocked (#3953).
                 if on_close {
-                    app.close_docker(tab);
-                } else if active {
-                    app.set_docker_column(place, false, None);
+                    if !app.docker_locked(tab) {
+                        app.close_docker(tab);
+                    }
                 } else {
-                    app.set_docker_column(place, true, Some(tab));
+                    click_tab(app, place, tab);
                 }
             }
-            egui::Popup::context_menu(&resp)
-                .id(egui::Id::new(("docker_tab_menu", tab.key())))
-                .style(crate::ui::menus::menu_popup_style)
-                .show(|ui| {
-                    crate::ui::menus::body(ui, |ui| {
-                        place_menu(app, ui, tab);
-                        crate::ui::menus::sep(ui);
-                        if crate::ui::menus::item(ui, "docker.close_docker", "", true) {
-                            app.close_docker(tab);
-                        }
-                    })
-                });
+            crate::ui::context_menus::filter_popup(
+                egui::Popup::context_menu(&resp)
+                    .id(egui::Id::new(("docker_tab_menu", tab.key())))
+                    .style(crate::ui::menus::menu_popup_style),
+                &app.settings.context_menus,
+                "docker_tabs",
+            )
+            .show(|ui| {
+                let _scope = crate::ui::context_menus::Scope::new(
+                    &app.settings.context_menus,
+                    "docker_tabs",
+                );
+                crate::ui::menus::body(ui, |ui| {
+                    docker_context_menu(app, ui, tab);
+                })
+            });
         }
         // Where the tabs lie this frame, within the part of the column on
         // screen: a tab dragged onto the column goes in between the two
@@ -224,11 +262,11 @@ pub fn tab_strip(app: &mut App, ui: &mut Ui, place: DockerPlace) {
                         let pic = pic
                             .as_ref()
                             .map(|f| f as &dyn Fn(&egui::Painter, egui::Rect));
-                        if crate::ui::menus::check_pic(ui, tab.key(), open, pic) {
+                        if crate::ui::menus::check_pic(ui, tab.key(), "", open, pic) {
                             if open {
                                 app.close_docker(tab);
                             } else {
-                                app.move_docker(tab, place, None);
+                                open_from_list(app, tab, place);
                             }
                         }
                     };
@@ -249,6 +287,14 @@ pub fn tab_strip(app: &mut App, ui: &mut Ui, place: DockerPlace) {
                 })
             });
     });
+}
+
+/// A docker ticked in the three-dot list of the column at `place`: in
+/// front of it, or under a locked docker there, which stays (#4254).
+pub(crate) fn open_from_list(app: &mut App, tab: DockerTab, place: DockerPlace) {
+    if !app.open_beside_locked(tab, place) {
+        app.move_docker(tab, place, None);
+    }
 }
 
 /// The three-dot button at the end of the tab column at `place`.
@@ -321,21 +367,103 @@ fn strip_drop(
 /// a docker's title menu). A side's second column is offered while the
 /// column at that side's edge holds another docker (a docker alone in
 /// it would only come back there).
-fn place_menu(app: &mut App, ui: &mut Ui, tab: DockerTab) {
-    let current = app.docker_place(tab);
-    for (key, place) in [
+fn docker_context_menu(app: &mut App, ui: &mut Ui, tab: DockerTab) {
+    const PLACES: [(&str, DockerPlace); 5] = [
         ("bars.right", DockerPlace::Right),
         ("docker.right_inner", DockerPlace::RightInner),
         ("bars.left", DockerPlace::Left),
         ("docker.left_inner", DockerPlace::LeftInner),
         ("bars.floating", DockerPlace::Floating),
-    ] {
-        let enabled = !place.is_inner() || can_take_inner(app, place, tab);
-        if crate::ui::menus::radio_if(ui, key, "", current == Some(place), enabled)
-            && current != Some(place)
-        {
-            app.move_docker(tab, place, None);
+    ];
+    let current = app.docker_place(tab);
+    // A floating panel docks back where it was, first in its menu
+    // (#3950, #4247).
+    if current == Some(DockerPlace::Floating) {
+        if crate::ui::menus::item(ui, "docker.dock_back", "", true) {
+            app.dock_back(tab);
         }
+        crate::ui::menus::sep(ui);
+    }
+    for key in crate::ui::context_menu_filter::ordered_keys(&[
+        "bars.right",
+        "docker.right_inner",
+        "bars.left",
+        "docker.left_inner",
+        "bars.floating",
+        "docker.stack_below",
+        "docker.lock_docker",
+        "docker.close_docker",
+    ])
+    .iter()
+    .copied()
+    {
+        if let Some((_, place)) = PLACES
+            .iter()
+            .copied()
+            .find(|(candidate, _)| *candidate == key)
+        {
+            let enabled = !place.is_inner() || can_take_inner(app, place, tab);
+            if crate::ui::menus::radio_if(ui, key, "", current == Some(place), enabled)
+                && current != Some(place)
+            {
+                app.move_docker(tab, place, None);
+            }
+        } else if key == "docker.stack_below" {
+            stack_item(app, ui, tab);
+        } else if key == "docker.lock_docker" {
+            lock_item(app, ui, tab);
+        } else if key == "docker.close_docker" {
+            crate::ui::menus::sep(ui);
+            // A locked docker cannot be closed (#3953).
+            let open = !app.docker_locked(tab);
+            if crate::ui::menus::item(ui, key, "", open) {
+                app.close_docker(tab);
+            }
+        }
+    }
+    // A window of its own, for another monitor (#2884); grey where the
+    // system cannot open more windows (the web, Android).
+    let own = app.docker_in_own_window(tab);
+    let can = crate::ui::detached::can_detach(ui.ctx());
+    if crate::ui::menus::check_if(ui, "docker.own_window", own, can || own) {
+        app.set_docker_own_window(tab, !own);
+    }
+}
+
+/// Show Below in a docker's menus: ticked while `tab` is shown under the
+/// front docker of its column; ticking stacks it there, unticking puts it
+/// back among the tabs (#2312). Offered for a docker of a column that
+/// holds another docker.
+fn stack_item(app: &mut App, ui: &mut Ui, tab: DockerTab) {
+    let Some(place) = app
+        .docker_place(tab)
+        .filter(|p| *p != DockerPlace::Floating)
+    else {
+        return;
+    };
+    let below = app.docker_below(place) == Some(tab);
+    let enabled = app.docker_column(place).0.len() > 1;
+    crate::ui::menus::sep(ui);
+    if crate::ui::menus::check_if(ui, "docker.stack_below", below, enabled) {
+        if below {
+            app.unstack_docker(place);
+        } else {
+            app.stack_docker(tab, place);
+        }
+    }
+}
+
+/// Lock Docker in a docker's menus (#3953): a locked docker stays in
+/// front of its column and cannot be closed; a docker opened there goes
+/// under it (or to the side's second column when the one under it is
+/// locked too). Off by default. Offered for a docker in a column.
+fn lock_item(app: &mut App, ui: &mut Ui, tab: DockerTab) {
+    if app.docker_place(tab).is_none_or(|p| p == DockerPlace::Floating) {
+        return;
+    }
+    let locked = app.docker_locked(tab);
+    if crate::ui::menus::check_if(ui, "docker.lock_docker", locked, true) {
+        app.set_docker_locked(tab, !locked);
     }
 }
 
@@ -468,6 +596,48 @@ fn drop_zone(
     }
 }
 
+/// The share of a column's docker part, from its bottom, where a dragged
+/// docker dropped stacks under the docker in front (#2312).
+pub const STACK_ZONE: f32 = 0.35;
+
+/// A docker dragged with the pointer at `p` over the lower part of a
+/// shown column's docker (the lowest [`STACK_ZONE`] of it, drawn this
+/// frame or the last): the column and the band the docker would take.
+/// Not over the column's own front docker alone, nor for the docker
+/// already shown below there.
+fn stack_drop(
+    app: &App,
+    ctx: &egui::Context,
+    p: egui::Pos2,
+    dragged: DockerTab,
+) -> Option<(DockerPlace, egui::Rect)> {
+    if crate::ui::phone::phone() {
+        return None;
+    }
+    let nr = ctx.cumulative_frame_nr();
+    DockerPlace::COLUMNS.into_iter().find_map(|place| {
+        let b = ctx.data(|d| d.get_temp::<ColumnBody>(body_id(place)))?;
+        let (tabs, front, shown) = app.docker_column(place);
+        if b.frame + 1 < nr || !shown || tabs.is_empty() || !b.rect.contains(p) {
+            return None;
+        }
+        let top = b.rect.bottom() - b.rect.height() * STACK_ZONE;
+        if p.y < top
+            || app.docker_below(place) == Some(dragged)
+            || (front == dragged && tabs.len() < 2)
+        {
+            return None;
+        }
+        let split = place
+            .column_index()
+            .map_or(crate::app::DockerStack::DEFAULT_SPLIT, |i| {
+                app.docker_stacks[i].split
+            });
+        let (_, _, lower) = stack_rects(b.rect, split);
+        Some((place, lower))
+    })
+}
+
 /// A docker being moved: the band or window it would take shows under the
 /// pointer, and the release puts it there (also when the pointer has left
 /// the window: the last place it was seen counts).
@@ -503,6 +673,16 @@ pub fn drag_overlay(app: &mut App, ctx: &egui::Context, menu_h: f32) {
         }
         return;
     }
+    // Over the lower part of a column's docker: the dragged docker goes
+    // under the one in front there, the two stacked (#2312).
+    if let Some((place, zone)) = stack_drop(app, ctx, p, drag.tab) {
+        painter.rect(zone, 2.0, fill, edge, egui::StrokeKind::Inside);
+        if !down {
+            app.docker_drag = None;
+            app.stack_docker(drag.tab, place);
+        }
+        return;
+    }
     let columns = column_rects(ctx);
     let mut place = drop_target(screen, &columns, p);
     // A docker alone in its column, dropped beside it: it stays.
@@ -527,10 +707,24 @@ pub fn drag_overlay(app: &mut App, ctx: &egui::Context, menu_h: f32) {
 /// Dragging the title moves it (near a side it docks there).
 pub fn floating_dockers(app: &mut App, ctx: &egui::Context) {
     let tabs: Vec<DockerTab> = app.floating_dockers.iter().map(|f| f.tab).collect();
+    let own_windows = crate::ui::detached::can_detach(ctx);
     for tab in tabs {
         let Some(fd) = app.floating_dockers.iter_mut().find(|f| f.tab == tab) else {
             continue;
         };
+        let raise = app.raise_docker == Some(tab);
+        if raise {
+            app.raise_docker = None;
+        }
+        if fd.own_window && own_windows {
+            if raise {
+                let id = egui::ViewportId::from_hash_of(("docker_window", tab.key()));
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+            }
+            own_window(app, ctx, tab);
+            continue;
+        }
+        ctx.data_mut(|d| d.remove::<egui::Pos2>(own_window_opened_at(tab)));
         let screen = ctx.content_rect();
         let mut pos = fd.pos;
         pos.x = pos
@@ -577,6 +771,9 @@ pub fn floating_dockers(app: &mut App, ctx: &egui::Context) {
             docker_page(app, &mut page, tab);
         });
         if let Some(shown) = shown {
+            if raise {
+                ctx.move_to_top(shown.response.layer_id);
+            }
             if let Some(fd) = app.floating_dockers.iter_mut().find(|f| f.tab == tab) {
                 let r = shown.response.rect;
                 if r.is_finite() && r.width() >= 120.0 && r.height() >= 120.0 {
@@ -588,11 +785,112 @@ pub fn floating_dockers(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-type TabIcon = fn(&egui::Painter, egui::Rect);
+/// Where the window of `tab`'s own was opened on the desktop: the place
+/// it is given every frame, so the system leaves it where the user puts it.
+fn own_window_opened_at(tab: DockerTab) -> egui::Id {
+    egui::Id::new(("docker_window_opened_at", tab.key()))
+}
+
+/// The smallest window of its own a panel gets.
+const OWN_WINDOW_MIN: egui::Vec2 = egui::vec2(200.0, 160.0);
+
+/// A floating panel in a window of the system of its own (#2884), which
+/// can go to another monitor: the panel's title bar (its name, the menu
+/// with its places, close) over its page. It opens where the panel
+/// floated, or where its window was last; where it goes and how large it
+/// is are kept. Closing the window closes the panel; Own Window unticked
+/// in the title's menu brings it back to float in the main window.
+fn own_window(app: &mut App, ctx: &egui::Context, tab: DockerTab) {
+    let Some(fd) = app.floating_dockers.iter().find(|f| f.tab == tab).copied() else {
+        return;
+    };
+    let key = own_window_opened_at(tab);
+    let at = ctx.data(|d| d.get_temp::<egui::Pos2>(key)).or_else(|| {
+        let at = fd
+            .desktop
+            .or_else(|| crate::ui::detached::desktop_point(ctx, fd.pos));
+        if let Some(at) = at {
+            ctx.data_mut(|d| d.insert_temp(key, at));
+        }
+        at
+    });
+    let builder =
+        egui::ViewportBuilder::default().with_title(format!("TraceDraw - {}", tr(tab.key())));
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = builder.with_app_id(crate::splash::APP_ID);
+    let mut builder = builder
+        .with_inner_size(fd.size.max(OWN_WINDOW_MIN))
+        .with_min_inner_size(OWN_WINDOW_MIN);
+    if let Some(at) = at {
+        builder = builder.with_position(at);
+    }
+    let id = egui::ViewportId::from_hash_of(("docker_window", tab.key()));
+    ctx.show_viewport_immediate(id, builder, |ui, _| {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.data_mut(|d| d.remove::<egui::Pos2>(key));
+            app.close_docker(tab);
+            return;
+        }
+        let outer = ctx.input(|i| i.viewport().outer_rect);
+        let inner = ctx.input(|i| i.viewport().inner_rect);
+        if let Some(fd) = app.floating_dockers.iter_mut().find(|f| f.tab == tab) {
+            if let Some(r) = outer.filter(|r| r.is_finite()) {
+                fd.desktop = Some(r.min);
+            }
+            if let Some(r) = inner.filter(|r| r.is_finite()) {
+                if r.width() >= OWN_WINDOW_MIN.x && r.height() >= OWN_WINDOW_MIN.y {
+                    fd.size = r.size();
+                }
+            }
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Tokens::field()))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                docker_title(app, ui, tab, DockerPlace::Floating);
+                let content = ui.available_rect_before_wrap();
+                let inner = content.shrink2(egui::vec2(8.0, 6.0));
+                let mut page = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                page.set_clip_rect(content.intersect(ui.clip_rect()));
+                ui.advance_cursor_after_rect(content);
+                docker_page(app, &mut page, tab);
+            });
+    });
+}
+
+pub(crate) type TabIcon = fn(&egui::Painter, egui::Rect);
+
+/// A docker tab's height: the close slot, the picture (`icon_h`) and the
+/// name running downwards (`name_w` long), or no name when `compact`.
+fn tab_height(icon_h: f32, name_w: f32, compact: bool) -> f32 {
+    if compact {
+        CLOSE_SLOT + 14.0 + icon_h
+    } else {
+        CLOSE_SLOT + 14.0 + icon_h + name_w
+    }
+}
+
+/// Whether a column's tabs show their pictures alone (the name stays in
+/// the tip, and on the tab in front, #4121): only when Options > Customization > Appearance asks for it
+/// (`chosen`) and every tab has a picture. Otherwise each tab shows its
+/// picture and its name, however short the column: a column too short
+/// for its tabs slides (#950, #2902).
+fn icons_only(tabs: &[DockerTab], chosen: bool) -> bool {
+    chosen && tabs.iter().all(|t| tab_icon(*t).is_some())
+}
 
 /// The small picture above a docker tab's name.
-fn tab_icon(tab: DockerTab) -> Option<TabIcon> {
+pub(crate) fn tab_icon(tab: DockerTab) -> Option<TabIcon> {
     match tab {
+        DockerTab::SelectSame => Some(|p, r| {
+            crate::ui::menu_glyphs::draw(
+                p,
+                r,
+                crate::ui::menu_glyphs::Glyph::SelectAll,
+                Tokens::icon(),
+            );
+        }),
         DockerTab::Hints => Some(|p, r| {
             // A pointer with a question mark.
             let s = egui::Stroke::new(1.2, Tokens::icon());
@@ -652,15 +950,359 @@ fn tab_icon(tab: DockerTab) -> Option<TabIcon> {
                 ));
             }
         }),
-        _ => None,
+        // Every other panel has its picture too, so a tab is known at a
+        // glance (#2708): the one its menu row or its tool shows where
+        // there is one, else a small drawing of its own.
+        DockerTab::Transformations => {
+            Some(|p, r| tool_pic(p, r, crate::tools::Tool::FreeTransform))
+        }
+        DockerTab::Undo => Some(|p, r| action_pic(p, r, crate::ui::icons::Action::Undo)),
+        DockerTab::AlignDistribute => Some(|p, r| glyph_pic(p, r, Glyph::AlignLeft)),
+        DockerTab::Shaping => Some(|p, r| {
+            // Two overlapping rings, the overlap filled.
+            let c = r.center();
+            let s = egui::Stroke::new(1.2, Tokens::icon());
+            p.circle_filled(c, 2.2, Tokens::icon());
+            p.circle_stroke(c + egui::vec2(-2.5, 0.0), 4.5, s);
+            p.circle_stroke(c + egui::vec2(2.5, 0.0), 4.5, s);
+        }),
+        DockerTab::StepAndRepeat => Some(|p, r| glyph_pic(p, r, Glyph::StepRepeat)),
+        DockerTab::Text => Some(|p, r| tool_pic(p, r, crate::tools::Tool::Text)),
+        DockerTab::Glyphs => Some(|p, r| letters(p, r, "\u{3a9}", 13.0)),
+        DockerTab::Color => Some(|p, r| {
+            // Three colour dots.
+            let c = r.center();
+            for (d, col) in [
+                (
+                    egui::vec2(0.0, -3.0),
+                    egui::Color32::from_rgb(0xD0, 0x2B, 0x2B),
+                ),
+                (
+                    egui::vec2(-3.2, 2.5),
+                    egui::Color32::from_rgb(0x1E, 0x9E, 0x3C),
+                ),
+                (
+                    egui::vec2(3.2, 2.5),
+                    egui::Color32::from_rgb(0x1F, 0x6F, 0xD0),
+                ),
+            ] {
+                p.circle_filled(c + d, 3.2, col);
+            }
+        }),
+        DockerTab::ColorStyles => Some(|p, r| {
+            // A colour swatch with style lines beside it.
+            let c = r.center();
+            let s = egui::Stroke::new(1.2, Tokens::icon());
+            let sw = egui::Rect::from_center_size(c + egui::vec2(-3.5, 0.0), egui::vec2(6.0, 10.0));
+            p.rect_filled(sw, 0.0, egui::Color32::from_rgb(0x1F, 0x6F, 0xD0));
+            for y in [-4.0, 0.0, 4.0] {
+                p.line_segment([c + egui::vec2(1.5, y), c + egui::vec2(7.0, y)], s);
+            }
+        }),
+        DockerTab::ObjectStyles => Some(|p, r| glyph_pic(p, r, Glyph::CopyProperties)),
+        DockerTab::FindReplace => Some(|p, r| glyph_pic(p, r, Glyph::Find)),
+        DockerTab::Scripts => Some(|p, r| glyph_pic(p, r, Glyph::Script)),
+        DockerTab::Palettes => Some(|p, r| {
+            // Four swatches in a square.
+            let c = r.center();
+            let cols = [
+                egui::Color32::from_rgb(0xD0, 0x2B, 0x2B),
+                egui::Color32::from_rgb(0xE8, 0xA3, 0x17),
+                egui::Color32::from_rgb(0x1E, 0x9E, 0x3C),
+                egui::Color32::from_rgb(0x1F, 0x6F, 0xD0),
+            ];
+            for (k, col) in cols.into_iter().enumerate() {
+                let o = egui::vec2(
+                    if k % 2 == 0 { -6.5 } else { 0.5 },
+                    if k < 2 { -6.5 } else { 0.5 },
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_size(c + o, egui::vec2(6.0, 6.0)),
+                    0.0,
+                    col,
+                );
+            }
+        }),
+        DockerTab::Lens => Some(|p, r| glyph_pic(p, r, Glyph::Lens)),
+        DockerTab::Blend => Some(|p, r| glyph_pic(p, r, Glyph::Blend)),
+        DockerTab::Contour => Some(|p, r| glyph_pic(p, r, Glyph::Contour)),
+        DockerTab::Envelope => Some(|p, r| tool_pic(p, r, crate::tools::Tool::Envelope)),
+        DockerTab::Extrude => Some(|p, r| glyph_pic(p, r, Glyph::Extrude)),
+        // The Extrude picture, reused until the panel gets its own (a new
+        // picture waits for the maintainer's choice).
+        DockerTab::Shape3d => Some(|p, r| glyph_pic(p, r, Glyph::Extrude)),
+        DockerTab::Bevel => Some(|p, r| glyph_pic(p, r, Glyph::Bevel)),
+        DockerTab::BrushStrokes => Some(|p, r| glyph_pic(p, r, Glyph::BrushStrokes)),
+        DockerTab::BitmapMask => Some(|p, r| tool_pic(p, r, crate::tools::Tool::ColorEyedropper)),
+        DockerTab::ObjectData => Some(|p, r| glyph_pic(p, r, Glyph::DocProperties)),
+        DockerTab::Links => Some(|p, r| {
+            // Two chain links.
+            let c = r.center();
+            let s = egui::Stroke::new(1.3, Tokens::icon());
+            for d in [egui::vec2(-2.8, 2.8), egui::vec2(2.8, -2.8)] {
+                let m = c + d;
+                let pts: Vec<egui::Pos2> = (0..=16)
+                    .map(|k| {
+                        let a = k as f32 / 16.0 * std::f32::consts::TAU;
+                        let (x, y) = (a.cos() * 5.0, a.sin() * 2.6);
+                        // Turned an eighth of a turn.
+                        let h = std::f32::consts::FRAC_1_SQRT_2;
+                        m + egui::vec2((x + y) * h, (y - x) * h)
+                    })
+                    .collect();
+                p.add(egui::Shape::line(pts, s));
+            }
+        }),
+        DockerTab::Symbols => Some(|p, r| glyph_pic(p, r, Glyph::Symbol)),
+        DockerTab::Pages => Some(|p, r| glyph_pic(p, r, Glyph::PageSize)),
+        // The Page Background picture, reused until the panel gets its
+        // own (a new picture waits for the maintainer's choice).
+        DockerTab::FrameGenerator => Some(|p, r| glyph_pic(p, r, Glyph::PageBackground)),
+        // The Perspective picture: the design laid on a surface.
+        DockerTab::Mockup => Some(|p, r| glyph_pic(p, r, Glyph::Perspective)),
+        DockerTab::Guidelines => {
+            Some(|p, r| action_pic(p, r, crate::ui::icons::Action::ShowGuidelines))
+        }
+        DockerTab::Fonts => Some(|p, r| glyph_pic(p, r, Glyph::FontManager)),
+        DockerTab::FontSampler => Some(|p, r| letters(p, r, "Aa", 11.0)),
+        DockerTab::Corners => Some(|p, r| {
+            // A corner rounded off.
+            let c = r.center();
+            let s = egui::Stroke::new(1.4, Tokens::icon());
+            let mut pts = vec![c + egui::vec2(-6.0, 7.0), c + egui::vec2(-6.0, 0.0)];
+            for k in 0..=8 {
+                let a = std::f32::consts::PI + k as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+                pts.push(c + egui::vec2(0.0, 0.0) + egui::vec2(a.cos() * 6.0, a.sin() * 6.0));
+            }
+            pts.push(c + egui::vec2(7.0, -6.0));
+            p.add(egui::Shape::line(pts, s));
+        }),
+        DockerTab::JoinCurves => Some(|p, r| glyph_pic(p, r, Glyph::JoinCurves)),
+        DockerTab::FitToPath => Some(|p, r| {
+            // Letters standing on an arc.
+            let c = r.center();
+            let s = egui::Stroke::new(1.2, Tokens::icon());
+            let pts: Vec<egui::Pos2> = (0..=12)
+                .map(|k| {
+                    let a = std::f32::consts::PI * (1.15 + 0.7 * k as f32 / 12.0);
+                    c + egui::vec2(0.0, 9.0) + egui::vec2(a.cos() * 9.0, a.sin() * 9.0)
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, s));
+            p.text(
+                c + egui::vec2(0.0, -2.5),
+                egui::Align2::CENTER_CENTER,
+                "T",
+                egui::FontId::proportional(10.0),
+                Tokens::icon(),
+            );
+        }),
+        DockerTab::Coordinates => {
+            Some(|p, r| action_pic(p, r, crate::ui::icons::Action::ShowRulers))
+        }
+        DockerTab::VectorMosaic | DockerTab::PictureMosaic | DockerTab::SymbolScatter => {
+            Some(|p, r| glyph_pic(p, r, Glyph::Mosaic))
+        }
+        // The Graph Paper tool's picture, reused until the panel gets its
+        // own (a new picture waits for the maintainer's choice).
+        DockerTab::ShapeGenerator => {
+            Some(|p, r| tool_pic(p, r, crate::tools::Tool::GraphPaper))
+        }
+        DockerTab::Shelf => Some(|p, r| {
+            // An open tray holding a sheet.
+            let c = r.center();
+            let s = egui::Stroke::new(1.3, Tokens::icon());
+            p.add(egui::Shape::line(
+                vec![
+                    c + egui::vec2(-7.0, -1.0),
+                    c + egui::vec2(-7.0, 6.0),
+                    c + egui::vec2(7.0, 6.0),
+                    c + egui::vec2(7.0, -1.0),
+                ],
+                s,
+            ));
+            p.rect_stroke(
+                egui::Rect::from_min_max(c + egui::vec2(-3.5, -6.0), c + egui::vec2(3.5, 3.0)),
+                0.0,
+                s,
+                egui::StrokeKind::Middle,
+            );
+        }),
+        DockerTab::Export => Some(|p, r| action_pic(p, r, crate::ui::icons::Action::Export)),
+        DockerTab::Comments => Some(|p, r| tool_pic(p, r, crate::tools::Tool::Callout)),
+        DockerTab::AiGenerate => Some(|p, r| glyph_pic(p, r, Glyph::Ai)),
+        DockerTab::Effects => Some(|p, r| letters(p, r, "fx", 12.0)),
+        DockerTab::Macros => Some(|p, r| glyph_pic(p, r, Glyph::Record)),
+        DockerTab::PrintMerge => Some(|p, r| action_pic(p, r, crate::ui::icons::Action::Print)),
+        DockerTab::PixelLayers
+        | DockerTab::PixelSelection
+        | DockerTab::PixelRetouch
+        | DockerTab::PixelDistort
+        | DockerTab::PixelEffects
+        | DockerTab::PixelImage
+        | DockerTab::PixelHistogram
+        | DockerTab::PixelHints => crate::ui::pixel_mode::docker_icon(tab),
     }
 }
 
+use crate::ui::menu_glyphs::Glyph;
+
+/// A tab picture from the menus' glyphs, in the icon colour.
+fn glyph_pic(p: &egui::Painter, r: egui::Rect, g: Glyph) {
+    crate::ui::menu_glyphs::draw(p, r, g, Tokens::icon());
+}
+
+/// A tab picture from a tool's icon.
+fn tool_pic(p: &egui::Painter, r: egui::Rect, tool: crate::tools::Tool) {
+    crate::ui::icons::draw(p, r, tool, Tokens::icon());
+}
+
+/// A tab picture from a command's icon.
+fn action_pic(p: &egui::Painter, r: egui::Rect, a: crate::ui::icons::Action) {
+    crate::ui::icons::draw_action(p, r, a, Tokens::icon());
+}
+
+/// A tab picture of a few letters.
+fn letters(p: &egui::Painter, r: egui::Rect, text: &str, size: f32) {
+    p.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(size),
+        Tokens::icon(),
+    );
+}
+
+/// How tall the bar between two stacked dockers is, which drags to share
+/// the column's height between them (#2312).
+pub const DIVIDER_H: f32 = 6.0;
+
+/// Where the docker part of each column lay last frame (under its tab
+/// strip's title row), for the drop that stacks a dragged docker under
+/// the one in front (#2312).
+#[derive(Clone)]
+struct ColumnBody {
+    frame: u64,
+    rect: egui::Rect,
+}
+
+fn body_id(place: DockerPlace) -> egui::Id {
+    egui::Id::new(("docker_column_body", place as u8))
+}
+
+/// A click on the tab of `tab` in the strip of the column at `place`.
+/// A docker in sight (in front, or in the lower part of a split column)
+/// closes the column, the split kept for when it opens again; the lower
+/// docker of a closed split column opens it as it was; another docker
+/// comes to the front, the lower one staying under it (#3524). Show
+/// Below in the tab's menu, or the lower docker's own button, takes the
+/// lower docker out of the split.
+pub(crate) fn click_tab(app: &mut App, place: DockerPlace, tab: DockerTab) {
+    let (_, front, shown) = app.docker_column(place);
+    let below = app.docker_below(place) == Some(tab);
+    if shown && (front == tab || below) {
+        app.set_docker_column(place, false, None);
+    } else if below {
+        app.set_docker_column(place, true, None);
+    } else if !app.open_beside_locked(tab, place) {
+        // A locked front docker stays; the clicked one goes under it
+        // (#3953).
+        app.set_docker_column(place, true, Some(tab));
+    }
+}
+
+/// A column's tabs in the order its strip shows them: the docker shown
+/// in the lower part of a split column last, at the bottom of the strip
+/// as its docker is at the bottom of the column (#3524).
+pub(crate) fn strip_order(tabs: &[DockerTab], below: Option<DockerTab>) -> Vec<DockerTab> {
+    let mut v: Vec<DockerTab> = tabs.iter().copied().filter(|t| Some(*t) != below).collect();
+    if let Some(b) = below.filter(|b| tabs.contains(b)) {
+        v.push(b);
+    }
+    v
+}
+
+/// The upper and lower docker's rectangles in a column's docker part
+/// `full`, the upper one taking `split` of the height, with the divider
+/// between them.
+pub fn stack_rects(full: egui::Rect, split: f32) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let split = crate::app::DockerStack::clamp_split(split);
+    let room = (full.height() - DIVIDER_H).max(0.0);
+    let y = full.top() + (room * split).round();
+    let upper = egui::Rect::from_min_max(full.min, egui::pos2(full.right(), y));
+    let divider = egui::Rect::from_min_max(
+        egui::pos2(full.left(), y),
+        egui::pos2(full.right(), y + DIVIDER_H),
+    );
+    let lower = egui::Rect::from_min_max(egui::pos2(full.left(), y + DIVIDER_H), full.max);
+    (upper, divider, lower)
+}
+
 /// The docker column at `place`: the title bar of the docker in front,
-/// then its page in the width the column has.
+/// then its page in the width the column has. With a docker stacked
+/// under it, the two share the column's height, a bar between them that
+/// drags to change their shares (#2312).
 pub fn dockers(app: &mut App, ui: &mut Ui, place: DockerPlace) {
     let full = ui.max_rect();
+    let nr = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            body_id(place),
+            ColumnBody {
+                frame: nr,
+                rect: full,
+            },
+        )
+    });
     let (_, front, _) = app.docker_column(place);
+    let stacked = app
+        .docker_below(place)
+        .filter(|_| !crate::ui::phone::phone());
+    let (Some(below), Some(i)) = (stacked, place.column_index()) else {
+        docker_part(app, ui, front, place);
+        return;
+    };
+    let (upper, divider, lower) = stack_rects(full, app.docker_stacks[i].split);
+    let mut up = ui.new_child(egui::UiBuilder::new().max_rect(upper));
+    up.set_clip_rect(upper.intersect(ui.clip_rect()));
+    docker_part(app, &mut up, front, place);
+    let resp = ui
+        .interact(
+            divider,
+            egui::Id::new(("docker_stack_divider", place as u8)),
+            egui::Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .rich_tip(tr("docker.stack_divider"));
+    let line = if resp.hovered() || resp.dragged() {
+        Tokens::text_dim()
+    } else {
+        crate::theme::Tokens::window_border()
+    };
+    ui.painter()
+        .rect_filled(divider, 0.0, crate::theme::Tokens::tab_strip());
+    ui.painter().hline(
+        divider.x_range(),
+        divider.center().y,
+        egui::Stroke::new(1.0, line),
+    );
+    if resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let room = (full.height() - DIVIDER_H).max(1.0);
+            let split = (p.y - DIVIDER_H / 2.0 - full.top()) / room;
+            app.docker_stacks[i].split = crate::app::DockerStack::clamp_split(split);
+        }
+    }
+    let mut low = ui.new_child(egui::UiBuilder::new().max_rect(lower));
+    low.set_clip_rect(lower.intersect(ui.clip_rect()));
+    docker_part(app, &mut low, below, place);
+    ui.advance_cursor_after_rect(full);
+}
+
+/// One docker of a column in the room `ui` gives it: its title bar, then
+/// its page.
+fn docker_part(app: &mut App, ui: &mut Ui, front: DockerTab, place: DockerPlace) {
+    let full = ui.max_rect();
     docker_title(app, ui, front, place);
     let content = egui::Rect::from_min_max(egui::pos2(full.left(), full.top() + TITLE_H), full.max);
     ui.painter()
@@ -702,7 +1344,12 @@ fn docker_title(app: &mut App, ui: &mut Ui, tab: DockerTab, place: DockerPlace) 
         egui::vec2(full.width(), TITLE_H),
         egui::Sense::click_and_drag(),
     );
-    let resp = resp.rich_tip(format!("{}\n{}", tr(tab.key()), tr("docker.title_desc")));
+    let desc = if place == DockerPlace::Floating {
+        "docker.title_floating_desc"
+    } else {
+        "docker.title_desc"
+    };
+    let resp = resp.rich_tip(format!("{}\n{}", tr(tab.key()), tr(desc)));
     ui.painter()
         .rect_filled(bar, 0.0, crate::theme::Tokens::tab_strip());
     ui.painter().text(
@@ -712,7 +1359,11 @@ fn docker_title(app: &mut App, ui: &mut Ui, tab: DockerTab, place: DockerPlace) 
         egui::FontId::proportional(12.0),
         Tokens::text(),
     );
-    if resp.drag_started_by(egui::PointerButton::Primary) {
+    // A panel in a window of its own moves with that window, by the
+    // system's title bar; dragging docks only within the main window.
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+    {
         let grab = resp
             .interact_pointer_pos()
             .map(|p| p - bar.min)
@@ -723,18 +1374,27 @@ fn docker_title(app: &mut App, ui: &mut Ui, tab: DockerTab, place: DockerPlace) 
             last: None,
         });
     }
-    egui::Popup::context_menu(&resp)
-        .id(egui::Id::new(("docker_title_menu", tab.key())))
-        .style(crate::ui::menus::menu_popup_style)
-        .show(|ui| {
-            crate::ui::menus::body(ui, |ui| {
-                place_menu(app, ui, tab);
-                crate::ui::menus::sep(ui);
-                if crate::ui::menus::item(ui, "docker.close_docker", "", true) {
-                    app.close_docker(tab);
-                }
-            })
-        });
+    // A floating panel, in the main window or in a window of its own,
+    // docks back where it was with a double click on its title or with
+    // Dock Back, first in its title's menu (#3950, #4247).
+    if place == DockerPlace::Floating && resp.double_clicked_by(egui::PointerButton::Primary) {
+        app.docker_drag = None;
+        app.dock_back(tab);
+    }
+    crate::ui::context_menus::filter_popup(
+        egui::Popup::context_menu(&resp)
+            .id(egui::Id::new(("docker_title_menu", tab.key())))
+            .style(crate::ui::menus::menu_popup_style),
+        &app.settings.context_menus,
+        "docker_title",
+    )
+    .show(|ui| {
+        let _scope =
+            crate::ui::context_menus::Scope::new(&app.settings.context_menus, "docker_title");
+        crate::ui::menus::body(ui, |ui| {
+            docker_context_menu(app, ui, tab);
+        })
+    });
     let grey = crate::theme::Tokens::text_dim();
     // Close, at the right end.
     let close = egui::Rect::from_center_size(
@@ -767,13 +1427,23 @@ fn docker_title(app: &mut App, ui: &mut Ui, tab: DockerTab, place: DockerPlace) 
         egui::pos2(bar.right() - 36.0, bar.center().y),
         egui::vec2(20.0, 20.0),
     );
+    // The lower docker of a stacked column folds back into its tab alone.
+    let lower = app.docker_below(place) == Some(tab);
     let resp = ui
         .interact(
             fold,
-            egui::Id::new(("docker_fold", place as u8)),
+            if lower {
+                egui::Id::new(("docker_fold_lower", place as u8))
+            } else {
+                egui::Id::new(("docker_fold", place as u8))
+            },
             egui::Sense::click(),
         )
-        .rich_tip(tr("docker.collapse"));
+        .rich_tip(tr(if lower {
+            "docker.unstack"
+        } else {
+            "docker.collapse"
+        }));
     let col = if resp.hovered() { Tokens::text() } else { grey };
     for points in fold_arrows(fold, strip_at_left(place)) {
         ui.painter().add(egui::epaint::PathShape::convex_polygon(
@@ -783,7 +1453,11 @@ fn docker_title(app: &mut App, ui: &mut Ui, tab: DockerTab, place: DockerPlace) 
         ));
     }
     if resp.clicked() {
-        app.set_docker_column(place, false, None);
+        if lower {
+            app.unstack_docker(place);
+        } else {
+            app.set_docker_column(place, false, None);
+        }
     }
 }
 
@@ -806,13 +1480,33 @@ fn docker_page(app: &mut App, ui: &mut Ui, tab: DockerTab) {
     }
     egui::ScrollArea::vertical()
         .id_salt(("docker_scroll", tab.key()))
-        .show(ui, |ui| match tab {
-            DockerTab::Properties => properties(app, ui),
-            DockerTab::Hints | DockerTab::Objects => {}
-            DockerTab::Transformations => crate::ui::transform_docker::transformations(app, ui),
-            DockerTab::Undo => undo_docker(app, ui),
-            other => crate::ui::dockers2::show(app, ui, other),
+        .show(ui, |ui| {
+            // The page is as wide as the panel: sizes taken from the room
+            // left (previews, fields) fit it, rather than the widest row
+            // widening the page past the panel's edge (#4323).
+            ui.set_max_width(ui.available_width());
+            crate::ui::docker_form::begin_page(ui);
+            docker_page_body(app, ui, tab);
+            crate::ui::docker_form::end_page(ui);
         });
+}
+
+/// The page of `tab` inside its scroll area.
+fn docker_page_body(app: &mut App, ui: &mut Ui, tab: DockerTab) {
+    match tab {
+        DockerTab::Properties => {
+            // The editors it shares with other panels look at the
+            // layout while it draws (the classic one: right-aligned
+            // labels, the colour picker laid open).
+            classic::set_active(ui.ctx(), app.settings.properties_classic);
+            properties(app, ui);
+            classic::set_active(ui.ctx(), false);
+        }
+        DockerTab::Hints | DockerTab::Objects => {}
+        DockerTab::Transformations => crate::ui::transform_docker::transformations(app, ui),
+        DockerTab::Undo => undo_docker(app, ui),
+        other => crate::ui::dockers2::show(app, ui, other),
+    }
 }
 
 fn color_row(ui: &mut Ui, label: &str, c: &mut Color) -> bool {
@@ -823,7 +1517,13 @@ fn color_row(ui: &mut Ui, label: &str, c: &mut Color) -> bool {
 /// is shown, and the one picked goes to all of them.
 fn color_row_mixed(ui: &mut Ui, label: &str, c: &mut Color, mixed: bool) -> bool {
     ui.horizontal(|ui| {
-        ui.label(label);
+        // The label in the sections' label column, as the other rows.
+        let before = ui.cursor().min.x;
+        ui.label(egui::RichText::new(label).color(Tokens::text_dim()));
+        let used = ui.cursor().min.x - before;
+        if used < PROP_LABEL_W {
+            ui.add_space(PROP_LABEL_W - used);
+        }
         // The picker opens beside the swatch and keeps the colour's
         // model.
         let before = ui.cursor().min;
@@ -845,13 +1545,52 @@ fn color_row_mixed(ui: &mut Ui, label: &str, c: &mut Color, mixed: bool) -> bool
 }
 
 /// Give the selection these further fills and outlines (one undo step).
-fn set_extra_paint(app: &mut App, fills: Vec<Fill>, strokes: Vec<tracedraw_core::Stroke>) {
+fn set_extra_paint(
+    app: &mut App,
+    fills: Vec<Fill>,
+    strokes: Vec<tracedraw_core::Stroke>,
+    looks: Option<Vec<FillLook>>,
+) {
     let shapes = app.selection.clone();
     app.run(Command::SetExtraPaint {
         shapes,
         fills,
         strokes,
+        looks,
     });
+}
+
+/// Grow, Move and Blur under a further fill: its look of its own (see
+/// [`FillLook`]). Whether a field changed.
+fn fill_look_row(app: &App, ui: &mut Ui, look: &mut FillLook) -> bool {
+    let units = app.units;
+    let mut changed = false;
+    let mut field = |ui: &mut Ui, v: &mut f64, lo: f64, key: &str| {
+        let mut x = units.from_mm(*v);
+        let r = ui
+            .add(
+                crate::ui::field::NumField::new(&mut x)
+                    .speed(0.1)
+                    .max_decimals(2)
+                    .range(units.from_mm(lo)..=units.from_mm(500.0))
+                    .suffix(format!(" {}", units.short())),
+            )
+            .rich_tip(crate::ui::tips::keyed(key));
+        if r.changed() {
+            *v = units.to_mm(x).clamp(lo, 500.0);
+            changed = true;
+        }
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("docker.fill_grow"));
+        field(ui, &mut look.grow, -500.0, "docker.fill_grow");
+        ui.label(tr("docker.fill_move"));
+        field(ui, &mut look.move_x, -500.0, "docker.fill_move_x");
+        field(ui, &mut look.move_y, -500.0, "docker.fill_move_y");
+        ui.label(tr("docker.fill_blur"));
+        field(ui, &mut look.blur, 0.0, "docker.fill_blur");
+    });
+    changed
 }
 
 /// The further fills of the selection (the first object's): each with
@@ -900,6 +1639,29 @@ fn object_opacity_row(app: &mut App, ui: &mut Ui, salt: &str) {
     }
 }
 
+/// The chosen mesh nodes' own transparency (#2789, #2154), apart from
+/// the whole object's: shown while mesh nodes are chosen.
+fn mesh_node_transparency_row(app: &mut App, ui: &mut Ui) {
+    let Some((id, i)) = app.selected_mesh_node() else {
+        return;
+    };
+    let alpha = match app.doc().find_shape(id).map(|s| &s.fill) {
+        Some(Fill::Mesh(m)) => m.nodes.get(i).map_or(1.0, |n| n.alpha),
+        _ => return,
+    };
+    let mut transparency = ((1.0 - alpha) * 100.0).round() as i32;
+    ui.horizontal(|ui| {
+        ui.label(tr("toolbar.mesh_node_transparency"));
+        if ui
+            .add(crate::ui::Slider::new(&mut transparency, 0..=100).suffix(" %"))
+            .rich_tip(crate::ui::tips::keyed("toolbar.mesh_node_transparency"))
+            .changed()
+        {
+            app.set_mesh_node_alpha(1.0 - transparency as f32 / 100.0);
+        }
+    });
+}
+
 /// Fill winding (#1211, #1919): on, the selected curves fill with the
 /// nonzero rule, so where their contours overlap turning the same way the
 /// fill stays (traced lettering made of overlapping parts); off, with the
@@ -940,26 +1702,7 @@ fn fill_winding_row(app: &mut App, ui: &mut Ui) {
 /// outline: `Some(true)` all of them, `Some(false)` none, `None` mixed or
 /// nothing selected.
 pub fn overprint_state(app: &App, fill: bool) -> Option<bool> {
-    let targets = app.paint_targets();
-    let on = targets
-        .iter()
-        .filter(|s| {
-            if fill {
-                s.overprint_fill
-            } else {
-                s.overprint_outline
-            }
-        })
-        .count();
-    if targets.is_empty() {
-        None
-    } else if on == targets.len() {
-        Some(true)
-    } else if on == 0 {
-        Some(false)
-    } else {
-        None
-    }
+    app.selection_overprint(fill)
 }
 
 /// The Overprint fill or Overprint outline checkbox of the docker (#1200),
@@ -984,10 +1727,49 @@ fn overprint_row(app: &mut App, ui: &mut Ui, fill: bool) {
     }
 }
 
+/// The two arrows beside a further fill or outline (`i` of `count`): the
+/// first paints it one place earlier (the second fill or outline trades
+/// places with the first), the second one place later. `Some((i, true))`
+/// for earlier, `Some((i, false))` for later.
+fn order_buttons(ui: &mut Ui, i: usize, count: usize) -> Option<(usize, bool)> {
+    let mut out = None;
+    if ui
+        .small_button("\u{2191}")
+        .rich_tip(crate::ui::tips::keyed("docker.paint_earlier"))
+        .clicked()
+    {
+        out = Some((i, true));
+    }
+    if ui
+        .add_enabled(i + 1 < count, egui::Button::new("\u{2193}").small())
+        .rich_tip(crate::ui::tips::keyed("docker.paint_later"))
+        .rich_disabled_tip(crate::ui::tips::keyed("docker.paint_later"))
+        .clicked()
+    {
+        out = Some((i, false));
+    }
+    out
+}
+
+/// Further paint `i` one place earlier (the first trades places with
+/// `base`, when there is one) or later, in paint order.
+fn paint_order_step<T>(base: Option<&mut T>, extras: &mut [T], i: usize, earlier: bool) {
+    match (earlier, i, base) {
+        (true, 0, Some(b)) => std::mem::swap(b, &mut extras[0]),
+        (true, 0, None) => {}
+        (true, _, _) => extras.swap(i - 1, i),
+        (false, _, _) if i + 1 < extras.len() => extras.swap(i, i + 1),
+        (false, _, _) => {}
+    }
+}
+
 fn extra_fills(app: &mut App, ui: &mut Ui, first: &tracedraw_core::Shape, has_fill: bool) {
     let mut fills = first.extra_fills.clone();
     let mut changed = false;
     let mut remove = None;
+    let count = fills.len();
+    let mut moved = None;
+    let mut looks: Vec<FillLook> = (0..count).map(|i| first.fill_look(i)).collect();
     for (i, f) in fills.iter_mut().enumerate() {
         ui.separator();
         ui.horizontal(|ui| {
@@ -999,29 +1781,57 @@ fn extra_fills(app: &mut App, ui: &mut Ui, first: &tracedraw_core::Shape, has_fi
             {
                 remove = Some(i);
             }
+            moved = moved.or(order_buttons(ui, i, count));
         });
         ui.push_id(("extra_fill", i), |ui| {
             changed |= fill_editor(ui, f);
+            changed |= fill_look_row(app, ui, &mut looks[i]);
         });
     }
     if let Some(i) = remove {
         fills.remove(i);
+        looks.remove(i);
         changed = true;
+    }
+    if let Some((i, earlier)) = moved.filter(|_| remove.is_none()) {
+        let mut base = first.fill.clone();
+        paint_order_step(Some(&mut base), &mut fills, i, earlier);
+        // The looks move with the further fills; the first fill has none,
+        // so trading with it leaves the look in its place.
+        paint_order_step(None, &mut looks, i, earlier);
+        let shapes = app.selection.clone();
+        let cmds = [
+            Command::SetFill {
+                shapes: shapes.clone(),
+                fill: base,
+            },
+            Command::SetExtraPaint {
+                shapes,
+                fills,
+                strokes: first.extra_strokes.clone(),
+                looks: Some(looks),
+            },
+        ];
+        if let Err(e) = app.run_batch_keeping_lines("Fill Order", &cmds) {
+            app.status = e.to_string();
+        }
+        return;
     }
     if has_fill {
         ui.add_space(4.0);
     }
     if has_fill
         && ui
-            .button(tr("docker.add_fill"))
+            .ibutton("docker.add_fill")
             .rich_tip(tr("docker.add_fill_tip"))
             .clicked()
     {
         fills.push(first.fill.clone());
+        looks.push(FillLook::default());
         changed = true;
     }
     if changed {
-        set_extra_paint(app, fills, first.extra_strokes.clone());
+        set_extra_paint(app, fills, first.extra_strokes.clone(), Some(looks));
     }
 }
 
@@ -1033,6 +1843,8 @@ fn extra_strokes(app: &mut App, ui: &mut Ui, first: &tracedraw_core::Shape, has_
     let custom = crate::ui::line_style::OutlineLib::of(app);
     let mut changed = false;
     let mut remove = None;
+    let count = strokes.len();
+    let mut moved = None;
     for (i, st) in strokes.iter_mut().enumerate() {
         ui.separator();
         ui.horizontal(|ui| {
@@ -1044,6 +1856,7 @@ fn extra_strokes(app: &mut App, ui: &mut Ui, first: &tracedraw_core::Shape, has_
             {
                 remove = Some(i);
             }
+            moved = moved.or(order_buttons(ui, i, count));
         });
         ui.push_id(("extra_stroke", i), |ui| {
             let mut s = Some(st.clone());
@@ -1059,12 +1872,33 @@ fn extra_strokes(app: &mut App, ui: &mut Ui, first: &tracedraw_core::Shape, has_
         strokes.remove(i);
         changed = true;
     }
+    if let Some((i, earlier)) = moved.filter(|_| remove.is_none()) {
+        let mut base = first.stroke.clone();
+        paint_order_step(base.as_mut(), &mut strokes, i, earlier);
+        let shapes = app.selection.clone();
+        let cmds = [
+            Command::SetStroke {
+                shapes: shapes.clone(),
+                stroke: base,
+            },
+            Command::SetExtraPaint {
+                shapes,
+                fills: first.extra_fills.clone(),
+                strokes,
+                looks: None,
+            },
+        ];
+        if let Err(e) = app.run_batch_keeping_lines("Outline Order", &cmds) {
+            app.status = e.to_string();
+        }
+        return;
+    }
     if has_outline {
         ui.add_space(4.0);
     }
     if has_outline
         && ui
-            .button(tr("docker.add_outline"))
+            .ibutton("docker.add_outline")
             .rich_tip(tr("docker.add_outline_tip"))
             .clicked()
     {
@@ -1076,7 +1910,7 @@ fn extra_strokes(app: &mut App, ui: &mut Ui, first: &tracedraw_core::Shape, has_
         changed = true;
     }
     if changed {
-        set_extra_paint(app, first.extra_fills.clone(), strokes);
+        set_extra_paint(app, first.extra_fills.clone(), strokes, None);
     }
 }
 
@@ -1104,6 +1938,62 @@ pub(crate) fn shadow_summary(sh: &tracedraw_core::Shadow) -> String {
     )
 }
 
+/// The area a closed object covers on the page, mm²: rectangles,
+/// ellipses and pies, polygons and stars, and closed curves, holes taken
+/// out as its fill rule has them; `None` for anything else (open curves,
+/// text, pictures, tables, groups) (#2599).
+pub(crate) fn selection_area_mm2(s: &tracedraw_core::Shape) -> Option<f64> {
+    use tracedraw_core::ShapeKind as K;
+    let closed = match &s.kind {
+        K::Rect { .. } | K::Polygon { .. } => true,
+        K::Ellipse { .. } | K::Path { .. } => !s.kind.is_open_curve(),
+        _ => false,
+    };
+    if !closed {
+        return None;
+    }
+    // A whole ellipse is drawn with four curves a little off the true
+    // ellipse; its area is the true one, as a measure should be.
+    if let K::Ellipse { rect, arc: None } = &s.kind {
+        let a = std::f64::consts::PI * rect.width() * rect.height() / 4.0
+            * s.transform.determinant().abs();
+        return a.is_finite().then_some(a);
+    }
+    let a = tracedraw_core::shaping::filled_area(&s.page_path(), s.fill_rule);
+    a.is_finite().then_some(a)
+}
+
+/// The curve length or perimeter of one vector object on the page, mm,
+/// and whether the object is closed (perimeter vs open curve length):
+/// rectangles, ellipses, arcs and pies, polygons and stars, and curves
+/// (all subpaths summed, including inner holes); `None` for anything
+/// else (text, pictures, tables, groups).
+pub(crate) fn selection_length_mm(s: &tracedraw_core::Shape) -> Option<(f64, bool)> {
+    use kurbo::{ParamCurveArclen, Shape as _};
+    use tracedraw_core::ShapeKind as K;
+    let supported = matches!(
+        &s.kind,
+        K::Rect { .. } | K::Ellipse { .. } | K::Polygon { .. } | K::Path { .. }
+    );
+    if !supported {
+        return None;
+    }
+    let closed = !s.kind.is_open_curve();
+    // A whole ellipse is drawn with four cubic curves a little off the
+    // true ellipse; measure the true ellipse perimeter directly.
+    if let K::Ellipse { rect, arc: None } = &s.kind {
+        let e = s.transform * kurbo::Ellipse::from_rect(kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1));
+        let len = e.perimeter(1e-6);
+        return len.is_finite().then_some((len, true));
+    }
+    let len: f64 = s
+        .page_path()
+        .segments()
+        .map(|seg| seg.arclen(1e-6))
+        .sum();
+    len.is_finite().then_some((len, closed))
+}
+
 fn properties(app: &mut App, ui: &mut Ui) {
     let cc = app.current_colors;
     ui.data_mut(|d| d.insert_temp(current_colors_id(), cc));
@@ -1120,7 +2010,18 @@ fn properties(app: &mut App, ui: &mut Ui) {
             ui.add_space(2.0);
             let mut stroke = app.default_stroke();
             let custom = crate::ui::line_style::OutlineLib::of(app);
-            if outline_editor(ui, &mut stroke, &custom) {
+            let edited = if app.settings.properties_classic {
+                classic::outline_editor(
+                    ui,
+                    &mut stroke,
+                    &custom,
+                    &StrokeMix::default(),
+                    &mut Vec::new(),
+                )
+            } else {
+                outline_editor(ui, &mut stroke, &custom)
+            };
+            if edited {
                 app.set_default_properties(tracedraw_core::DefaultKind::Graphic, |p| {
                     p.stroke = stroke
                 });
@@ -1163,6 +2064,48 @@ fn properties(app: &mut App, ui: &mut Ui) {
         .monospace()
         .size(11.0),
     );
+    // One closed object: the area it covers, in the document's unit
+    // squared (#2599).
+    if let Some(area) = shapes
+        .first()
+        .filter(|_| shapes.len() == 1)
+        .and_then(selection_area_mm2)
+    {
+        let k = app.units.world_from_mm(1.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{} {:.2} {}\u{b2}",
+                tr("docker.area"),
+                area * k * k,
+                app.units.short()
+            ))
+            .monospace()
+            .size(11.0),
+        )
+        .rich_tip(crate::ui::tips::keyed("docker.area"));
+    }
+    if let Some((length, closed)) = shapes
+        .first()
+        .filter(|_| shapes.len() == 1)
+        .and_then(selection_length_mm)
+    {
+        let key = if closed {
+            "docker.perimeter"
+        } else {
+            "docker.length"
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "{} {:.2} {}",
+                tr(key),
+                app.units.world_from_mm(length),
+                app.units.short()
+            ))
+            .monospace()
+            .size(11.0),
+        )
+        .rich_tip(crate::ui::tips::keyed(key));
+    }
 
     ui.separator();
     // A jump from elsewhere (F11 to the fill, the outline from the status
@@ -1170,6 +2113,7 @@ fn properties(app: &mut App, ui: &mut Ui) {
     if let Some(i) = app.properties_open.take() {
         let id = if i == 0 { "fill" } else { "outline" };
         app.settings.properties_closed.retain(|c| c != id);
+        app.settings.properties_tab = id.to_string();
     }
     // The sections this object has, in the docker's order, with the
     // buttons that open and close them.
@@ -1222,10 +2166,18 @@ fn properties(app: &mut App, ui: &mut Ui) {
         ));
     }
     sections.push(("summary", "docker.summary", SectionIcon::Summary));
+    // The classic layout shows one section, picked by its tab.
+    let classic = app.settings.properties_classic;
+    let ids: Vec<&str> = sections.iter().map(|(id, _, _)| *id).collect();
+    let tab = classic::shown_tab(app, &ids);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for (id, key, icon) in &sections {
-            let open = !app.settings.properties_closed.iter().any(|c| c == id);
+            let open = if classic {
+                tab == Some(*id)
+            } else {
+                !app.settings.properties_closed.iter().any(|c| c == id)
+            };
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
             let fill = if open {
                 Some(Tokens::tool_active())
@@ -1244,20 +2196,37 @@ fn properties(app: &mut App, ui: &mut Ui) {
             // A click shows the section alone, so the docker's content
             // is what was picked at the top; with Ctrl or Shift it opens
             // or closes beside the others, as the headers do (#2200).
-            let tip = crate::ui::tips::pair(key, "docker.section_pick_hint");
+            let tip = if classic {
+                tr(key)
+            } else {
+                crate::ui::tips::pair(key, "docker.section_pick_hint")
+            };
             #[cfg(test)]
             ui.ctx()
                 .data_mut(|d| d.insert_temp(section_button_id(id), rect));
-            if resp.rich_tip(tip).clicked() {
+            let clicked = resp.rich_tip(tip).clicked();
+            if clicked && classic {
+                app.settings.properties_tab = id.to_string();
+            } else if clicked {
                 let beside = ui.input(|i| i.modifiers.command || i.modifiers.shift);
                 let shown: Vec<&str> = sections.iter().map(|(id, _, _)| *id).collect();
                 pick_section(app, id, &shown, beside);
             }
         }
+        // The switch between the grouped layout and the classic one, at
+        // the end of the row.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            classic::layout_button(app, ui);
+        });
     });
     ui.add_space(2.0);
     for (id, key, _) in sections {
-        if !section_header(app, ui, id, &tr(key)) {
+        if classic {
+            if tab != Some(id) {
+                continue;
+            }
+            classic::title(ui, &tr(key));
+        } else if !section_header(app, ui, id, &tr(key)) {
             continue;
         }
         ui.add_space(2.0);
@@ -1273,7 +2242,18 @@ fn properties(app: &mut App, ui: &mut Ui) {
                 let old = app.text_selection_stroke().unwrap_or(None);
                 let mut stroke = old.clone();
                 let custom = crate::ui::line_style::OutlineLib::of(app);
-                if outline_editor(ui, &mut stroke, &custom) {
+                let edited = if classic {
+                    classic::outline_editor(
+                        ui,
+                        &mut stroke,
+                        &custom,
+                        &StrokeMix::default(),
+                        &mut Vec::new(),
+                    )
+                } else {
+                    outline_editor(ui, &mut stroke, &custom)
+                };
+                if edited {
                     app.text_apply_outline(stroke);
                 }
             }
@@ -1289,7 +2269,12 @@ fn properties(app: &mut App, ui: &mut Ui) {
                 let mut stroke = old.clone();
                 let custom = crate::ui::line_style::OutlineLib::of(app);
                 let mut touched = Vec::new();
-                if outline_editor_mixed(ui, &mut stroke, &custom, &mix, &mut touched) {
+                let edited = if classic {
+                    classic::outline_editor(ui, &mut stroke, &custom, &mix, &mut touched)
+                } else {
+                    outline_editor_mixed(ui, &mut stroke, &custom, &mix, &mut touched, true)
+                };
+                if edited {
                     // Dragging in the picker (or a slider): one step, and
                     // a new colour joins the document palette on release.
                     let live = app.live_stroke.is_some() || ui.input(|i| i.pointer.any_down());
@@ -1300,13 +2285,18 @@ fn properties(app: &mut App, ui: &mut Ui) {
                     }
                 }
                 let has = stroke.is_some() || mix.presence;
+                if classic {
+                    ui.separator();
+                } else {
+                    group_heading(ui, "docker.group_opacity");
+                }
                 object_opacity_row(app, ui, "outline");
                 extra_strokes(app, ui, first, has);
                 // Overprint and the dialog's button on one row (#1200).
                 ui.horizontal_wrapped(|ui| {
                     overprint_row(app, ui, false);
                     if ui
-                        .button(tr("docker.outline_pen_dialog"))
+                        .ibutton("docker.outline_pen_dialog")
                         .rich_tip(tr("docker.outline_pen_dialog_tip"))
                         .clicked()
                     {
@@ -1333,9 +2323,11 @@ fn properties(app: &mut App, ui: &mut Ui) {
                 // them (not every frame).
                 let fetch = || app.pattern_library();
                 let mut pickers = PatternPickers::new(&fetch);
+                pickers.folder = app.settings.pattern_folder.clone();
                 let mut edited =
                     fill_editor_mixed(ui, &mut fill, &mix, &mut touched, Some(&mut pickers));
                 let action = pickers.action;
+                let folder_file = pickers.file.take();
                 // Where a fountain's nodes sit, in numbers (#1200).
                 if let (Fill::Fountain(f), Some(b)) = (&mut fill, base.as_ref()) {
                     if let Some(bounds) = app.doc().shape_on_page(b.id).map(|s| s.bounds()) {
@@ -1348,6 +2340,9 @@ fn properties(app: &mut App, ui: &mut Ui) {
                 let has = !matches!(fill, Fill::None) || mix.kind;
                 if let Some(action) = action {
                     app.run_pattern_action(action);
+                }
+                if let Some(f) = folder_file {
+                    app.import_pattern_bitmap(&f);
                 }
                 if edited {
                     // Dragging in the picker: one step, and the colour
@@ -1366,13 +2361,14 @@ fn properties(app: &mut App, ui: &mut Ui) {
                     }
                 }
                 object_opacity_row(app, ui, "fill");
+                mesh_node_transparency_row(app, ui);
                 fill_winding_row(app, ui);
                 extra_fills(app, ui, first, has);
                 // Overprint and the dialog's button on one row (#1200).
                 ui.horizontal_wrapped(|ui| {
                     overprint_row(app, ui, true);
                     if ui
-                        .button(tr("docker.edit_fill_dialog"))
+                        .ibutton("docker.edit_fill_dialog")
                         .rich_tip(tr("docker.edit_fill_dialog_tip"))
                         .clicked()
                     {
@@ -1390,13 +2386,22 @@ fn properties(app: &mut App, ui: &mut Ui) {
             }
             "effects" => {
                 let id = first.id;
+                // Every effect the object wears, the live ones of its
+                // stack (envelope, contour, extrusion, shadows...) first,
+                // each with its eye and Edit as the bitmap effects
+                // under them (#4231).
+                if !first.effect_stack().is_empty() {
+                    let shape = first.clone();
+                    crate::ui::effects_docker::stack_rows(app, ui, &shape);
+                    ui.add_space(2.0);
+                }
                 crate::ui::effect_dialog::fx_section(app, ui, id);
             }
             "shadow" => {
                 if let Some(sh) = shadow {
                     ui.label(shadow_summary(&sh));
                     if ui
-                        .button(tr("context.edit_shadow"))
+                        .ibutton("context.edit_shadow")
                         .rich_tip(tr("docker.edit_shadow_tip"))
                         .clicked()
                     {
@@ -1405,64 +2410,79 @@ fn properties(app: &mut App, ui: &mut Ui) {
                 }
             }
             "character" => {
-                if let ShapeKind::Text { spans, .. } = &first.kind {
-                    // The selected characters' span while text is edited,
-                    // else the first span.
-                    let chosen = app.text_selection_span();
-                    if let Some(sp) = chosen.as_ref().or(spans.first()) {
-                        let u = app.text_units();
-                        // The styles set on the characters, after the
-                        // weight and slant (#1209).
-                        let mut styles: Vec<String> = Vec::new();
-                        if sp.bold {
-                            styles.push(tr("docker.bold"));
-                        }
-                        if sp.italic {
-                            styles.push(tr("docker.italic"));
-                        }
-                        for (style, key) in [
-                            (sp.underline, "docker.underline"),
-                            (sp.strikethrough, "docker.strikethrough"),
-                        ] {
-                            if style.is_on() {
-                                styles.push(format!(
-                                    "{} ({})",
-                                    tr(key),
-                                    crate::ui::text_docker::line_style_name(style)
+                if matches!(first.kind, ShapeKind::Text { .. }) {
+                    let target = first.clone();
+                    app.sync_text_defaults_from(target.id);
+                    ui.push_id("prop_char", |ui| {
+                        crate::ui::text_docker::character_panel(
+                            app,
+                            ui,
+                            Some(&target),
+                            "prop_char",
+                            false,
+                            true,
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            crate::ui::keynav::ComboBox::from_id_salt("prop_char_case")
+                                .selected_text(tr("edit_text.case"))
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    use crate::ops2::CaseMode as C;
+                                    for (m, key) in [
+                                        (C::Sentence, "menu.text.case_sentence"),
+                                        (C::Lower, "menu.text.case_lower"),
+                                        (C::Upper, "menu.text.case_upper"),
+                                        (C::Title, "menu.text.case_title"),
+                                        (C::Toggle, "menu.text.case_toggle"),
+                                    ] {
+                                        if ui.selectable_label(false, tr(key)).clicked() {
+                                            app.change_case(m);
+                                        }
+                                    }
+                                })
+                                .response
+                                .rich_tip(crate::ui::tips::pair(
+                                    "edit_text.case",
+                                    "edit_text.case_tip",
                                 ));
+                            if ui
+                                .ibutton("menu.text.edit_text")
+                                .rich_tip(tr("menu.text.edit_text_desc"))
+                                .clicked()
+                            {
+                                app.open_edit_text_dialog();
                             }
-                        }
-                        if sp.all_caps {
-                            styles.push(tr("docker.all_caps"));
-                        }
-                        if sp.enclosed {
-                            styles.push(tr("docker.enclosed"));
-                        }
-                        if sp.overprint_fill.unwrap_or(first.overprint_fill) {
-                            styles.push(tr("docker.overprint_fill"));
-                        }
-                        if sp.overprint_outline.unwrap_or(first.overprint_outline) {
-                            styles.push(tr("docker.overprint_outline"));
-                        }
-                        let styles = styles.iter().map(|s| format!(" {s}")).collect::<String>();
-                        ui.label(format!(
-                            "{} {} {}{}",
-                            sp.font_family,
-                            crate::ui::field::format_number(
-                                u.from_pt(sp.size_pt),
+                            if !app.editing_text()
+                                && ui.ibutton("docker.edit_with_text_tool").clicked()
+                            {
+                                app.begin_text_edit(target.id);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.collapsing(tr("docker.paragraph"), |ui| {
+                            crate::ui::text_docker::paragraph_panel(
+                                app,
+                                ui,
+                                Some(&target),
+                                "prop_para",
                                 false,
-                                0,
-                                Some(2)
-                            ),
-                            u.short(),
-                            styles
-                        ));
-                    }
-                    ui.label(
-                        egui::RichText::new(tr("docker.edit_with_text_tool"))
-                            .color(Tokens::text_dim())
-                            .size(11.0),
-                    );
+                                true,
+                            );
+                        });
+                        if matches!(target.kind, ShapeKind::Text { frame: Some(_), .. }) {
+                            ui.collapsing(tr("docker.frame"), |ui| {
+                                crate::ui::text_docker::frame_panel(
+                                    app,
+                                    ui,
+                                    Some(&target),
+                                    "prop_frame",
+                                    false,
+                                    true,
+                                );
+                            });
+                        }
+                    });
                 }
             }
             "summary" => summary_section(app, ui, &shapes),
@@ -1547,9 +2567,26 @@ fn summary_section(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::Shape])
     let Some(info) = summary_info(app) else {
         return;
     };
+    // The classic layout lines the labels up on the right of a column.
+    let column = classic::active(ui.ctx()).then(|| {
+        let keys = [
+            "docker.summary_selection",
+            "docker.summary_layer",
+            "docker.summary_type",
+            "docker.summary_size",
+            "docker.summary_center",
+            "docker.summary_rotation_center",
+        ];
+        classic::label_column(ui, &keys.map(tr))
+    });
     let value = |ui: &mut Ui, key: &str, text: String| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(tr(key)).color(Tokens::text_dim()));
+            match column {
+                Some(w) => classic::right_label(ui, &tr(key), w),
+                None => {
+                    ui.label(egui::RichText::new(tr(key)).color(Tokens::text_dim()));
+                }
+            }
             ui.label(text);
         });
     };
@@ -1622,7 +2659,7 @@ fn summary_section(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::Shape])
         .selected_text(chosen)
         .width(200.0)
         .show_ui(ui, |ui| {
-            if ui.selectable_label(!on, tr("context.wrap_none")).clicked() && on {
+            if ui.iselectable(!on, "context.wrap_none").clicked() && on {
                 let shapes = app.selection.clone();
                 app.run(Command::SetWrapText {
                     shapes,
@@ -1649,7 +2686,7 @@ fn summary_section(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::Shape])
     });
     ui.add_space(4.0);
     if ui
-        .button(tr("menu.object.lock_object"))
+        .ibutton("menu.object.lock_object")
         .rich_tip(crate::ui::tips::pair(
             "menu.object.lock_object",
             "docker.lock_object_tip",
@@ -1684,6 +2721,34 @@ fn qr_section(
         None => (qr.kind, qr.fields.clone()),
     };
     let mut content: Option<(QrKind, Vec<String>)> = None;
+    // The kind of code drawn (#4228): QR, Data Matrix or rectangular.
+    {
+        use tracedraw_core::QrSymbol;
+        let key = |s: QrSymbol| match s {
+            QrSymbol::Qr => "qr.symbol_qr",
+            QrSymbol::DataMatrix => "qr.symbol_datamatrix",
+            QrSymbol::Rmqr => "qr.symbol_rmqr",
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("qr.symbol")).size(11.0));
+            crate::ui::keynav::ComboBox::from_id_salt(("qr_symbol", id.raw()))
+                .width(ui.available_width() - 8.0)
+                .selected_text(tr(key(next.symbol)))
+                .show_ui(ui, |ui| {
+                    for s in QrSymbol::ALL {
+                        if ui
+                            .selectable_label(next.symbol == s, tr(key(s)))
+                            .on_hover_text(tr(&format!("{}_tip", key(s))))
+                            .clicked()
+                            && s != next.symbol
+                        {
+                            next.symbol = s;
+                            changed = true;
+                        }
+                    }
+                });
+        });
+    }
     crate::ui::keynav::ComboBox::from_id_salt(("qr_kind", id.raw()))
         .width(ui.available_width() - 8.0)
         .selected_text(tr(qr_kind_key(kind)))
@@ -1782,7 +2847,7 @@ fn qr_section(
     if ui
         .add_sized(
             [ui.available_width() - 8.0, 24.0],
-            egui::Button::new(tr("qr.validate")),
+            crate::ui::btn_icons::Ib::new("qr.validate"),
         )
         .clicked()
     {
@@ -1824,6 +2889,7 @@ fn qr_kind_key(k: tracedraw_core::QrKind) -> &'static str {
         QrKind::Contact => "qr.kind_contact",
         QrKind::Text => "qr.kind_text",
         QrKind::Location => "qr.kind_location",
+        QrKind::Pix => "qr.kind_pix",
     }
 }
 
@@ -1942,6 +3008,83 @@ fn pick_section(app: &mut App, id: &str, shown: &[&str], beside: bool) {
     }
 }
 
+/// The title of a group of settings inside a Properties section (the
+/// outline's appearance, caps and corners, arrowheads, line style,
+/// position, opacity: #2573): bold text in the full text colour with a
+/// light rule to the right edge, a little space above, so a long
+/// section reads as a few short groups.
+fn group_heading(ui: &mut Ui, key: &str) {
+    ui.add_space(5.0);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.0), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let galley = ui
+        .painter()
+        .layout_no_wrap(tr(key), crate::theme::bold(11.5), Tokens::text());
+    let y = rect.center().y;
+    let w = galley.size().x;
+    ui.painter().galley(
+        egui::pos2(rect.left(), y - galley.size().y / 2.0),
+        galley,
+        Tokens::text(),
+    );
+    let x0 = rect.left() + w + 6.0;
+    if x0 < rect.right() {
+        ui.painter().line_segment(
+            [egui::pos2(x0, y), egui::pos2(rect.right(), y)],
+            egui::Stroke::new(1.0, Tokens::border()),
+        );
+    }
+}
+
+/// Whether the Properties docker is drawing in its classic layout (for
+/// the sections drawn by other modules).
+pub(crate) fn classic_active(ctx: &egui::Context) -> bool {
+    classic::active(ctx)
+}
+
+/// The width of the label column in the Properties sections: every row
+/// of a section starts its controls at the same place.
+const PROP_LABEL_W: f32 = 62.0;
+
+/// A row's label in the Properties sections: the text of `key` (without
+/// the colon some have) in the dimmer text colour, in a column
+/// [`PROP_LABEL_W`] wide so the controls after it line up from row to
+/// row. A longer label takes the room it needs.
+fn prop_label(ui: &mut Ui, key: &str) {
+    if classic::active(ui.ctx()) {
+        // The classic layout: plain text, right-aligned before its
+        // control, with a colon.
+        let w = classic::label_column(ui, &[tr(key)]).max(PROP_LABEL_W + 16.0);
+        classic::right_label(ui, &tr(key), w);
+        return;
+    }
+    let text = tr(key);
+    let text = text.trim_end_matches([':', '\u{ff1a}']).to_owned();
+    let before = ui.cursor().min.x;
+    ui.label(egui::RichText::new(text).color(Tokens::text_dim()));
+    let used = ui.cursor().min.x - before;
+    if used < PROP_LABEL_W {
+        ui.add_space(PROP_LABEL_W - used);
+    }
+}
+
+/// A button showing a line drawn with the dash pattern `dash`, for the
+/// Properties panel's Dash row: true when clicked.
+fn dash_button(ui: &mut Ui, dash: &[f64], on: bool, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(38.0, 24.0), egui::Sense::click());
+    let resp = resp.rich_tip(tip);
+    crate::theme::paint_icon_button(ui.painter(), rect, resp.hovered(), on);
+    crate::ui::line_style::paint_dash(
+        ui.painter(),
+        egui::Rect::from_center_size(rect.center(), egui::vec2(28.0, 10.0)),
+        dash,
+    );
+    resp.clicked()
+}
+
 /// A Properties section's header: a bar with the open or closed triangle
 /// and the title; a click opens or closes the section. True when open.
 fn section_header(app: &mut App, ui: &mut Ui, id: &str, title: &str) -> bool {
@@ -1954,6 +3097,23 @@ fn section_header(app: &mut App, ui: &mut Ui, id: &str, title: &str) -> bool {
         crate::theme::Tokens::control_fill()
     };
     ui.painter().rect_filled(rect, 2.0, fill);
+    if open {
+        // An open section is marked in the accent down its left edge,
+        // so the sections stand apart from the groups inside (#2573).
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                rect.left_top(),
+                egui::pos2(rect.left() + 3.0, rect.bottom()),
+            ),
+            egui::CornerRadius {
+                nw: 2,
+                sw: 2,
+                ne: 0,
+                se: 0,
+            },
+            Tokens::ACCENT,
+        );
+    }
     let c = egui::pos2(rect.left() + 10.0, rect.center().y);
     let points = if open {
         vec![
@@ -1981,11 +3141,52 @@ fn section_header(app: &mut App, ui: &mut Ui, id: &str, title: &str) -> bool {
         Tokens::text(),
     );
     let resp = resp.rich_tip_with(|| format!("{title}\n{}", tr("docker.section_desc")));
+    // Style indicators (#1439): a mark at the end of the bar when the
+    // section's values come from the object's linked object style; the
+    // header's menu shows or hides them.
+    if app.settings.style_indicators {
+        if let Some(name) = style_source(app, id) {
+            let r = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 10.0, rect.center().y),
+                egui::vec2(7.0, 7.0),
+            );
+            ui.painter().rect_filled(r, 1.0, Tokens::ACCENT);
+            ui.interact(r, ui.id().with(("style_mark", id)), egui::Sense::hover())
+                .rich_tip(trf("docker.style_from", &[("name", &name)]));
+        }
+    }
+    resp.context_menu(|ui| {
+        if ui
+            .checkbox(
+                &mut app.settings.style_indicators,
+                tr("docker.style_indicators"),
+            )
+            .changed()
+        {
+            app.settings.save();
+        }
+    });
     if resp.clicked() {
         toggle_section(app, id);
         return !open;
     }
     open
+}
+
+/// The name of the object style the first selected object takes the
+/// values of Properties section `id` from ("fill", "outline",
+/// "transparency"), if it is linked to one that sets them (#1439).
+pub(crate) fn style_source(app: &App, id: &str) -> Option<String> {
+    let shapes = app.selected_rc();
+    let link = shapes.first()?.style?;
+    let style = app.doc().object_styles.iter().find(|s| s.id == link)?;
+    let sets = match id {
+        "fill" => style.parts.fill,
+        "outline" => style.parts.outline,
+        "transparency" => style.parts.transparency,
+        _ => false,
+    };
+    sets.then(|| style.name.clone())
 }
 
 /// The Properties docker's rectangle part: corner style, the four corner
@@ -2339,6 +3540,10 @@ fn fill_editor_mixed(
     }
     match fill {
         Fill::None => {}
+        Fill::Solid(c) if classic::active(ui.ctx()) && (mix.kind || !mix.has(FillField::All)) => {
+            // The classic layout lays the picker open in the section.
+            changed |= classic::inline_color(ui, c);
+        }
         Fill::Solid(c) => {
             let mixed = !mix.kind && mix.has(FillField::All);
             if color_row_mixed(ui, &tr("docker.colour"), c, mixed) {
@@ -2429,6 +3634,7 @@ pub fn fountain_kind_key(k: FountainKind) -> &'static str {
         FountainKind::Conical => "fill.conical",
         FountainKind::Square => "fill.square",
         FountainKind::Shaped => "fill.shaped",
+        FountainKind::Points => "fill.points",
     }
 }
 
@@ -2449,7 +3655,7 @@ fn fountain_editor(ui: &mut Ui, f: &mut Fountain) -> bool {
     });
     // The whole run as it is drawn: repeats, mirror and inversion in.
     let (r, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width().min(240.0), 14.0),
+        egui::vec2(crate::ui::docker_form::fit_w(ui, 240.0), 14.0),
         egui::Sense::hover(),
     );
     gradient_swatch(ui.painter(), r, &f.resolved_stops());
@@ -2583,7 +3789,7 @@ fn fountain_editor(ui: &mut Ui, f: &mut Fountain) -> bool {
     // and the outline each have one).
     let ggr_key = format!("fountain_ggr{:?}", ui.id());
     if ui
-        .button(tr("docker.import_gradient"))
+        .ibutton("docker.import_gradient")
         .rich_tip(tr("docker.import_gradient_tip"))
         .clicked()
     {
@@ -2774,6 +3980,10 @@ fn fountain_blend_editor(ui: &mut Ui, f: &mut Fountain) -> bool {
         .checkbox(&mut f.smooth, tr("docker.smooth_transition"))
         .rich_tip(tr("docker.smooth_transition_tip"))
         .changed();
+    changed |= ui
+        .checkbox(&mut f.dither, tr("docker.fountain_dither"))
+        .rich_tip(tr("docker.fountain_dither_tip"))
+        .changed();
     ui.horizontal(|ui| {
         ui.label(tr("docker.fountain_acceleration"))
             .rich_tip(tr("docker.fountain_acceleration_tip"));
@@ -2810,10 +4020,13 @@ pub(crate) fn pattern_editor(
             tile, front, back, ..
         } => {
             crate::ui::keynav::ComboBox::from_label(tr("docker.tile"))
-                .selected_text(tile.name())
+                .selected_text(pattern_tile_name(*tile))
                 .show_ui(ui, |ui| {
                     for t in PatternTile::ALL {
-                        if ui.selectable_label(*tile == t, t.name()).clicked() {
+                        if ui
+                            .selectable_label(*tile == t, pattern_tile_name(t))
+                            .clicked()
+                        {
                             *tile = t;
                             changed = true;
                         }
@@ -2850,7 +4063,7 @@ pub(crate) fn pattern_editor(
             // every frame the panel shows a pattern.
             crate::ui::keynav::ComboBox::from_id_salt("pattern_pick")
                 .selected_text(tr("docker.pattern_pick"))
-                .width(ui.available_width().min(220.0))
+                .width(crate::ui::docker_form::fit_w(ui, 220.0))
                 .show_ui(ui, |ui| {
                     let lib = pk.library();
                     let list = if vector { &lib.vector } else { &lib.bitmap };
@@ -2876,7 +4089,7 @@ pub(crate) fn pattern_editor(
                     }
                     ui.separator();
                     if ui
-                        .selectable_label(false, tr("docker.pattern_new"))
+                        .iselectable(false, "docker.pattern_new")
                         .rich_tip(tr("docker.pattern_new_tip"))
                         .clicked()
                     {
@@ -2888,11 +4101,43 @@ pub(crate) fn pattern_editor(
                     }
                     if !vector
                         && ui
-                            .selectable_label(false, tr("docker.pattern_import"))
+                            .iselectable(false, "docker.pattern_import")
                             .rich_tip(tr("docker.pattern_import_tip"))
                             .clicked()
                     {
                         action = Some(PatternAction::ImportBitmap);
+                    }
+                    // A folder of pictures to take tiles from (#3323).
+                    if !vector {
+                        if let Some(dir) = pk.folder.clone() {
+                            ui.separator();
+                            let name = dir
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| dir.display().to_string());
+                            ui.label(trf("docker.pattern_folder_n", &[("f", &name)]))
+                                .rich_tip(dir.display().to_string());
+                            if let Some(f) = crate::ui::pattern_pick::folder_rows(ui, &dir) {
+                                pk.file = Some(f);
+                            }
+                        }
+                        let can = matches!(
+                            crate::files::FolderUse::PatternFolder.action(),
+                            crate::files::FolderAction::PickFolder(_)
+                        );
+                        let tip = crate::files::FolderUse::PatternFolder
+                            .tip()
+                            .unwrap_or("docker.pattern_folder_tip");
+                        if ui
+                            .add_enabled(
+                                can,
+                                crate::ui::btn_icons::Ib::selectable(false, "docker.pattern_folder"),
+                            )
+                            .rich_tip(tr(tip))
+                            .clicked()
+                        {
+                            action = Some(PatternAction::ChooseFolder);
+                        }
                     }
                 });
         }
@@ -3066,6 +4311,26 @@ pub(crate) fn pattern_editor(
             }
         }
     });
+    // Rows (columns) lying over one another: hexagonal tiles interlock.
+    ui.horizontal(|ui| {
+        let shift_mixed = differs(FillField::TileShift);
+        ui.label(tr("docker.tile_overlap"));
+        if ui
+            .add(field(
+                &mut pl.overlap_percent,
+                shift_mixed,
+                0.0..=90.0,
+                " %",
+            ))
+            .rich_tip(tr("docker.tile_overlap_tip"))
+            .changed()
+        {
+            changed = true;
+            if shift_mixed {
+                touched.push(FillField::TileShift);
+            }
+        }
+    });
     let two_mixed = differs(FillField::TransformWithObject);
     let mut with_object = pl.transform_with_object && !two_mixed;
     if ui
@@ -3085,16 +4350,38 @@ pub(crate) fn pattern_editor(
     changed
 }
 
+/// The colours a holographic texture starts with: the dark of the foil's
+/// shadows and the silver of its highlights.
+pub(crate) const HOLO_DARK: Color = Color::Rgb {
+    r: 28.0 / 255.0,
+    g: 30.0 / 255.0,
+    b: 44.0 / 255.0,
+};
+pub(crate) const HOLO_LIGHT: Color = Color::Rgb {
+    r: 236.0 / 255.0,
+    g: 238.0 / 255.0,
+    b: 242.0 / 255.0,
+};
+
 pub(crate) fn texture_editor(ui: &mut Ui, t: &mut Texture) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    // Six kinds: the row wraps in a narrow docker.
+    ui.horizontal_wrapped(|ui| {
         for (k, n) in [
             (TextureKind::Clouds, "texture.clouds"),
             (TextureKind::Marble, "texture.marble"),
             (TextureKind::Noise, "texture.noise"),
             (TextureKind::Wood, "texture.wood"),
+            (TextureKind::Holographic, "texture.holographic"),
+            (TextureKind::HoloGlitter, "texture.holo_glitter"),
         ] {
             if ui.selectable_label(t.kind == k, tr(n)).clicked() && t.kind != k {
+                // A holographic texture starts as a dark foil with silver
+                // highlights, which is what makes the rainbow read as foil.
+                if k.is_holographic() && !t.kind.is_holographic() {
+                    t.color_a = HOLO_DARK;
+                    t.color_b = HOLO_LIGHT;
+                }
                 t.kind = k;
                 changed = true;
             }
@@ -3120,6 +4407,25 @@ pub(crate) fn texture_editor(ui: &mut Ui, t: &mut Texture) -> bool {
         }
     });
     changed
+}
+
+/// The i18n key of a built-in two-colour pattern tile's name.
+pub fn pattern_tile_key(t: PatternTile) -> &'static str {
+    match t {
+        PatternTile::Checker => "pattern_tile.checker",
+        PatternTile::Dots => "pattern_tile.dots",
+        PatternTile::Stripes => "pattern_tile.stripes",
+        PatternTile::DiagonalStripes => "pattern_tile.diagonal_stripes",
+        PatternTile::Grid => "pattern_tile.grid",
+        PatternTile::Bricks => "pattern_tile.bricks",
+        PatternTile::Crosshatch => "pattern_tile.crosshatch",
+        PatternTile::Waves => "pattern_tile.waves",
+    }
+}
+
+/// A built-in two-colour pattern tile's name in the interface language.
+pub fn pattern_tile_name(t: PatternTile) -> String {
+    tr(pattern_tile_key(t))
 }
 
 /// The i18n key of a procedural pattern's name.
@@ -3279,10 +4585,13 @@ pub(crate) fn arrow_combo(
     mixed: bool,
 ) -> bool {
     let mut changed = false;
-    let shown = if mixed {
-        format!("{label}:")
-    } else {
-        format!("{label}: {}", a.name())
+    // Without a label (the classic Properties layout puts an arrow
+    // picture before it) the list shows the arrowhead's name alone.
+    let shown = match (label.is_empty(), mixed) {
+        (true, true) => String::new(),
+        (true, false) => a.name().to_string(),
+        (false, true) => format!("{label}:"),
+        (false, false) => format!("{label}: {}", a.name()),
     };
     let tip = if id.to_lowercase().ends_with("end") {
         "toolbar.end_arrow"
@@ -3347,7 +4656,7 @@ fn outline_editor(
     stroke: &mut Option<Stroke>,
     lib: &crate::ui::line_style::OutlineLib,
 ) -> bool {
-    outline_editor_mixed(ui, stroke, lib, &StrokeMix::default(), &mut Vec::new())
+    outline_editor_mixed(ui, stroke, lib, &StrokeMix::default(), &mut Vec::new(), false)
 }
 
 /// [`outline_editor`] for a selection whose outlines differ as `mix`
@@ -3355,13 +4664,15 @@ fn outline_editor(
 /// no button highlighted, a check box neither on nor off). Every control
 /// the user sets adds its field to `touched`, so a value chosen in a
 /// mixed control applies to every object even when it equals the one
-/// shown.
+/// shown. With `live` the width slider reports each step of a drag (the
+/// caller applies them as one undo step); without, only its release.
 fn outline_editor_mixed(
     ui: &mut Ui,
     stroke: &mut Option<Stroke>,
     lib: &crate::ui::line_style::OutlineLib,
     mix: &StrokeMix,
     touched: &mut Vec<StrokeField>,
+    live: bool,
 ) -> bool {
     let custom = lib.arrows.as_slice();
     let mut changed = false;
@@ -3387,7 +4698,7 @@ fn outline_editor_mixed(
         // The outline's paint offers every kind a fill does, with the
         // same editors: none takes the outline away, uniform is its
         // colour, the others its own fill.
-        ui.label(tr("docker.outline_fill"));
+        group_heading(ui, "docker.group_appearance");
         let mut paint = outline_paint_of(s);
         let paint_mix = if mix.has(StrokeField::Paint) {
             FillMix {
@@ -3408,6 +4719,21 @@ fn outline_editor_mixed(
             touched.push(StrokeField::Paint);
             remove = set_outline_paint(s, paint);
         }
+        // A gradient can run along the line instead of across it.
+        if !remove && matches!(s.fill.as_deref(), Some(Fill::Fountain(_))) {
+            let along_mixed = mix.has(StrokeField::Paint);
+            if ui
+                .add(
+                    egui::Checkbox::new(&mut s.fill_along, tr("docker.outline_fill_along"))
+                        .indeterminate(along_mixed),
+                )
+                .rich_tip(crate::ui::tips::keyed("docker.outline_fill_along"))
+                .changed()
+            {
+                changed = true;
+                touched.push(StrokeField::Paint);
+            }
+        }
     }
     if remove {
         *stroke = None;
@@ -3425,11 +4751,12 @@ fn outline_editor_mixed(
             changed = true;
         }
         if !hair || width_mixed {
-            // The slider applies when let go; the box takes any width
-            // typed (Enter or leaving it applies).
-            ui.horizontal_wrapped(|ui| {
+            // The slider applies as it is dragged, one undo step (#3823);
+            // the box takes any width typed (Enter or leaving it applies).
+            ui.horizontal(|ui| {
                 let width_tip =
                     crate::ui::tips::pair("toolbar.outline_width", "docker.outline_width_desc");
+                prop_label(ui, "fxp.width");
                 let r = ui
                     .add(
                         crate::ui::Slider::new(&mut s.width, 0.1..=25.0)
@@ -3439,7 +4766,7 @@ fn outline_editor_mixed(
                             .reserve(150.0),
                     )
                     .rich_tip(width_tip.clone());
-                let mut w = r.settled();
+                let mut w = r.settled() || (live && r.changed());
                 // The width in the outline unit; the model keeps mm.
                 let u = lib.units;
                 let mut v = u.from_mm(s.width);
@@ -3469,50 +4796,72 @@ fn outline_editor_mixed(
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("docker.caps"));
+        group_heading(ui, "docker.group_caps_corners");
+        // The choices of a row are pictures, as in the Outline Pen
+        // dialog, each named and described by its tip.
+        use crate::ui::outline_pen::{pic_button_tipped, Pic};
+        let choice_tip = |n: &str| {
+            format!(
+                "{}\n{}. {}",
+                tr(n),
+                tr(&format!("{n}_tip")),
+                tr(&format!("{n}_desc"))
+            )
+        };
+        ui.horizontal(|ui| {
+            prop_label(ui, "docker.caps");
+            ui.spacing_mut().item_spacing.x = 2.0;
             let mixed = mix.has(StrokeField::Cap);
-            for (c, n) in [
-                (tracedraw_core::LineCap::Butt, "docker.cap_butt"),
-                (tracedraw_core::LineCap::Round, "docker.cap_round"),
-                (tracedraw_core::LineCap::Square, "docker.cap_square"),
+            for (c, pic, n) in [
+                (tracedraw_core::LineCap::Butt, Pic::CapButt, "docker.cap_butt"),
+                (tracedraw_core::LineCap::Round, Pic::CapRound, "docker.cap_round"),
+                (tracedraw_core::LineCap::Square, Pic::CapSquare, "docker.cap_square"),
             ] {
-                if ui
-                    .selectable_label(!mixed && s.cap == c, tr(n))
-                    .rich_tip(crate::ui::tips::pair(
-                        &format!("{n}_tip"),
-                        &format!("{n}_desc"),
-                    ))
-                    .clicked()
-                {
+                if pic_button_tipped(ui, pic, !mixed && s.cap == c, true, &choice_tip(n)) {
                     s.cap = c;
                     touched.push(StrokeField::Cap);
                     changed = true;
                 }
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("docker.corners"));
+        ui.horizontal(|ui| {
+            prop_label(ui, "docker.corners");
+            ui.spacing_mut().item_spacing.x = 2.0;
             let mixed = mix.has(StrokeField::Join);
-            for (j, n) in [
-                (tracedraw_core::LineJoin::Miter, "docker.join_miter"),
-                (tracedraw_core::LineJoin::Round, "docker.join_round"),
-                (tracedraw_core::LineJoin::Bevel, "docker.join_bevel"),
+            for (j, pic, n) in [
+                (tracedraw_core::LineJoin::Miter, Pic::JoinMiter, "docker.join_miter"),
+                (tracedraw_core::LineJoin::Round, Pic::JoinRound, "docker.join_round"),
+                (tracedraw_core::LineJoin::Bevel, Pic::JoinBevel, "docker.join_bevel"),
             ] {
-                if ui
-                    .selectable_label(!mixed && s.join == j, tr(n))
-                    .rich_tip(crate::ui::tips::pair(
-                        &format!("{n}_tip"),
-                        &format!("{n}_desc"),
-                    ))
-                    .clicked()
-                {
+                if pic_button_tipped(ui, pic, !mixed && s.join == j, true, &choice_tip(n)) {
                     s.join = j;
                     touched.push(StrokeField::Join);
                     changed = true;
                 }
             }
         });
+        if s.join == tracedraw_core::LineJoin::Miter {
+            ui.horizontal(|ui| {
+                ui.label(tr("docker.miter_limit"));
+                if ui
+                    .add(
+                        crate::ui::field::NumField::new(&mut s.miter_limit)
+                            .range(Stroke::MITER_LIMIT_RANGE)
+                            .speed(0.5)
+                            .max_decimals(1)
+                            .suffix("°")
+                            .width(56.0)
+                            .mixed(mix.has(StrokeField::MiterLimit)),
+                    )
+                    .rich_tip(tr("docker.miter_limit_tip"))
+                    .changed()
+                {
+                    touched.push(StrokeField::MiterLimit);
+                    changed = true;
+                }
+            });
+        }
+        group_heading(ui, "docker.group_arrowheads");
         ui.horizontal_wrapped(|ui| {
             for (field, id, key) in [
                 (StrokeField::StartArrow, "Start", "docker.arrow_start"),
@@ -3560,24 +4909,26 @@ fn outline_editor_mixed(
                 changed = true;
             }
         });
+        group_heading(ui, "docker.group_line_style");
         ui.horizontal_wrapped(|ui| {
-            ui.label(tr("docker.dash"));
+            prop_label(ui, "docker.dash");
+            ui.spacing_mut().item_spacing.x = 2.0;
             let mixed = mix.has(StrokeField::Dash);
             for (d, n) in [
                 (vec![], "docker.dash_solid"),
                 (vec![4.0, 2.0], "docker.dash_dashed"),
                 (vec![1.0, 1.0], "docker.dash_dotted"),
                 (vec![6.0, 2.0, 1.0, 2.0], "docker.dash_dash_dot"),
+                (
+                    tracedraw_core::Stroke::ROUND_DOTS.to_vec(),
+                    "docker.dash_round_dots",
+                ),
             ] {
-                if ui
-                    .selectable_label(!mixed && s.dash == d, tr(n))
-                    .rich_tip(crate::ui::tips::pair(
-                        &format!("{n}_tip"),
-                        &format!("{n}_desc"),
-                    ))
-                    .clicked()
-                {
-                    s.dash = d;
+                if dash_button(ui, &d, !mixed && s.dash == d, &choice_tip(n)) {
+                    // Round dots take round caps (#3404).
+                    if s.set_dash(&d) {
+                        touched.push(StrokeField::Cap);
+                    }
                     touched.push(StrokeField::Dash);
                     changed = true;
                 }
@@ -3586,7 +4937,7 @@ fn outline_editor_mixed(
         if !lib.dashes.is_empty() {
             // Custom dash patterns from Edit Line Style.
             ui.horizontal_wrapped(|ui| {
-                ui.label(tr("docker.dash_custom"));
+                prop_label(ui, "docker.dash_custom");
                 for d in &lib.dashes {
                     let r = ui
                         .push_id(
@@ -3613,7 +4964,9 @@ fn outline_editor_mixed(
                 }
             });
         }
-        ui.horizontal(|ui| {
+        // Wrapping: the button and its picture go under the checkbox
+        // where the two do not fit side by side.
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
                     !s.dash.is_empty(),
@@ -3626,38 +4979,36 @@ fn outline_editor_mixed(
                 changed = true;
             }
             if ui
-                .button(tr("docker.edit_line_style"))
+                .ibutton("docker.edit_line_style")
                 .rich_tip(crate::ui::tips::keyed("docker.edit_line_style"))
                 .clicked()
             {
                 crate::ui::line_style::request(ui);
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("docker.outline_position"));
-            for (pos, n) in [
+        group_heading(ui, "docker.group_position");
+        ui.horizontal(|ui| {
+            prop_label(ui, "docker.outline_position");
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (pos, pic, n) in [
                 (
                     tracedraw_core::OutlinePosition::Outside,
+                    Pic::Outside,
                     "docker.position_outside",
                 ),
                 (
                     tracedraw_core::OutlinePosition::Center,
+                    Pic::Center,
                     "docker.position_center",
                 ),
                 (
                     tracedraw_core::OutlinePosition::Inside,
+                    Pic::Inside,
                     "docker.position_inside",
                 ),
             ] {
                 let shown = !mix.has(StrokeField::Position) && s.position == pos;
-                if ui
-                    .selectable_label(shown, tr(n))
-                    .rich_tip(crate::ui::tips::pair(
-                        &format!("{n}_tip"),
-                        &format!("{n}_desc"),
-                    ))
-                    .clicked()
-                {
+                if pic_button_tipped(ui, pic, shown, true, &choice_tip(n)) {
                     s.position = pos;
                     touched.push(StrokeField::Position);
                     changed = true;
@@ -3686,41 +5037,15 @@ fn outline_editor_mixed(
         // common ones are found at a glance (#487): open at first when
         // one of them is set away from its default or differs between
         // the objects, so nothing set is hidden.
-        let advanced_set = s.miter_limit != Stroke::DEFAULT_MITER_LIMIT
-            || s.stretch != 1.0
+        let advanced_set = s.stretch != 1.0
             || s.nib_angle != 0.0
-            || [
-                StrokeField::MiterLimit,
-                StrokeField::Stretch,
-                StrokeField::NibAngle,
-            ]
-            .iter()
-            .any(|f| mix.has(*f));
+            || [StrokeField::Stretch, StrokeField::NibAngle]
+                .iter()
+                .any(|f| mix.has(*f));
         let advanced = egui::CollapsingHeader::new(tr("docker.outline_advanced"))
             .id_salt("docker_outline_advanced")
             .default_open(advanced_set)
             .show(ui, |ui| {
-                if s.join == tracedraw_core::LineJoin::Miter {
-                    ui.horizontal(|ui| {
-                        ui.label(tr("docker.miter_limit"));
-                        if ui
-                            .add(
-                                crate::ui::field::NumField::new(&mut s.miter_limit)
-                                    .range(Stroke::MITER_LIMIT_RANGE)
-                                    .speed(0.5)
-                                    .max_decimals(1)
-                                    .suffix("°")
-                                    .width(56.0)
-                                    .mixed(mix.has(StrokeField::MiterLimit)),
-                            )
-                            .rich_tip(tr("docker.miter_limit_tip"))
-                            .changed()
-                        {
-                            touched.push(StrokeField::MiterLimit);
-                            changed = true;
-                        }
-                    });
-                }
                 // The calligraphic nib (#1200): stretch as a percentage,
                 // the angle, and the nib itself, dragged to turn and
                 // flatten it, as in the Outline Pen dialog.
@@ -3814,6 +5139,30 @@ pub fn kind_id(k: &ShapeKind) -> &'static str {
         ShapeKind::Table(_) => "Table",
         ShapeKind::SymbolInstance { .. } => "Symbol",
     }
+}
+
+/// What an object is, with what makes it more than its kind: a
+/// symmetry (#2997) or an object clone (#2877); a common shape is named
+/// as the shape it is (#4045).
+pub fn tagged_kind(s: &tracedraw_core::document::Shape, kind: String) -> String {
+    let mut kind = kind;
+    // A common shape goes by its own name, as long as it is one (#4045).
+    if s.common_shape.is_some() {
+        if let Some((shape, _, _)) = crate::common_shapes::live(s) {
+            kind = shape.name();
+        }
+    }
+    if s
+        .effects
+        .iter()
+        .any(|e| matches!(e, tracedraw_core::live::Effect::Symmetry { .. }))
+    {
+        kind = trf("status.symmetry_kind", &[("k", &kind)]);
+    }
+    if crate::object_clone::clone_link(&s.data).is_some() {
+        kind = trf("status.clone_kind", &[("k", &kind)]);
+    }
+    kind
 }
 
 pub fn kind_name(k: &ShapeKind) -> String {
@@ -3918,14 +5267,14 @@ fn undo_docker(app: &mut App, ui: &mut Ui) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(n > 0, egui::Button::new(tr("docker.undo")))
+            .add_enabled(n > 0, crate::ui::btn_icons::Ib::new("docker.undo"))
             .rich_tip(crate::ui::tips::keyed("docker.undo"))
             .clicked()
         {
             app.undo();
         }
         if ui
-            .add_enabled(!redo.is_empty(), egui::Button::new(tr("docker.redo")))
+            .add_enabled(!redo.is_empty(), crate::ui::btn_icons::Ib::new("docker.redo"))
             .rich_tip(crate::ui::tips::keyed("docker.redo"))
             .clicked()
         {
@@ -3937,6 +5286,44 @@ fn undo_docker(app: &mut App, ui: &mut Ui) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn stacked_dockers_share_the_column_height() {
+        let full = egui::Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(300.0, 606.0));
+        let (up, div, low) = stack_rects(full, 0.6);
+        assert_eq!(up.top(), 100.0);
+        assert_eq!(up.height(), 360.0);
+        assert_eq!(div.height(), DIVIDER_H);
+        assert_eq!(low.bottom(), full.bottom());
+        assert_eq!(low.top(), div.bottom());
+        // A divider dragged to an end still leaves room for both.
+        let (up, _, low) = stack_rects(full, 0.0);
+        assert!(up.height() >= 0.15 * 600.0 - 1.0 && low.height() > up.height());
+        let (up, _, _) = stack_rects(full, f32::NAN);
+        assert_eq!(up.height(), 360.0);
+    }
+
+    /// The built-in two-colour pattern names follow the interface
+    /// language (#2509): every language has each of them, and in
+    /// Portuguese none stays in English.
+    #[test]
+    fn the_two_colour_pattern_names_are_translated() {
+        for code in ["en", "pt-BR", "de", "ja", "ar"] {
+            crate::i18n::with_thread_language(code, || {
+                for t in PatternTile::ALL {
+                    let name = pattern_tile_name(t);
+                    assert_ne!(name, pattern_tile_key(t), "{code}: {t:?}");
+                    assert!(!name.is_empty(), "{code}: {t:?}");
+                }
+            });
+        }
+        crate::i18n::with_thread_language("pt-BR", || {
+            for t in PatternTile::ALL {
+                assert_ne!(pattern_tile_name(t), t.name(), "{t:?}");
+            }
+            assert_eq!(pattern_tile_name(PatternTile::Bricks), "Tijolos");
+        });
+    }
 
     /// A docker dropped over a column joins it; just inside a side's only
     /// column (on the drawing's side) it makes a second column there;
@@ -4011,6 +5398,126 @@ pub(crate) mod tests {
         ));
     }
 
+    /// #2312: a docker dropped on the lower part of a column's docker
+    /// goes under the one in front there; both draw, and the bar between
+    /// them drags to share the height.
+    #[test]
+    fn a_docker_dropped_low_in_a_column_stacks_under_the_front_one() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.open_docker(DockerTab::Objects);
+        app.move_docker(DockerTab::Properties, DockerPlace::Left, None);
+        let run = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+            out.textures_delta.clear();
+        };
+        run(&mut app, Vec::new());
+        let body = ctx
+            .data(|d| d.get_temp::<ColumnBody>(body_id(DockerPlace::Right)))
+            .expect("the default column's docker part")
+            .rect;
+        let press = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Over the upper part the docker joins the column in front.
+        assert!(stack_drop(
+            &app,
+            &ctx,
+            body.center() - egui::vec2(0.0, 100.0),
+            DockerTab::Properties
+        )
+        .is_none());
+        app.docker_drag = Some(DockerDrag {
+            tab: DockerTab::Properties,
+            grab: egui::vec2(10.0, 10.0),
+            last: None,
+        });
+        let at = egui::pos2(body.center().x, body.bottom() - 40.0);
+        run(
+            &mut app,
+            vec![egui::Event::PointerMoved(at), press(at, true)],
+        );
+        assert!(app.docker_drag.is_some());
+        run(&mut app, vec![press(at, false)]);
+        assert!(app.docker_drag.is_none());
+        assert_eq!(
+            app.docker_place(DockerTab::Properties),
+            Some(DockerPlace::Right)
+        );
+        assert_eq!(app.docker_tab, DockerTab::Objects);
+        assert_eq!(
+            app.docker_below(DockerPlace::Right),
+            Some(DockerTab::Properties)
+        );
+        run(&mut app, Vec::new());
+        // The divider dragged up gives the lower docker more room.
+        let (_, div, _) = stack_rects(body, app.docker_stacks[0].split);
+        let from = div.center();
+        let to = from - egui::vec2(0.0, 150.0);
+        run(
+            &mut app,
+            vec![egui::Event::PointerMoved(from), press(from, true)],
+        );
+        run(
+            &mut app,
+            vec![egui::Event::PointerMoved(from - egui::vec2(0.0, 20.0))],
+        );
+        run(&mut app, vec![egui::Event::PointerMoved(to)]);
+        run(&mut app, vec![press(to, false)]);
+        assert!(
+            app.docker_stacks[0].split < crate::app::DockerStack::DEFAULT_SPLIT - 0.1,
+            "{}",
+            app.docker_stacks[0].split
+        );
+        // A click on either tab keeps the split (#3524): the lower one's
+        // tab sits last in the strip; a click on it closes the column, a
+        // click again opens it split as it was; another tab comes to the
+        // front with the lower one still under it.
+        let (tabs, _, _) = app.docker_column(DockerPlace::Right);
+        let order = strip_order(tabs, app.docker_below(DockerPlace::Right));
+        assert_eq!(order.last(), Some(&DockerTab::Properties));
+        assert_eq!(order.len(), tabs.len());
+        click_tab(&mut app, DockerPlace::Right, DockerTab::Properties);
+        assert!(!app.docker_column(DockerPlace::Right).2);
+        assert_eq!(app.docker_below(DockerPlace::Right), Some(DockerTab::Properties));
+        click_tab(&mut app, DockerPlace::Right, DockerTab::Properties);
+        assert!(app.docker_column(DockerPlace::Right).2);
+        assert_eq!(app.docker_tab, DockerTab::Objects);
+        assert_eq!(app.docker_below(DockerPlace::Right), Some(DockerTab::Properties));
+        click_tab(&mut app, DockerPlace::Right, DockerTab::Objects);
+        click_tab(&mut app, DockerPlace::Right, DockerTab::Objects);
+        assert_eq!(app.docker_below(DockerPlace::Right), Some(DockerTab::Properties));
+        if let Some(other) = app
+            .docker_column(DockerPlace::Right)
+            .0
+            .iter()
+            .copied()
+            .find(|t| *t != DockerTab::Objects && *t != DockerTab::Properties)
+        {
+            click_tab(&mut app, DockerPlace::Right, other);
+            assert_eq!(app.docker_tab, other);
+            assert_eq!(app.docker_below(DockerPlace::Right), Some(DockerTab::Properties));
+            click_tab(&mut app, DockerPlace::Right, DockerTab::Objects);
+        }
+        run(&mut app, Vec::new());
+        // Its title's fold button puts it back among the tabs.
+        app.unstack_docker(DockerPlace::Right);
+        run(&mut app, Vec::new());
+        assert!(app.docker_shown(DockerTab::Objects) && !app.docker_shown(DockerTab::Properties));
+    }
+
     pub(crate) fn draw(ctx: &egui::Context, app: &mut App) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -4021,6 +5528,67 @@ pub(crate) mod tests {
         };
         let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
         out.textures_delta.clear();
+    }
+
+    /// #3823: dragging the outline width slider of the Properties docker
+    /// reports each step of the drag (applied live as one undo step);
+    /// elsewhere it still reports only the release.
+    #[test]
+    fn the_outline_width_slider_reports_the_drag_as_it_goes() {
+        let ctx = crate::theme::ui_context();
+        let app = App::headless();
+        let lib = crate::ui::line_style::OutlineLib::of(&app);
+        for live in [true, false] {
+            let mut stroke = Some(Stroke {
+                width: 1.0,
+                ..Stroke::default()
+            });
+            let run = |stroke: &mut Option<Stroke>, events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut changed = false;
+                let mut out = ctx.run_ui(input, |ui| {
+                    changed = outline_editor_mixed(
+                        ui,
+                        stroke,
+                        &lib,
+                        &StrokeMix::default(),
+                        &mut Vec::new(),
+                        live,
+                    );
+                });
+                out.textures_delta.clear();
+                changed
+            };
+            run(&mut stroke, Vec::new());
+            run(&mut stroke, Vec::new());
+            let rail = crate::ui::slider::rail_rect(&ctx, "").expect("the width slider");
+            let from = rail.left_center() + egui::vec2(rail.width() * 0.3, 0.0);
+            let to = rail.left_center() + egui::vec2(rail.width() * 0.8, 0.0);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run(&mut stroke, vec![egui::Event::PointerMoved(from)]);
+            run(&mut stroke, vec![button(from, true)]);
+            let mut during = false;
+            for i in 1..=4 {
+                let p = from + (to - from) * (i as f32 / 4.0);
+                during |= run(&mut stroke, vec![egui::Event::PointerMoved(p)]);
+            }
+            assert_eq!(during, live, "live {live}");
+            let released = run(&mut stroke, vec![button(to, false)]);
+            assert!(during || released, "the release applies");
+            assert!(stroke.as_ref().is_some_and(|s| s.width > 1.5), "{stroke:?}");
+        }
     }
 
     /// The texture editor applies its Scale slider however the value
@@ -4097,6 +5665,94 @@ pub(crate) mod tests {
         assert!(t.scale > 25.0, "{}", t.scale);
     }
 
+    /// Every panel's tab has a picture, so panels are known at a glance
+    /// (#2708).
+    #[test]
+    fn every_docker_tab_has_a_picture() {
+        let missing: Vec<_> = DockerTab::ALL
+            .iter()
+            .filter(|t| tab_icon(**t).is_none())
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+        // Each draws without trouble.
+        let ctx = crate::theme::ui_context();
+        // The first frame loads the fonts.
+        for draw in [false, true] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let r = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(16.0, 16.0));
+                for icon in DockerTab::ALL.iter().filter_map(|t| tab_icon(*t)) {
+                    if draw {
+                        icon(ui.painter(), r);
+                    }
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    /// The tabs show their pictures and names however short the column
+    /// (it slides instead, #950); with Options > Customization >
+    /// Appearance > icons only, the pictures alone, the name in the tip
+    /// (#2902, #2708).
+    #[test]
+    fn tabs_keep_their_names_unless_icons_only_is_chosen() {
+        let tabs = [DockerTab::Properties, DockerTab::Objects, DockerTab::Blend];
+        assert!(!icons_only(&tabs, false), "names by default");
+        assert!(icons_only(&tabs, true), "pictures alone when chosen");
+        // The tab in front keeps its name below its picture (#4121).
+        assert!(tab_height(24.0, 60.0, false) > tab_height(24.0, 60.0, true));
+        assert!(!crate::settings::Settings::default().docker_tabs_icons_only);
+        // Drawn: five panels in a tall column, then a short one.
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        for tab in [
+            DockerTab::Properties,
+            DockerTab::Objects,
+            DockerTab::Transformations,
+            DockerTab::AlignDistribute,
+            DockerTab::Blend,
+        ] {
+            if !app.open_dockers.contains(&tab) {
+                app.move_docker(tab, DockerPlace::Right, None);
+            }
+        }
+        let run = |app: &mut App, height: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(27.0, height),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| tab_strip(app, ui, DockerPlace::Right));
+            out.textures_delta.clear();
+            ctx.data(|d| d.get_temp::<StripLayout>(strip_id(DockerPlace::Right)))
+                .expect("laid out")
+                .tabs
+        };
+        let tall = run(&mut app, 2000.0);
+        assert!(tall.iter().all(|(_, r)| r.height() > 60.0), "{tall:?}");
+        let n = tall.len() as f32;
+        // A short column keeps the names (it slides, #950).
+        let short = run(&mut app, TITLE_H + 30.0 + n * 60.0);
+        assert_eq!(short.len(), tall.len());
+        for ((_, a), (_, b)) in short.iter().zip(&tall) {
+            assert!((a.height() - b.height()).abs() < 0.5, "{a:?} {b:?}");
+        }
+        // Icons only chosen: the pictures alone, in any column, but for
+        // the panel in front, which keeps its name (#4121).
+        app.settings.docker_tabs_icons_only = true;
+        let compact = run(&mut app, 2000.0);
+        let (_, front, _) = app.docker_column(DockerPlace::Right);
+        for (tab, r) in &compact {
+            if *tab == front {
+                assert!(r.height() > 60.0, "{tab:?} {r:?}");
+            } else {
+                assert!((r.height() - 54.0).abs() < 0.5, "{tab:?} {r:?}");
+            }
+        }
+    }
+
     /// The pointer over a docker tab shows a close cross at its top; a
     /// click on the cross closes that docker, a click lower on the tab
     /// brings it to the front as before.
@@ -4147,6 +5803,44 @@ pub(crate) mod tests {
         // On the cross: closed.
         click(&mut app, cross);
         assert!(!app.open_dockers.contains(&first), "{:?}", app.open_dockers);
+    }
+
+    /// The docker in front has its tab marked in the colour of the tab in
+    /// front, as the document tabs are, in every theme: light blue on the
+    /// light themes. It was a grey close to the other tabs' (#2316).
+    #[test]
+    fn the_tab_of_the_docker_in_front_is_marked() {
+        let ctx = crate::theme::ui_context();
+        for theme in crate::theme::Theme::ALL {
+            crate::theme::set_theme(theme);
+            let on = tab_fill(true, false);
+            assert_ne!(on, tab_fill(false, false), "{theme:?}");
+            assert_ne!(on, tab_fill(false, true), "{theme:?}");
+            if theme != crate::theme::Theme::HighContrast {
+                assert_eq!(on, Tokens::tab_active(), "{theme:?}");
+            }
+            let mut app = App::headless();
+            let tab = app.open_dockers[0];
+            let place = app.docker_place(tab).unwrap_or(DockerPlace::Right);
+            app.set_docker_column(place, true, Some(tab));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(STRIP_W, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| tab_strip(&mut app, ui, place),
+            );
+            out.textures_delta.clear();
+            let filled = out
+                .shapes
+                .iter()
+                .any(|c| matches!(&c.shape, egui::epaint::Shape::Rect(r) if r.fill == on));
+            assert!(filled, "{theme:?}: no tab in {on:?}");
+        }
+        crate::theme::set_theme(crate::theme::Theme::Light);
     }
 
     /// More docker tabs than the column's height: the mouse wheel over
@@ -4359,6 +6053,165 @@ pub(crate) mod tests {
         for (a, b) in right.iter().flatten().zip(left.iter().flatten()) {
             assert!((a.x - 50.0 + (b.x - 50.0)).abs() < 1e-4 && a.y == b.y);
         }
+    }
+
+    /// A panel in a window of its own docks back in the column it came
+    /// from with Dock Back, and closing its window keeps the window for
+    /// when the panel is opened again (#3950).
+    #[test]
+    fn a_panel_in_its_own_window_docks_back_and_reopens_there() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.move_docker(DockerTab::Objects, DockerPlace::Left, None);
+        app.set_docker_own_window(DockerTab::Objects, true);
+        assert!(app.docker_in_own_window(DockerTab::Objects));
+        app.dock_back(DockerTab::Objects);
+        assert_eq!(app.docker_place(DockerTab::Objects), Some(DockerPlace::Left));
+        assert!(!app.docker_in_own_window(DockerTab::Objects));
+        // Closed in its window, opened again from the Window menu.
+        app.set_docker_own_window(DockerTab::Objects, true);
+        app.floating_dockers[0].desktop = Some(egui::pos2(2100.0, 80.0));
+        app.close_docker(DockerTab::Objects);
+        assert_eq!(app.docker_place(DockerTab::Objects), None);
+        app.toggle_docker(DockerTab::Objects);
+        assert!(app.docker_in_own_window(DockerTab::Objects));
+        assert_eq!(
+            app.floating_dockers[0].desktop,
+            Some(egui::pos2(2100.0, 80.0))
+        );
+        // Never docked before: Dock Back puts it in the right column.
+        app.close_docker(DockerTab::Hints);
+        app.set_docker_own_window(DockerTab::Hints, true);
+        app.docked_before.retain(|(t, _)| *t != DockerTab::Hints);
+        app.dock_back(DockerTab::Hints);
+        assert_eq!(app.docker_place(DockerTab::Hints), Some(DockerPlace::Right));
+        // A panel closed while docked opens docked as before.
+        app.close_docker(DockerTab::Hints);
+        app.open_docker(DockerTab::Hints);
+        assert_eq!(app.docker_place(DockerTab::Hints), Some(DockerPlace::Right));
+    }
+
+    /// A double click on the title of a floating panel docks it back in
+    /// the column it came from (#4247).
+    #[test]
+    fn a_double_click_on_a_floating_title_docks_it_back() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.move_docker(DockerTab::Objects, DockerPlace::Left, None);
+        app.move_docker(
+            DockerTab::Objects,
+            DockerPlace::Floating,
+            Some(egui::pos2(500.0, 300.0)),
+        );
+        assert_eq!(
+            app.docker_place(DockerTab::Objects),
+            Some(DockerPlace::Floating)
+        );
+        let mut time = 0.0;
+        let mut run = |app: &mut App, events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+            out.textures_delta.clear();
+        };
+        for _ in 0..5 {
+            run(&mut app, Vec::new());
+        }
+        let fd = app
+            .floating_dockers
+            .iter()
+            .find(|f| f.tab == DockerTab::Objects)
+            .copied()
+            .expect("floating");
+        let at = fd.pos + egui::vec2(40.0, TITLE_H / 2.0);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..2 {
+            run(&mut app, vec![press(true)]);
+            run(&mut app, vec![press(false)]);
+        }
+        for _ in 0..3 {
+            run(&mut app, Vec::new());
+        }
+        assert_eq!(app.docker_place(DockerTab::Objects), Some(DockerPlace::Left));
+    }
+
+    /// A panel given a window of its own (#2884) floats there, keeps it
+    /// in the preferences with where the window was, and comes back to
+    /// float in the main window. Where windows are embedded (here, as a
+    /// test's egui does) it floats as before; its window draws too.
+    #[test]
+    fn a_panel_goes_to_a_window_of_its_own_and_back() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        assert_eq!(
+            app.docker_place(DockerTab::Objects),
+            Some(DockerPlace::Right)
+        );
+        app.set_docker_own_window(DockerTab::Objects, true);
+        assert_eq!(
+            app.docker_place(DockerTab::Objects),
+            Some(DockerPlace::Floating)
+        );
+        assert!(app.docker_in_own_window(DockerTab::Objects));
+        app.floating_dockers[0].desktop = Some(egui::pos2(2100.0, 80.0));
+        // Floating elsewhere and back keeps the window.
+        app.move_docker(DockerTab::Objects, DockerPlace::Floating, None);
+        assert!(app.docker_in_own_window(DockerTab::Objects));
+        let setup = app.docker_setup();
+        let mut next = App::headless();
+        next.set_docker_setup(&setup);
+        assert!(next.docker_in_own_window(DockerTab::Objects));
+        assert_eq!(
+            next.floating_dockers[0].desktop,
+            Some(egui::pos2(2100.0, 80.0))
+        );
+        // Preferences of before have no such fields: a plain floating panel.
+        let old: crate::settings::FloatingSetup =
+            serde_json::from_str(r#"{"tab":"docker.objects","pos":[10,20],"size":[340,480]}"#)
+                .unwrap();
+        assert!(!old.own_window && old.desktop.is_none());
+        let ctx = crate::theme::ui_context();
+        // The main window (the panel floats in it here), then the panel's
+        // own window alone.
+        for own in [false, false, true, true] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                if own {
+                    own_window(&mut app, ui.ctx(), DockerTab::Objects);
+                } else {
+                    crate::ui::root(&mut app, ui);
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert!(app.docker_in_own_window(DockerTab::Objects));
+        app.set_docker_own_window(DockerTab::Objects, false);
+        assert!(!app.docker_in_own_window(DockerTab::Objects));
+        assert_eq!(
+            app.docker_place(DockerTab::Objects),
+            Some(DockerPlace::Floating)
+        );
     }
 
     /// A docker dragged by its tab (or its title) and dropped near the
@@ -4699,7 +6552,7 @@ pub(crate) mod tests {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1400.0, 900.0),
+                egui::vec2(1400.0, 1200.0),
             )),
             ..Default::default()
         };
@@ -5216,33 +7069,24 @@ pub(crate) mod tests {
             out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
             texts
         };
+        // The choices of Caps, Corners, Dash and Position are pictures
+        // (their names are in the tips), so only the rows' labels are
+        // text.
         let common = [
             "docker.hairline",
+            "fxp.width",
             "docker.caps",
-            "docker.cap_butt",
-            "docker.cap_round",
-            "docker.cap_square",
             "docker.corners",
-            "docker.join_miter",
-            "docker.join_round",
-            "docker.join_bevel",
+            "docker.miter_limit",
             "docker.dash",
-            "docker.dash_solid",
-            "docker.dash_dashed",
-            "docker.dash_dotted",
-            "docker.dash_dash_dot",
             "docker.align_dashes",
             "docker.edit_line_style",
             "docker.outline_position",
-            "docker.position_outside",
-            "docker.position_center",
-            "docker.position_inside",
             "docker.behind_fill",
             "docker.scale_with_object",
             "docker.outline_advanced",
         ];
         let advanced = [
-            "docker.miter_limit",
             "docker.nib_stretch",
             "docker.nib_angle_lc",
         ];
@@ -5270,6 +7114,32 @@ pub(crate) mod tests {
                 !texts.iter().any(|(t, _)| t.ends_with('\u{2026}')),
                 "{what}: a label cut short in {texts:?}"
             );
+            // The outline's settings come in titled groups (#2573), each
+            // title above its first setting and below the group before.
+            let y_of = |key: &str| {
+                let want = tr(key);
+                texts
+                    .iter()
+                    .find(|(t, _)| *t == want)
+                    .or_else(|| texts.iter().find(|(t, _)| t.starts_with(&want)))
+                    .map(|(_, r)| r.center().y)
+                    .unwrap_or_else(|| panic!("{what}: {key} missing in {texts:?}"))
+            };
+            let mut last = f32::MIN;
+            for (title, first) in [
+                ("docker.group_appearance", "docker.hairline"),
+                ("docker.group_caps_corners", "docker.caps"),
+                ("docker.group_arrowheads", "arrowhead_editor.share"),
+                ("docker.group_line_style", "docker.dash"),
+                ("docker.group_position", "docker.outline_position"),
+            ] {
+                let (t, f) = (y_of(title), y_of(first));
+                assert!(
+                    last < t && t < f,
+                    "{what}: {title} at {t} not between {last} and {first} at {f}"
+                );
+                last = f;
+            }
             // A click on the header shows the rest.
             let at = texts
                 .iter()
@@ -5393,6 +7263,7 @@ pub(crate) mod tests {
                 sharpness: 50.0,
                 complex: None,
                 twist: 0.0,
+                bend: 0.0,
             })
             .expect("polygon");
         app.start_text(Point::new(20.0, 80.0), None);
@@ -5609,6 +7480,143 @@ pub(crate) mod tests {
         assert!(app.settings.properties_closed.is_empty(), "all again");
     }
 
+    /// The classic layout: the button at the end of the section row
+    /// switches to it; the docker then shows one section, the one whose
+    /// tab was clicked, under a plain title, with the outline in short
+    /// rows (width list, arrowheads, calligraphy); the button switches
+    /// back to the grouped layout.
+    #[test]
+    fn the_classic_layout_shows_one_section_per_tab() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        // A uniform fill, so the Fill tab shows its colour.
+        app.set_default_properties(tracedraw_core::DefaultKind::Graphic, |p| {
+            p.fill = Fill::Solid(Color::BLACK)
+        });
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![id]);
+        app.show_dockers = true;
+        app.docker_tab = DockerTab::Properties;
+        draw(&ctx, &mut app);
+        let click = |app: &mut App, rect: egui::Rect| {
+            let at = rect.center();
+            for pressed in [true, false] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+                out.textures_delta.clear();
+            }
+            draw(&ctx, app);
+        };
+        let layout_button = |ctx: &egui::Context| -> egui::Rect {
+            ctx.data(|d| d.get_temp(egui::Id::new("properties_layout_button")))
+                .expect("the layout button is drawn")
+        };
+        assert!(!app.settings.properties_classic, "grouped by default");
+        click(&mut app, layout_button(&ctx));
+        assert!(app.settings.properties_classic);
+        // The outline first, in its classic rows.
+        let texts = painted_texts(&ctx, &mut app);
+        let has = |t: &[String], key: &str| {
+            let want = tr(key);
+            let want = want.trim_end_matches(':');
+            t.iter().any(|s| s.trim_end_matches(':') == want)
+        };
+        assert!(has(&texts, "docker.outline"), "{texts:?}");
+        assert!(has(&texts, "outline_pen.calligraphy"), "{texts:?}");
+        assert!(has(&texts, "docker.group_arrowheads"), "{texts:?}");
+        assert!(has(&texts, "docker.miter_limit"), "{texts:?}");
+        assert!(!has(&texts, "docker.group_caps_corners"), "no grouped headings");
+        assert!(!has(&texts, "docker.transparency"), "one section: {texts:?}");
+        // The fill tab: the fill alone.
+        let fill_tab: egui::Rect = ctx
+            .data(|d| d.get_temp(section_button_id("fill")))
+            .expect("the fill tab is drawn");
+        click(&mut app, fill_tab);
+        assert_eq!(app.settings.properties_tab, "fill");
+        let texts = painted_texts(&ctx, &mut app);
+        assert!(has(&texts, "docker.fill"), "{texts:?}");
+        assert!(!has(&texts, "outline_pen.calligraphy"), "{texts:?}");
+        // A uniform fill: the picker laid open, its model on a row.
+        assert!(has(&texts, "docker.model"), "{texts:?}");
+        // The summary: its labels on the right of a column.
+        let summary_tab: egui::Rect = ctx
+            .data(|d| d.get_temp(section_button_id("summary")))
+            .expect("the summary tab is drawn");
+        click(&mut app, summary_tab);
+        let texts = painted_texts(&ctx, &mut app);
+        assert!(has(&texts, "docker.summary_layer"), "{texts:?}");
+        // A jump to the outline (from the status bar) picks its tab.
+        app.properties_open = Some(1);
+        draw(&ctx, &mut app);
+        assert_eq!(app.settings.properties_tab, "outline");
+        // And back to the grouped layout.
+        click(&mut app, layout_button(&ctx));
+        assert!(!app.settings.properties_classic);
+        let texts = painted_texts(&ctx, &mut app);
+        assert!(has(&texts, "docker.group_caps_corners"), "{texts:?}");
+    }
+
+    /// The classic outline's width list: None takes the outline away, a
+    /// width gives one back in black, and changes an outline's width.
+    #[test]
+    fn the_classic_outline_width_list_sets_none_and_widths() {
+        let black = tracedraw_core::Color::BLACK;
+        let mut stroke = Some(Stroke {
+            width: 1.0,
+            color: tracedraw_core::Color::rgb8(255, 0, 0),
+            ..Stroke::default()
+        });
+        let red = tracedraw_core::Color::rgb8(255, 0, 0);
+        let seen = |s: &Option<Stroke>| s.as_ref().map(|s| (s.width, s.color));
+        classic::pick_width(&mut stroke, Some(2.0), black);
+        assert_eq!(seen(&stroke), Some((2.0, red)));
+        classic::pick_width(&mut stroke, None, black);
+        assert!(stroke.is_none());
+        classic::pick_width(&mut stroke, Some(Stroke::HAIRLINE), black);
+        assert_eq!(seen(&stroke), Some((Stroke::HAIRLINE, black)));
+    }
+
+    /// The arrows beside a further fill or outline move it one place in
+    /// paint order; the second trades places with the first, and with no
+    /// first outline it stays.
+    #[test]
+    fn further_paint_moves_one_place_at_a_time() {
+        let mut base = 1;
+        let mut extras = [2, 3, 4];
+        paint_order_step(Some(&mut base), &mut extras, 2, true);
+        assert_eq!((base, extras), (1, [2, 4, 3]));
+        paint_order_step(Some(&mut base), &mut extras, 0, true);
+        assert_eq!((base, extras), (2, [1, 4, 3]));
+        paint_order_step(Some(&mut base), &mut extras, 1, false);
+        assert_eq!((base, extras), (2, [1, 3, 4]));
+        paint_order_step(Some(&mut base), &mut extras, 2, false);
+        assert_eq!((base, extras), (2, [1, 3, 4]));
+        paint_order_step(None, &mut extras, 0, true);
+        assert_eq!(extras, [1, 3, 4]);
+    }
+
     /// The Properties sections come open; a button or a header closes and
     /// opens one (kept in the preferences), and a jump to the fill or the
     /// outline opens it again.
@@ -5647,9 +7655,14 @@ pub(crate) mod tests {
             vec![tracedraw_core::Stroke::hairline(
                 tracedraw_core::Color::WHITE,
             )],
+            Some(vec![FillLook {
+                grow: 1.0,
+                ..Default::default()
+            }]),
         );
         let s = app.doc().find_shape(id).expect("shape").clone();
         assert_eq!((s.extra_fills.len(), s.extra_strokes.len()), (1, 1));
+        assert_eq!(s.fill_look(0).grow, 1.0, "the further fill's look");
         draw(&ctx, &mut app);
         app.undo();
         assert!(app
@@ -5812,5 +7825,367 @@ pub(crate) mod tests {
         );
         // 100 px of finger: egui's drag-to-scroll has no tap distance.
         assert!(offset() > 50.0, "the contents scrolled up: {}", offset());
+    }
+
+    /// #2599: the area of one closed object, holes out; none for an open
+    /// curve or a text.
+    #[test]
+    fn the_area_of_one_closed_object() {
+        use tracedraw_core::geometry::Rect;
+        let rect = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 20.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        let a = selection_area_mm2(&rect).expect("closed");
+        assert!((a - 200.0).abs() < 1e-6, "{a}");
+        let circle = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(2),
+            ShapeKind::Ellipse {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                arc: None,
+            },
+        );
+        let a = selection_area_mm2(&circle).expect("closed");
+        assert!((a - std::f64::consts::PI * 100.0).abs() < 1e-9, "{a}");
+        let mut line = tracedraw_core::geometry::BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((10.0, 10.0));
+        line.line_to((20.0, 0.0));
+        let open = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(3),
+            ShapeKind::Path {
+                path: line,
+                closed: false,
+            },
+        );
+        assert_eq!(selection_area_mm2(&open), None);
+    }
+
+    /// #4097: Selecting a text shape shows the live character controls in
+    /// the Properties docker, and the controls can edit its font, style
+    /// and alignment.
+    #[test]
+    fn properties_docker_shows_full_text_controls() {
+        use tracedraw_core::geometry::Point;
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.show_dockers = true;
+        app.docker_tab = DockerTab::Properties;
+        app.settings.properties_closed.clear();
+        app.start_text(Point::new(10.0, 20.0), None);
+        app.text_insert("Properties Text");
+        app.finish_text();
+        let text_id = app.selection[0];
+        assert_eq!(app.selection, vec![text_id]);
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| properties(&mut app, ui));
+        out.textures_delta.clear();
+
+        let s = app.doc().find_shape(text_id).expect("text");
+        let ShapeKind::Text { spans, .. } = &s.kind else {
+            panic!("text");
+        };
+        assert_eq!(app.text_font, spans[0].font_family);
+        app.change_case(crate::ops2::CaseMode::Upper);
+        let s = app.doc().find_shape(text_id).expect("text");
+        let ShapeKind::Text { spans, .. } = &s.kind else {
+            panic!("text");
+        };
+        assert_eq!(spans[0].text, "PROPERTIES TEXT");
+
+        // Selecting a framed paragraph text also renders paragraph and frame sections.
+        app.start_text(
+            Point::new(10.0, 50.0),
+            Some(tracedraw_core::geometry::Size::new(80.0, 40.0)),
+        );
+        app.text_insert("Frame paragraph text");
+        app.finish_text();
+        let frame_id = app.selection[0];
+        assert_eq!(app.selection, vec![frame_id]);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| properties(&mut app, ui),
+        );
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_length_of_closed_open_and_holed_objects() {
+        use tracedraw_core::geometry::Rect;
+        let rect = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 20.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        let (len, closed) = selection_length_mm(&rect).expect("rect");
+        assert!(closed);
+        assert!((len - 60.0).abs() < 1e-6, "{len}");
+
+        let circle = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(2),
+            ShapeKind::Ellipse {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                arc: None,
+            },
+        );
+        let (len, closed) = selection_length_mm(&circle).expect("circle");
+        assert!(closed);
+        assert!((len - std::f64::consts::TAU * 10.0).abs() < 1e-5, "{len}");
+
+        let mut poly_line = tracedraw_core::geometry::BezPath::new();
+        poly_line.move_to((0.0, 0.0));
+        poly_line.line_to((3.0, 4.0));
+        poly_line.line_to((3.0, 0.0));
+        let open = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(3),
+            ShapeKind::Path {
+                path: poly_line,
+                closed: false,
+            },
+        );
+        let (len, closed) = selection_length_mm(&open).expect("open");
+        assert!(!closed);
+        assert!((len - 9.0).abs() < 1e-6, "{len}");
+
+        // Closed path with an inner hole: outer 20x20 (80) + inner 10x10 (40) = 120.
+        let mut holed = tracedraw_core::geometry::BezPath::new();
+        holed.move_to((0.0, 0.0));
+        holed.line_to((20.0, 0.0));
+        holed.line_to((20.0, 20.0));
+        holed.line_to((0.0, 20.0));
+        holed.close_path();
+        holed.move_to((5.0, 5.0));
+        holed.line_to((15.0, 5.0));
+        holed.line_to((15.0, 15.0));
+        holed.line_to((5.0, 15.0));
+        holed.close_path();
+        let combined = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(4),
+            ShapeKind::Path {
+                path: holed,
+                closed: true,
+            },
+        );
+        let (len, closed) = selection_length_mm(&combined).expect("holed");
+        assert!(closed);
+        assert!((len - 120.0).abs() < 1e-6, "{len}");
+    }
+}
+
+#[cfg(test)]
+mod context_menu_settings_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_panel_tab_actions_remain_in_the_title_menu() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        for key in ["bars.right", "docker.close_docker"] {
+            app.settings
+                .context_menus
+                .set_visible("docker_tabs", key, false);
+        }
+        let draw = |app: &mut App, scene| {
+            crate::ui::menus::ROWS.with(|rows| rows.borrow_mut().clear());
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _scope =
+                    crate::ui::context_menus::Scope::new(&app.settings.context_menus, scene);
+                docker_context_menu(app, ui, DockerTab::Hints);
+            });
+            out.textures_delta.clear();
+            crate::ui::menus::ROWS.with(|rows| rows.borrow().clone())
+        };
+        let tabs = draw(&mut app, "docker_tabs");
+        assert!(!tabs.iter().any(|(key, _)| key == "bars.right"));
+        assert!(!tabs.iter().any(|(key, _)| key == "docker.close_docker"));
+        assert!(tabs.iter().any(|(key, _)| key == "bars.left"));
+        let title = draw(&mut app, "docker_title");
+        assert!(title.iter().any(|(key, _)| key == "bars.right"));
+        assert!(title.iter().any(|(key, _)| key == "docker.close_docker"));
+    }
+}
+
+#[cfg(test)]
+mod narrow_panel_tests {
+    use super::*;
+
+    /// The texts of the last frame that run past the left edge of the
+    /// area they are drawn in, cut off there: (panel, text).
+    fn cut_at_left(out: &egui::FullOutput) -> Vec<String> {
+        let mut cut = Vec::new();
+        for c in &out.shapes {
+            if let egui::Shape::Text(t) = &c.shape {
+                let r = t.visual_bounding_rect();
+                if r.is_positive() && r.left() < c.clip_rect.left() - 2.0 && r.right() > c.clip_rect.left() {
+                    cut.push(t.galley.text().to_string());
+                }
+            }
+        }
+        cut
+    }
+
+    /// The pictures and boxes of the last frame (previews) that run past
+    /// the right edge of the area they are drawn in, cut off there.
+    fn cut_at_right(out: &egui::FullOutput) -> Vec<String> {
+        let mut cut = Vec::new();
+        for c in &out.shapes {
+            let r = c.shape.visual_bounding_rect();
+            let wide = matches!(c.shape, egui::Shape::Mesh(_) | egui::Shape::Rect(_));
+            if wide && r.is_positive() && r.width() > 60.0 && r.right() > c.clip_rect.right() + 2.0 && r.left() < c.clip_rect.right() {
+                cut.push(format!("{:?} past {}", r, c.clip_rect.right()));
+            }
+        }
+        cut
+    }
+
+    /// In a narrow panel no name is cut off at the panel's left edge:
+    /// the labels of the form rows wrap or shrink their column instead;
+    /// and nothing of a generator (preview, field, button) runs past the
+    /// right edge (#4323). Every panel is drawn 240 points wide.
+    #[test]
+    fn a_narrow_panel_cuts_no_name_at_its_left_edge() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let r = app
+            .new_shape(tracedraw_core::ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![r]);
+        app.shape_gen.kind = crate::shape_gen::GenKind::Voronoi;
+        let mut bad = Vec::new();
+        for tab in DockerTab::ALL {
+            let mut out: egui::FullOutput = Default::default();
+            for _ in 0..2 {
+                out.textures_delta.clear();
+                out = ctx.run_ui(Default::default(), |ui| {
+                    let rect = egui::Rect::from_min_size(egui::pos2(600.0, 40.0), egui::vec2(240.0, 900.0));
+                    let mut page = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    page.set_clip_rect(rect);
+                    docker_page(&mut app, &mut page, tab);
+                });
+            }
+            out.textures_delta.clear();
+            for t in cut_at_left(&out) {
+                bad.push(format!("{}: {t}", tab.key()));
+            }
+            // The generators' rows, buttons and previews fit too.
+            let generator = matches!(
+                tab,
+                DockerTab::ShapeGenerator
+                    | DockerTab::FrameGenerator
+                    | DockerTab::SymbolScatter
+                    | DockerTab::Shape3d
+                    | DockerTab::VectorMosaic
+                    | DockerTab::PictureMosaic
+            );
+            if generator {
+                for t in cut_at_right(&out) {
+                    bad.push(format!("{}: picture {t}", tab.key()));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "cut at the edge: {bad:#?}");
+    }
+
+    /// Every generator shows Reset to Defaults, and it puts the settings
+    /// back while what was picked from the drawing (and the kind of
+    /// shape) stays.
+    #[test]
+    fn the_generators_reset_to_their_defaults() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let name = crate::i18n::tr("docker.reset_defaults");
+        for tab in [
+            DockerTab::ShapeGenerator,
+            DockerTab::FrameGenerator,
+            DockerTab::SymbolScatter,
+            DockerTab::Shape3d,
+            DockerTab::VectorMosaic,
+            DockerTab::PictureMosaic,
+        ] {
+            let mut out: egui::FullOutput = Default::default();
+            for _ in 0..2 {
+                out.textures_delta.clear();
+                out = ctx.run_ui(Default::default(), |ui| {
+                    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 3000.0));
+                    let mut page = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    docker_page(&mut app, &mut page, tab);
+                });
+            }
+            out.textures_delta.clear();
+            let shown = out
+                .shapes
+                .iter()
+                .any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == name));
+            assert!(shown, "{}: no Reset to Defaults", tab.key());
+        }
+
+        let kind = crate::shape_gen::GenKind::Voronoi;
+        app.shape_gen.kind = kind;
+        app.shape_gen.width += 77.0;
+        app.shape_gen.reset();
+        let mut want = crate::shape_gen::ShapeGenSettings::default();
+        want.kind = kind;
+        assert_eq!(app.shape_gen, want);
+
+        app.frame_gen.margin += 5.0;
+        app.frame_gen.reset();
+        assert_eq!(app.frame_gen.margin, crate::frame_gen::FrameSettings::default().margin);
+
+        let shape = app
+            .new_shape(tracedraw_core::ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        let picked = app.doc().shape(shape).expect("shape").1.clone();
+        app.symbol_scatter.picked = vec![picked.clone()];
+        app.symbol_scatter.spacing += 9.0;
+        app.symbol_scatter.reset();
+        assert_eq!(app.symbol_scatter.picked.len(), 1);
+        assert_eq!(app.symbol_scatter.spacing, crate::symbol_scatter::ScatterSettings::default().spacing);
+
+        app.shape_3d.art = vec![picked];
+        app.shape_3d.tilt += 12.0;
+        app.shape_3d.reset();
+        assert_eq!(app.shape_3d.art.len(), 1);
+        assert_eq!(app.shape_3d.tilt, crate::shape3d::Settings3d::default().tilt);
+
+        app.vector_mosaic.custom = Some(tracedraw_core::geometry::BezPath::new());
+        app.vector_mosaic.density += 3.0;
+        app.vector_mosaic.reset();
+        assert!(app.vector_mosaic.custom.is_some());
+        assert_eq!(app.vector_mosaic.density, crate::vector_mosaic::VectorMosaicSettings::default().density);
+
+        app.picture_mosaic.library = Some(std::path::PathBuf::from("pictures"));
+        app.picture_mosaic.columns += 4;
+        app.picture_mosaic.reset();
+        assert!(app.picture_mosaic.library.is_some());
+        assert_eq!(app.picture_mosaic.columns, crate::picture_mosaic::PictureMosaicSettings::default().columns);
     }
 }

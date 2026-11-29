@@ -23,11 +23,15 @@
 //! failure: opening a file must always yield a document.
 #![forbid(unsafe_code)]
 
+pub mod artistic;
+mod bitmap_effects;
 mod blend_record;
 pub mod check;
 pub mod cmx;
 pub mod container;
 mod kept_blends;
+mod kept_data;
+mod kept_document;
 mod kept_effects;
 pub mod parse;
 mod shadow_image;
@@ -104,6 +108,24 @@ pub fn open_bytes(bytes: &[u8], title: &str) -> Result<(tracedraw_core::Document
     open_bytes_keeping(bytes, title).map(|(doc, report, _)| (doc, report))
 }
 
+/// [`open_bytes`] for a file refused as damaged ([`Error::Damaged`]),
+/// opened anyway at the user's word (#4332): the damaged streams give
+/// what could be read, the report's warnings name them and the objects
+/// that could not be read from them are counted as skipped.
+pub fn open_bytes_damaged(
+    bytes: &[u8],
+    title: &str,
+) -> Result<(tracedraw_core::Document, ParseReport)> {
+    let (read, damaged) = container::accept_damaged(|| open_bytes(bytes, title));
+    let (doc, mut report) = read?;
+    for d in damaged {
+        report
+            .warnings
+            .push(format!("damaged stream read as far as it goes: {d}"));
+    }
+    Ok((doc, report))
+}
+
 /// [`open_bytes`] that also hands back the records the reader left
 /// uninterpreted (the chunks and `loda` arguments it does not read),
 /// keyed by object, as bytes shared with the file's streams. Empty for
@@ -143,13 +165,22 @@ pub fn open_bytes_keeping(
     )
     .map(|b| kept_effects::decode(&b))
     .unwrap_or_default();
-    let mut doc_report = parse::parse_document_kept(
+    // Object data, a clone's link to its master among it (#2879).
+    let kept_data = container::own_member(
+        bytes,
+        &container,
+        kept_data::MEMBER,
+        kept_data::MAX_MEMBER,
+    )
+    .map(|b| kept_data::decode(&b))
+    .unwrap_or_default();
+    let mut doc_report = parse::parse_document_kept_data(
         &root,
         &riff,
         container.version,
         cmyk_profile.as_ref().map(|p| p.data.as_slice()),
-        &kept,
-        &kept_effects,
+        (&kept, &kept_effects),
+        &kept_data,
     );
     doc_report.0.title = title.to_string();
     doc_report.0.palette = container::document_palette(bytes, &container)
@@ -172,10 +203,21 @@ pub fn open_bytes_keeping(
             p.covers_drawing = true;
             Some(p)
         };
+        // RIFF files from version 4 to 13 carry a `DISP` picture of the
+        // drawing fitted into a square.
+        let disp = || {
+            let mut found = None;
+            root.root.walk(&mut |c, _| {
+                if c.is(b"DISP") && found.is_none() {
+                    found = Some(c.clone());
+                }
+            });
+            spot::Preview::from_disp(root.data(&riff, &found?))
+        };
         let preview = if container.version.0 < 4 {
             thumbnail()
         } else {
-            container::page_preview(bytes, &container)
+            container::page_preview(bytes, &container).or_else(disp)
         };
         if let Some(preview) = preview {
             let n = spot::colours_from_preview(&mut doc_report.0, &preview);
@@ -186,9 +228,44 @@ pub fn open_bytes_keeping(
             }
         }
     }
+    // The palette, inks and styles TraceDraw keeps in a member of its
+    // own, where the file gives none (after the spot inks the file
+    // names take their look from its preview).
+    if let Some(k) = container::own_member(
+        bytes,
+        &container,
+        kept_document::MEMBER,
+        kept_document::MAX_MEMBER,
+    )
+    .and_then(|b| kept_document::decode(&b))
+    {
+        kept_document::restore(&mut doc_report.0, k);
+    }
     let (fonts, notes) = container::embedded_fonts(bytes, &container);
     doc_report.0.fonts = fonts;
     doc_report.0.cmyk_profile = cmyk_profile;
+    // An RGB document stays one (#3425).
+    if let Some(mode) = container::primary_color_mode(bytes, &container) {
+        doc_report.0.metadata.primary_color_mode = mode;
+    }
+    // Author, subject, keywords, copyright, notes and rating (#3411).
+    if let Some(info) = container::document_info(bytes, &container) {
+        let md = &mut doc_report.0.metadata;
+        for (field, value) in [
+            (&mut md.author, info.author),
+            (&mut md.subject, info.subject),
+            (&mut md.keywords, info.keywords),
+            (&mut md.copyright, info.copyright),
+            (&mut md.notes, info.notes),
+        ] {
+            if !value.is_empty() {
+                *field = value;
+            }
+        }
+        if info.rating > 0 {
+            md.rating = info.rating;
+        }
+    }
     for n in notes {
         doc_report.1.warn(n);
     }

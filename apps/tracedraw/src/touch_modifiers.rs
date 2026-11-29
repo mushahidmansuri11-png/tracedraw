@@ -5,21 +5,31 @@
 //! finger has touched the window) a Shift, a Ctrl, an Alt and a Delete
 //! key float over the bottom left corner of the drawing (#1996; up to
 //! 0.42 the first three sat on the Standard toolbar), unless Options >
-//! Display turns them off: a tap on Shift, Ctrl or Alt holds the key
-//! down until the next tap on it, the key drawn pressed meanwhile, and
-//! Delete deletes as the Delete key does. The keys held this way join
+//! Display turns them off: a finger holds Shift, Ctrl or Alt down as a
+//! key is held, while another finger draws, and the key is let go with
+//! the finger (#2362); a tap of a finger on one is a key pressed and let
+//! go, so it no longer stays on as a switch (#2362, 14/11: keys, not
+//! switches), and two quick taps lock it down until the next tap, as a
+//! phone keyboard's Shift does (#3101, #3102). A click of a mouse on
+//! one, which cannot hold it while it
+//! draws, holds it down until the next click, the key drawn pressed
+//! meanwhile, and a finger's tap lets such a key go. Delete deletes as
+//! the Delete key does. The keys held this way join
 //! every frame's input (the app's raw input hook), so every tool reads
 //! them as it reads the keyboard's. See docs/behavior/android.md.
 
 use crate::app::App;
 use crate::i18n::tr;
 
-/// The keys held down from the toolbar.
+/// The keys held down from the keys on the drawing: clicked on with a
+/// mouse until the next click, or held down by a finger on one of them
+/// (`pressed`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TouchModifiers {
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
+    pub pressed: Option<ModKey>,
 }
 
 /// One of the three keys.
@@ -77,14 +87,15 @@ impl ModKey {
 impl TouchModifiers {
     /// Whether `key` is held.
     pub fn held(self, key: ModKey) -> bool {
-        match key {
-            ModKey::Shift => self.shift,
-            ModKey::Ctrl => self.ctrl,
-            ModKey::Alt => self.alt,
-        }
+        self.pressed == Some(key)
+            || match key {
+                ModKey::Shift => self.shift,
+                ModKey::Ctrl => self.ctrl,
+                ModKey::Alt => self.alt,
+            }
     }
 
-    /// A tap on `key`'s button: held down, or let go.
+    /// A click of a mouse on `key`'s button: held down, or let go.
     pub fn toggle(&mut self, key: ModKey) {
         match key {
             ModKey::Shift => self.shift = !self.shift,
@@ -93,21 +104,31 @@ impl TouchModifiers {
         }
     }
 
+    /// A finger lifted from `key`: let go, also when a click held it.
+    pub fn release(&mut self, key: ModKey) {
+        match key {
+            ModKey::Shift => self.shift = false,
+            ModKey::Ctrl => self.ctrl = false,
+            ModKey::Alt => self.alt = false,
+        }
+    }
+
     /// Whether any key is held.
     #[cfg(test)]
     pub fn any(self) -> bool {
-        self.shift || self.ctrl || self.alt
+        self.shift || self.ctrl || self.alt || self.pressed.is_some()
     }
 
     /// The keys as egui's modifiers. Ctrl is also the command key, as
     /// the Ctrl key is everywhere but on a Mac.
     pub fn modifiers(self) -> egui::Modifiers {
+        let ctrl = self.held(ModKey::Ctrl);
         egui::Modifiers {
-            alt: self.alt,
-            ctrl: self.ctrl,
-            shift: self.shift,
+            alt: self.held(ModKey::Alt),
+            ctrl,
+            shift: self.held(ModKey::Shift),
             mac_cmd: false,
-            command: self.ctrl,
+            command: ctrl,
         }
     }
 
@@ -144,6 +165,158 @@ impl TouchModifiers {
         }
         ctx.data_mut(|d| d.insert_temp(id, (keyboard, self)));
     }
+}
+
+/// A finger held down on Shift, Ctrl or Alt on the drawing, as a key is
+/// held (#2362).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyFinger {
+    id: u64,
+    key: ModKey,
+    /// It came down with no other finger on the screen, so the frame's
+    /// pointer follows it: its pointer events are left out.
+    pointer: bool,
+    /// Another finger touched the screen while it was held: not a tap.
+    used: bool,
+}
+
+/// The longest time between a tap on a key and the next one that makes
+/// them a double tap, which locks the key down (#3101), in seconds.
+const DOUBLE_TAP: f64 = 0.4;
+
+/// The fingers on the screen as the keys on the drawing see them: a
+/// finger held on Shift, Ctrl or Alt holds the key down while it stays,
+/// and the finger that draws meanwhile moves the pointer. The pointer
+/// follows only the first finger down, the one on the key, and two
+/// fingers on the screen pan and zoom the drawing: the key's finger is
+/// taken out of the frame's input and the other finger's moves, presses
+/// and releases are given as the pointer's (#2362).
+#[derive(Debug, Clone, Default)]
+pub struct KeyFingers {
+    /// The fingers on the screen, by touch id.
+    down: Vec<u64>,
+    key: Option<KeyFinger>,
+    /// The finger drawing while the key's finger has the pointer.
+    other: Option<u64>,
+    /// The last tap on a key, and when the finger lifted from it.
+    last_tap: Option<(ModKey, f64)>,
+}
+
+/// Take a finger held on Shift, Ctrl or Alt on the drawing out of the
+/// frame's input `raw`, holding the key down for as long as it stays,
+/// and give the moves of the finger drawing meanwhile as the pointer's.
+/// A finger lifted from a key lets it go, also after a tap: the keys are
+/// keys for a finger, not switches (#2362); a tap lets go a key a mouse
+/// clicked on. Runs in the raw input hook, before
+/// [`TouchModifiers::apply`].
+pub fn fingers_on_keys(app: &mut App, raw: &mut egui::RawInput) {
+    use egui::{Event, PointerButton, TouchPhase};
+    let keys: Vec<(ModKey, egui::Rect)> = app
+        .touch_keys_shown
+        .iter()
+        .filter_map(|(id, r)| ModKey::of_item(id).map(|k| (k, *r)))
+        .collect();
+    let f = &mut app.key_fingers;
+    let mods = &mut app.touch_mods;
+    let now = raw.time;
+    // The pointer events that follow a touch event belong to that
+    // finger, when it has the pointer.
+    let mut swallow = false;
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut out = Vec::with_capacity(raw.events.len());
+    for e in std::mem::take(&mut raw.events) {
+        let Event::Touch { id, phase, pos, .. } = e else {
+            let pointer = matches!(
+                e,
+                Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone
+            );
+            if !(pointer && swallow) {
+                out.push(e);
+            }
+            continue;
+        };
+        let id = id.0;
+        let on_key = f.key.filter(|k| k.id == id);
+        swallow = on_key.is_some_and(|k| k.pointer) || f.other.is_some();
+        match phase {
+            TouchPhase::Start => {
+                let key = keys
+                    .iter()
+                    .find(|(_, r)| r.contains(pos))
+                    .map(|(k, _)| *k)
+                    .filter(|_| f.key.is_none() && f.other.is_none());
+                let first = f.down.is_empty();
+                f.down.push(id);
+                if let Some(key) = key {
+                    f.key = Some(KeyFinger {
+                        id,
+                        key,
+                        pointer: first,
+                        used: false,
+                    });
+                    mods.pressed = Some(key);
+                    swallow = first;
+                    continue;
+                }
+                out.push(e);
+                if let Some(k) = f.key.as_mut() {
+                    k.used = true;
+                }
+                if let Some(k) = f.key {
+                    if k.pointer && f.other.is_none() {
+                        f.other = Some(id);
+                        out.extend([Event::PointerMoved(pos), press(pos, true)]);
+                    }
+                }
+            }
+            TouchPhase::Move => {
+                if on_key.is_some() {
+                    continue;
+                }
+                out.push(e);
+                if f.other == Some(id) {
+                    out.push(Event::PointerMoved(pos));
+                }
+            }
+            TouchPhase::End | TouchPhase::Cancel => {
+                f.down.retain(|d| *d != id);
+                if let Some(k) = on_key {
+                    f.key = None;
+                    mods.pressed = None;
+                    let locked = mods.held(k.key);
+                    mods.release(k.key);
+                    // A second quick tap locks the key down until the
+                    // next tap (#3101, #3102); a tap on a locked key, or
+                    // a key held while another finger drew, lets go.
+                    let tap = !k.used;
+                    let double = tap
+                        && !locked
+                        && matches!(
+                            (f.last_tap, now),
+                            (Some((key, at)), Some(t)) if key == k.key && t - at <= DOUBLE_TAP
+                        );
+                    if double {
+                        mods.toggle(k.key);
+                        f.last_tap = None;
+                    } else {
+                        f.last_tap = now.filter(|_| tap && !locked).map(|t| (k.key, t));
+                    }
+                    continue;
+                }
+                out.push(e);
+                if f.other == Some(id) {
+                    f.other = None;
+                    out.extend([press(pos, false), Event::PointerGone]);
+                }
+            }
+        }
+    }
+    raw.events = out;
 }
 
 /// Whether the buttons are shown: on Android, and wherever a finger has
@@ -294,7 +467,7 @@ pub fn keys_on_drawing(app: &mut App, ui: &mut egui::Ui, canvas: egui::Rect) {
 /// does not put the bars in their customize mode (Alt held moves their
 /// buttons), which would leave the Alt button unable to let go.
 pub fn alt_from_toolbar(app: &App) -> bool {
-    app.touch_mods.alt
+    app.touch_mods.held(ModKey::Alt)
 }
 
 #[cfg(test)]
@@ -362,6 +535,7 @@ mod tests {
             shift: true,
             ctrl: true,
             alt: false,
+            pressed: None,
         };
         let (mods, out) = held_after(
             &ctx,

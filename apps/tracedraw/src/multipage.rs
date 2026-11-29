@@ -7,9 +7,23 @@ use crate::app::App;
 use crate::view::View;
 use egui::{Color32, Painter, Pos2, Rect as ERect};
 use tracedraw_core::document::{Guide, GuideLine};
-use tracedraw_core::geometry::{Rect, Size};
+use tracedraw_core::geometry::{Rect, Size, Vec2};
 use tracedraw_core::spreads::{self, PageSide};
-use tracedraw_core::PageId;
+use tracedraw_core::{LayerId, PageId, ShapeId};
+
+/// An object of another page of the spread brought onto the current page
+/// to be selected with its objects (see [`App::adopt_spread_objects`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Adopted {
+    pub shape: ShapeId,
+    /// The page and layer it came from.
+    pub home: PageId,
+    pub layer: LayerId,
+    /// The page it was brought onto.
+    pub host: PageId,
+    /// Where its page lies in the coordinates of `host`.
+    pub offset: Vec2,
+}
 
 /// The spacings Page > Page Spacing offers, in millimetres; Custom...
 /// takes any other.
@@ -314,6 +328,27 @@ impl App {
         true
     }
 
+    /// Document Setup > Layout: the page margins for book layouts
+    /// (#1660), `None` to remove them, as one undo step (a document
+    /// property saved with the drawing). Each margin is kept between 0
+    /// and the widest taken. False when nothing changed.
+    pub fn set_page_margins(
+        &mut self,
+        margins: Option<tracedraw_core::document::PageMargins>,
+    ) -> bool {
+        if !self.has_document() {
+            return false;
+        }
+        let margins = margins.map(|m| m.clamped());
+        if self.doc().metadata.margins == margins {
+            return false;
+        }
+        let mut metadata = self.doc().metadata.clone();
+        metadata.margins = margins;
+        self.run(tracedraw_core::Command::SetMetadata { metadata });
+        true
+    }
+
     /// View > Pages in Multipage View and the page bar's button next to
     /// the Multipage View's (#1440): the pages the view shows, as a range
     /// of page numbers ("1-3, 7"), empty for every page. Saved with the
@@ -346,6 +381,7 @@ impl App {
                 {
                     self.page = id;
                     self.selection.clear();
+                    self.selected_layers.clear();
                 }
             }
         }
@@ -386,6 +422,10 @@ impl App {
         if page == self.page {
             return;
         }
+        let Some(index) = self.doc().pages.iter().position(|p| p.id == page) else {
+            return;
+        };
+        let restricted = self.prepare_range_page_change(index);
         let Some(r) = self
             .shown_pages()
             .into_iter()
@@ -408,6 +448,10 @@ impl App {
                 self.selection.clear();
                 self.focus.clear();
                 self.picked_layer = None;
+                self.selected_layers.clear();
+            }
+            if restricted {
+                self.sync_layer_ranges(None);
             }
             return;
         };
@@ -418,6 +462,10 @@ impl App {
         self.selection.clear();
         self.focus.clear();
         self.picked_layer = None;
+        self.selected_layers.clear();
+        if restricted {
+            self.sync_layer_ranges(None);
+        }
     }
 
     /// In the Multipage View and a spread of facing pages, a press on
@@ -508,6 +556,57 @@ impl App {
             .map(|(page, _)| page.id)
     }
 
+    /// In the Multipage View, the page (its index and its place in the
+    /// grid) that a move of the selection by `total`, let go, gives the
+    /// selection to: another shown page whose paper holds the middle of
+    /// the moved selection's box (#2055), the facing page of a spread
+    /// included (#3847). None off every paper, over the current page, and
+    /// when an object selected is inside a group or on a master layer.
+    pub fn multipage_drop_page(
+        &self,
+        total: tracedraw_core::geometry::Vec2,
+    ) -> Option<(usize, Rect)> {
+        // With facing pages too (#3847): the objects let go on the facing
+        // page of their spread, or on a page of another spread, are that
+        // page's. Since objects selected across the spine go back to
+        // their page (#3817), this is how one goes to another page.
+        if !self.multipage || self.selection.is_empty() {
+            return None;
+        }
+        let middle = self.selection_bounds()?.center() + total;
+        let shown = self.shown_pages();
+        let id = page_at(&shown, middle).filter(|id| *id != self.page)?;
+        let (_, r) = shown.iter().find(|(p, _)| *p == id)?;
+        let doc = self.doc();
+        let own = doc.page(self.page).ok()?;
+        let on_layers = self.selection.iter().all(|sel| {
+            own.layers
+                .iter()
+                .any(|l| l.shapes.iter().any(|s| s.id == *sel))
+        });
+        if !on_layers {
+            return None;
+        }
+        let idx = doc.pages.iter().position(|p| p.id == id)?;
+        Some((idx, *r))
+    }
+
+    /// The selection given to page `idx`, which sits at `r` in the
+    /// Multipage View's grid: moved into that page's own coordinates, so
+    /// it stays where it shows, and onto its layer objects sent there go
+    /// to; that page becomes current, nothing moving on screen, with the
+    /// objects selected (#2055). False when nothing went.
+    pub fn give_selection_to_shown_page(&mut self, idx: usize, r: Rect) -> bool {
+        let Some(layer) = self.page_drop_layer(idx) else {
+            self.status = crate::i18n::tr("shelf.no_layer");
+            return false;
+        };
+        self.transform_selection(tracedraw_core::geometry::Affine::translate((-r.x0, -r.y0)));
+        let ids = self.selection.clone();
+        crate::ui::objects_docker::move_to_layer(self, &ids, layer);
+        true
+    }
+
     /// What the visible objects on the visible layers of `page` cover, in
     /// the page's own coordinates, with their outlines and effects; `None`
     /// for a page with nothing to show. The Multipage View draws another
@@ -524,6 +623,226 @@ impl App {
             .map(|s| s.visual_bounds())
             .filter(|b| b.is_finite() && b.width() >= 0.0 && b.height() >= 0.0)
             .reduce(|a, b| a.union(b))
+    }
+
+    /// The other pages of the current spread of facing pages and where
+    /// they show (the current page's coordinates); none without facing
+    /// pages.
+    fn spread_others(&self) -> Vec<(PageId, Rect)> {
+        let doc = self.doc();
+        if doc.facing().is_none() {
+            return Vec::new();
+        }
+        let ids: Vec<PageId> = doc
+            .spread_at(self.page_index())
+            .pages()
+            .filter_map(|i| doc.pages.get(i).map(|p| p.id))
+            .filter(|id| *id != self.page)
+            .collect();
+        self.shown_pages()
+            .into_iter()
+            .filter(|(id, _)| ids.contains(id))
+            .collect()
+    }
+
+    /// The top objects of the other pages of the current spread that
+    /// `keep` takes, given each with its box where it shows (the current
+    /// page's coordinates) and its page's place there: visible and
+    /// unlocked, on visible unlocked layers.
+    fn spread_objects(
+        &self,
+        mut keep: impl FnMut(&tracedraw_core::Shape, Rect, Vec2) -> bool,
+    ) -> Vec<ShapeId> {
+        let doc = self.doc();
+        let mut out = Vec::new();
+        for (id, r) in self.spread_others() {
+            let Ok(page) = doc.page(id) else { continue };
+            for l in page.layers.iter().filter(|l| l.visible && !l.locked) {
+                for sh in l.shapes.iter().filter(|sh| sh.visible && !sh.locked) {
+                    let b = sh.visual_bounds();
+                    let off = Vec2::new(r.x0, r.y0);
+                    if b.is_finite() && keep(sh, b + off, off) {
+                        out.push(sh.id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// With facing pages, a Shift+click on an object of the other page of
+    /// the spread while something is selected: the object comes onto the
+    /// current page, where it shows, so the click adds it to the
+    /// selection and objects of both pages can be aligned together
+    /// (#3488). True when one came.
+    pub fn spread_shift_press(&mut self, s: Pos2) -> bool {
+        if self.selection.is_empty() || self.doc().facing().is_none() {
+            return false;
+        }
+        let p = self.view.to_page(s);
+        if self.hit_test(p).is_some() {
+            return false;
+        }
+        let tol = self.object_pick_tol();
+        let hit = self.spread_objects(|sh, b, off| {
+            let b = b.inflate(tol, tol);
+            p.x >= b.x0
+                && p.x <= b.x1
+                && p.y >= b.y0
+                && p.y <= b.y1
+                && self.shape_hit(sh, p - off, tol)
+        });
+        // The frontmost: the last one drawn.
+        match hit.last() {
+            Some(id) => !self.adopt_spread_objects(&[*id]).is_empty(),
+            None => false,
+        }
+    }
+
+    /// With facing pages, the objects of the other page of the spread a
+    /// marquee `r` (the current page's coordinates) takes, wholly inside
+    /// it or, `touching`, crossing it, come onto the current page, so the
+    /// marquee selects them with the current page's (#3488).
+    pub fn adopt_spread_objects_in(&mut self, r: Rect, touching: bool) -> Vec<ShapeId> {
+        let ids = self.spread_objects(|_, b, _| {
+            if touching {
+                b.x0 <= r.x1 && b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0
+            } else {
+                b.x0 >= r.x0 && b.x1 <= r.x1 && b.y0 >= r.y0 && b.y1 <= r.y1
+            }
+        });
+        self.adopt_spread_objects(&ids)
+    }
+
+    /// With facing pages, every object of the other page of the spread
+    /// comes onto the current page, where it shows, for Select All to take
+    /// the whole spread shown (#3744: a text frame continued on the facing
+    /// page was left out). They go back once deselected.
+    pub fn adopt_whole_spread(&mut self) -> Vec<ShapeId> {
+        let ids = self.spread_objects(|_, _, _| true);
+        self.adopt_spread_objects(&ids)
+    }
+
+    /// Bring the objects `ids` of the other pages of the current spread
+    /// onto the current page, where they show (a spread is edited as
+    /// one): each on the current page's layer of the same name, else the
+    /// active layer, in one undo step. The ones that came.
+    pub fn adopt_spread_objects(&mut self, ids: &[ShapeId]) -> Vec<ShapeId> {
+        let others = self.spread_others();
+        let doc = self.doc();
+        let Ok(own) = doc.page(self.page) else {
+            return Vec::new();
+        };
+        let active = self.active_layer();
+        let mut cmds = Vec::new();
+        let mut came = Vec::new();
+        let mut adopted = Vec::new();
+        for (pid, r) in &others {
+            let Ok(page) = doc.page(*pid) else { continue };
+            for l in &page.layers {
+                let to = own
+                    .layers
+                    .iter()
+                    .find(|o| o.name == l.name && !o.locked)
+                    .map(|o| o.id)
+                    .or(active);
+                let Some(to) = to else { continue };
+                for sh in l.shapes.iter().filter(|sh| ids.contains(&sh.id)) {
+                    let mut moved = sh.clone();
+                    moved.transform =
+                        tracedraw_core::geometry::Affine::translate((r.x0, r.y0)) * moved.transform;
+                    came.push(sh.id);
+                    cmds.push((to, moved));
+                    adopted.push(Adopted {
+                        shape: sh.id,
+                        home: *pid,
+                        layer: l.id,
+                        host: self.page,
+                        offset: Vec2::new(r.x0, r.y0),
+                    });
+                }
+            }
+        }
+        if came.is_empty() {
+            return came;
+        }
+        let mut batch = vec![tracedraw_core::Command::DeleteShapes {
+            shapes: came.clone(),
+        }];
+        batch.extend(
+            cmds.into_iter()
+                .map(|(layer, shape)| tracedraw_core::Command::AddShape { layer, shape }),
+        );
+        if let Err(e) = self.engine.run_batch("Select Across the Spread", &batch) {
+            self.status = e.to_string();
+            return Vec::new();
+        }
+        self.spread_adopted.extend(adopted);
+        came
+    }
+
+    /// Objects of the facing page brought over to be selected (#3488) go
+    /// back to their page once they leave the selection, where they show
+    /// (#3817): selecting must not change the page an object prints on.
+    /// One that was moved onto the current page (its middle on it) stays
+    /// there. Not while a drag runs. One undo step.
+    pub fn return_spread_adopted(&mut self) {
+        if self.spread_adopted.is_empty() || !matches!(self.drag, crate::app::Drag::None) {
+            return;
+        }
+        let (gone, keep): (Vec<Adopted>, Vec<Adopted>) = std::mem::take(&mut self.spread_adopted)
+            .into_iter()
+            .partition(|a| a.host != self.page || !self.selection.contains(&a.shape));
+        self.spread_adopted = keep;
+        let doc = self.doc();
+        let mut batch = Vec::new();
+        let mut back = Vec::new();
+        for a in gone {
+            // Still where it was brought (an undo may have taken it home).
+            let Ok(host) = doc.page(a.host) else { continue };
+            let Some(shape) = host
+                .layers
+                .iter()
+                .flat_map(|l| l.shapes.iter())
+                .find(|s| s.id == a.shape)
+            else {
+                continue;
+            };
+            let Ok(home) = doc.page(a.home) else { continue };
+            let c = shape.bounds().center();
+            let size = host.size;
+            if c.x >= 0.0 && c.x <= size.width && c.y >= 0.0 && c.y <= size.height {
+                continue;
+            }
+            let Some(layer) = home
+                .layers
+                .iter()
+                .find(|l| l.id == a.layer && !l.locked)
+                .or_else(|| home.layers.iter().find(|l| !l.locked))
+                .map(|l| l.id)
+            else {
+                continue;
+            };
+            let mut moved = shape.clone();
+            moved.transform =
+                tracedraw_core::geometry::Affine::translate((-a.offset.x, -a.offset.y)) * moved.transform;
+            back.push(a.shape);
+            batch.push((layer, moved));
+        }
+        if back.is_empty() {
+            return;
+        }
+        let mut cmds = vec![tracedraw_core::Command::DeleteShapes { shapes: back.clone() }];
+        cmds.extend(
+            batch
+                .into_iter()
+                .map(|(layer, shape)| tracedraw_core::Command::AddShape { layer, shape }),
+        );
+        if let Err(e) = self.engine.run_batch("Select Across the Spread", &cmds) {
+            self.status = e.to_string();
+            return;
+        }
+        self.selection.retain(|id| !back.contains(id));
     }
 
     /// Another page of the current spread whose visible object lies at
@@ -576,9 +895,10 @@ impl App {
             let Some(page) = doc.pages.iter().find(|p| p.id == id) else {
                 continue;
             };
-            // The page's own guidelines and the master page's (#1928).
-            for g in doc.master_guides.iter().chain(page.guides.iter()) {
-                let mut g = *g;
+            // The page's own guidelines and the master page's (#1928),
+            // those their eye shows (#1775).
+            for g in doc.guides_on_page(page.id).unwrap_or_default().iter() {
+                let mut g = g.clone();
                 g.line = shifted(g.line, r.x0, r.y0);
                 out.push((g, r));
             }
@@ -661,13 +981,7 @@ pub fn draw_other_papers(app: &App, painter: &Painter, rect: ERect) {
         .collect();
     if app.show_page_shadow {
         for paper in &papers {
-            painter.rect_filled(
-                paper
-                    .expand(1.0)
-                    .translate(crate::theme::Tokens::PAGE_SHADOW_OFFSET),
-                0.0,
-                crate::theme::Tokens::page_shadow(),
-            );
+            crate::canvas::paint_page_shadow(app, painter, *paper);
         }
     }
     for paper in &papers {
@@ -749,7 +1063,14 @@ pub fn draw_other_pages(
                     let revision = app.engine.revision();
                     let mut snap = app.page_snapshot.borrow_mut();
                     if snap.as_ref().is_none_or(|(r, _)| *r != revision) {
-                        *snap = Some((revision, std::sync::Arc::new(doc.clone())));
+                        // The drawing as it stands, shared for nothing
+                        // when it is the one being edited (#3440).
+                        let shared = if std::ptr::eq(doc, app.engine.document()) {
+                            app.engine.shared_document()
+                        } else {
+                            std::sync::Arc::new(doc.clone())
+                        };
+                        *snap = Some((revision, shared));
                     }
                     raster.snapshot = snap.as_ref().map(|(_, d)| d.clone());
                 }
@@ -788,7 +1109,7 @@ pub fn draw_other_pages(
                 painter.rect_stroke(
                     paper,
                     0.0,
-                    egui::Stroke::new(1.0, crate::theme::Tokens::page_border()),
+                    crate::canvas::page_border_stroke(app),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -817,6 +1138,129 @@ pub fn draw_other_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3434: going to another page keeps the zoom (the page centred at
+    /// it the first time), going back shows a page as it was left, and
+    /// turning the page keeps the zoom and its centre on screen; each
+    /// was fitted to the window.
+    #[test]
+    fn pages_keep_the_zoom_when_gone_to_and_turned() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        app.add_page();
+        app.page = app.doc().pages[0].id;
+        app.fit_pending = false;
+        app.view.zoom = 0.7;
+        app.view.origin = egui::pos2(-40.0, 900.0);
+        let first_view = app.view;
+        app.goto_page(1);
+        assert!(!app.fit_pending);
+        assert_eq!(app.view.zoom, 0.7);
+        let centre = app.view.to_screen(app.page_rect().center());
+        assert!((centre - app.canvas_rect.center()).length() < 1e-3);
+        // Panned on the second page, then back and forth.
+        app.view.origin += egui::vec2(25.0, -10.0);
+        let second_view = app.view;
+        app.goto_page(0);
+        assert_eq!(
+            (app.view.zoom, app.view.origin),
+            (first_view.zoom, first_view.origin)
+        );
+        app.goto_page(1);
+        assert_eq!(app.view.origin, second_view.origin);
+        // Turned to landscape: the same zoom, the centre where it was.
+        let size = app.page_size();
+        let before = app.view.to_screen(app.page_rect().center());
+        crate::ui::propbar::turn_pages(&mut app, size);
+        assert_eq!(app.page_size().width, size.height);
+        assert!(!app.fit_pending);
+        assert_eq!(app.view.zoom, 0.7);
+        let after = app.view.to_screen(app.page_rect().center());
+        assert!((after - before).length() < 1e-3);
+    }
+
+    /// #4241: every page shows at the zoom in use. A page left at
+    /// another zoom comes back at the zoom in use, the point that was in
+    /// the middle of the window there still in the middle; in the
+    /// Multipage View a page gone to that is out of sight comes into
+    /// view at the same zoom.
+    #[test]
+    fn pages_gone_to_show_at_the_zoom_in_use() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        app.add_page();
+        app.add_page();
+        app.page = app.doc().pages[0].id;
+        app.fit_pending = false;
+        app.view.zoom = 0.7;
+        app.view.origin = egui::pos2(-40.0, 900.0);
+        let mid = app.view.to_page(app.canvas_rect.center());
+        app.goto_page(1);
+        app.view.zoom = 1.9;
+        app.goto_page(0);
+        assert_eq!(app.view.zoom, 1.9);
+        let back = app.view.to_page(app.canvas_rect.center());
+        assert!((back.x - mid.x).abs() < 1e-3 && (back.y - mid.y).abs() < 1e-3);
+        // The Multipage View, the view far from the third page.
+        app.set_multipage(true);
+        app.fit_pending = false;
+        app.view.zoom = 2.0;
+        app.view.origin = egui::pos2(-5000.0, 500.0);
+        let third = app.doc().pages[2].id;
+        app.goto_page(2);
+        assert_eq!(app.page, third);
+        assert_eq!(app.view.zoom, 2.0);
+        assert!(app.page_on_screen(), "the page gone to is in view");
+        let centre = app.view.to_screen(app.page_rect().center());
+        assert!((centre - app.canvas_rect.center()).length() < 1e-3);
+        // A page already in view stays where it is.
+        let first = app.doc().pages[0].id;
+        let pr = app
+            .shown_pages()
+            .into_iter()
+            .find(|(id, _)| *id == first)
+            .map(|(_, r)| r)
+            .expect("shown");
+        let at = app.view.to_screen(tracedraw_core::geometry::Point::new(pr.x0, pr.y0));
+        app.view.origin += app.canvas_rect.center() - at;
+        let before = app.view;
+        app.goto_page(0);
+        assert_eq!(app.page, first);
+        assert_eq!(app.view.zoom, before.zoom);
+        assert!(app.page_on_screen());
+    }
+
+    /// Options > Zoom, Pan, Same view on every page: going to another
+    /// page shows the same part of it at the same zoom, even when that
+    /// page was left elsewhere; off, each page comes back as it was left.
+    #[test]
+    fn the_same_view_shows_on_every_page_when_asked() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        app.add_page();
+        app.page = app.doc().pages[0].id;
+        app.fit_pending = false;
+        assert!(!app.settings.same_view_on_every_page, "off by default");
+        app.settings.same_view_on_every_page = true;
+        // The second page left somewhere else at another zoom.
+        app.goto_page(1);
+        app.view.zoom = 0.5;
+        app.view.origin = egui::pos2(300.0, 200.0);
+        app.goto_page(0);
+        // The top right corner of the first page, at 3x.
+        app.view.zoom = 3.0;
+        app.view.origin = egui::pos2(-1200.0, 700.0);
+        let before = app.view;
+        let corner = app.view.to_page(egui::pos2(700.0, 100.0));
+        app.goto_page(1);
+        assert_eq!(app.view.zoom, 3.0);
+        let there = app.view.to_page(egui::pos2(700.0, 100.0));
+        assert!((there.x - corner.x).abs() < 1e-3 && (there.y - corner.y).abs() < 1e-3);
+        assert_eq!(app.view.origin, before.origin);
+    }
 
     /// The space between pages of a drawing that sets none.
     const GAP_MM: f64 = tracedraw_core::document::DEFAULT_PAGE_SPACING;
@@ -978,6 +1422,8 @@ mod tests {
         let first = app.doc().pages[0].id;
         let second = app.doc().pages[1].id;
         app.page = second;
+        // Each page's own guidelines (shared ones are the default, #1775).
+        app.choose_master_guides(false);
         app.add_guide(Guide::horizontal(10.0));
         app.add_guide(Guide::vertical(20.0));
         app.add_guide(
@@ -1210,6 +1656,41 @@ mod tests {
         assert_eq!(app.engine.undo_label(), undo);
     }
 
+    /// #1660: page margins set in Document Setup, one undo step, show on
+    /// both pages of a spread with the inside margin at the spine.
+    #[test]
+    fn page_margins_show_on_both_pages_of_the_spread() {
+        use tracedraw_core::document::PageMargins;
+        let mut app = facing_app();
+        app.set_facing_pages(true, PageSide::Right);
+        let w = app.doc().pages[1].size.width;
+        assert!(crate::canvas::page_margin_boxes(&app).is_empty());
+        let m = PageMargins {
+            top: 10.0,
+            bottom: 10.0,
+            inside: 20.0,
+            outside: 5.0,
+        };
+        assert!(app.set_page_margins(Some(m)));
+        assert!(!app.set_page_margins(Some(m)), "no change");
+        assert_eq!(app.engine.undo_label(), Some("Document Properties"));
+        let boxes = crate::canvas::page_margin_boxes(&app);
+        assert_eq!(boxes.len(), 2);
+        // Page 2 on the left: inside margin on its right, at the spine.
+        assert!((boxes[0].x0 - 5.0).abs() < 1e-9 && (boxes[0].x1 - (w - 20.0)).abs() < 1e-9);
+        // Page 3 on the right: inside margin on its left.
+        assert!((boxes[1].x0 - (w + 20.0)).abs() < 1e-9);
+        assert!((boxes[1].x1 - (2.0 * w - 5.0)).abs() < 1e-9);
+        // Values out of range are kept in range.
+        app.set_page_margins(Some(PageMargins::uniform(-3.0)));
+        assert_eq!(app.doc().metadata.margins, Some(PageMargins::uniform(0.0)));
+        assert!(crate::canvas::page_margin_boxes(&app).is_empty());
+        app.undo();
+        assert_eq!(app.doc().metadata.margins, Some(m));
+        assert!(app.set_page_margins(None));
+        assert_eq!(app.doc().metadata.margins, None);
+    }
+
     /// The other page of the spread becomes current where it is, from
     /// the page tabs and navigator or a press on it, the view not moving;
     /// a press on the current page's object where it reaches over the
@@ -1254,6 +1735,177 @@ mod tests {
         app.set_facing_pages(false, PageSide::Right);
         assert!(!app.multipage_press(on_p3));
         assert_eq!(app.fit_rect(), app.page_rect());
+    }
+
+    /// Objects of both pages of a spread selected together (#3488): a
+    /// Shift+click on the facing page's object, with something selected,
+    /// and a marquee over both pages bring the facing page's objects onto
+    /// the current page, where they show, so they align with its own;
+    /// one undo puts them back.
+    #[test]
+    fn objects_of_both_facing_pages_select_together() {
+        let mut app = facing_app();
+        app.set_facing_pages(true, PageSide::Right);
+        app.fit_pending = false;
+        let (p2, p3) = (app.doc().pages[1].id, app.doc().pages[2].id);
+        let w = app.doc().pages[1].size.width;
+        let a = app.doc().page(p2).expect("p2").layers[0].shapes[0].id;
+        app.page = p3;
+        let add = |app: &mut App, x: f64, y: f64| {
+            app.new_shape(tracedraw_core::ShapeKind::Rect {
+                rect: Rect::new(x, y, x + 30.0, y + 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let b = add(&mut app, 50.0, 100.0);
+        let c = add(&mut app, 50.0, 200.0);
+        app.page = p2;
+        app.select(vec![a]);
+        let page_of = |app: &App, id: ShapeId| {
+            app.doc()
+                .pages
+                .iter()
+                .find(|p| p.layers.iter().any(|l| l.shapes.iter().any(|s| s.id == id)))
+                .map(|p| p.id)
+        };
+        // Nothing selected: Shift+click does not bring it.
+        app.select(Vec::new());
+        let on_b = app.view.to_screen(Point::new(w + 60.0, 110.0));
+        assert!(!app.spread_shift_press(on_b));
+        app.select(vec![a]);
+        assert!(app.spread_shift_press(on_b));
+        assert_eq!(page_of(&app, b), Some(p2));
+        assert_eq!(app.page, p2);
+        // Where it showed, now in page 2's coordinates.
+        let bb = app.doc().find_shape(b).expect("b").bounds();
+        assert!((bb.x0 - (w + 50.0)).abs() < 1e-6 && (bb.y0 - 100.0).abs() < 1e-6, "{bb:?}");
+        assert_eq!(app.hit_test(app.view.to_page(on_b)), Some(b));
+        app.select(vec![a, b]);
+        assert_eq!(app.selection.len(), 2);
+        // A marquee over page 3 takes c too.
+        let came = app.adopt_spread_objects_in(Rect::new(w + 40.0, 190.0, w + 90.0, 240.0), false);
+        assert_eq!(came, vec![c]);
+        assert_eq!(page_of(&app, c), Some(p2));
+        // Not wholly inside, not touching: nothing.
+        app.undo();
+        assert!(app.adopt_spread_objects_in(Rect::new(w + 60.0, 190.0, w + 90.0, 240.0), false).is_empty());
+        assert_eq!(page_of(&app, c), Some(p3));
+        app.undo();
+        assert_eq!(page_of(&app, b), Some(p3));
+        // Without facing pages: nothing comes.
+        app.set_facing_pages(false, PageSide::Right);
+        app.select(vec![a]);
+        assert!(!app.spread_shift_press(on_b));
+    }
+
+    /// #3744: Select All on a page of a spread takes the facing page's
+    /// objects too (a text frame continued there among them); once
+    /// deselected they are back on their page.
+    #[test]
+    fn select_all_takes_both_facing_pages() {
+        let mut app = facing_app();
+        app.set_facing_pages(true, PageSide::Right);
+        app.fit_pending = false;
+        let (p2, p3) = (app.doc().pages[1].id, app.doc().pages[2].id);
+        app.page = p3;
+        let b = app
+            .new_shape(tracedraw_core::ShapeKind::Rect {
+                rect: Rect::new(50.0, 100.0, 80.0, 130.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.page = p2;
+        let own = app.selectable_ids();
+        app.select_all();
+        assert!(app.selection.contains(&b), "{:?}", app.selection);
+        assert!(own.iter().all(|id| app.selection.contains(id)));
+        app.select(Vec::new());
+        app.return_spread_adopted();
+        let home = app
+            .doc()
+            .pages
+            .iter()
+            .find(|p| p.layers.iter().any(|l| l.shapes.iter().any(|s| s.id == b)))
+            .map(|p| p.id);
+        assert_eq!(home, Some(p3));
+        // Without facing pages: the current page only.
+        app.set_facing_pages(false, PageSide::Right);
+        app.select_all();
+        assert!(!app.selection.contains(&b));
+    }
+
+    /// #3817: selecting objects of both facing pages does not move any to
+    /// the other page for good. Once deselected, an object brought over
+    /// goes back to its page where it showed; one moved onto the current
+    /// page stays there; one an undo took home is left alone.
+    #[test]
+    fn objects_selected_across_the_spine_go_back_to_their_page() {
+        let mut app = facing_app();
+        app.set_facing_pages(true, PageSide::Right);
+        app.fit_pending = false;
+        let (p2, p3) = (app.doc().pages[1].id, app.doc().pages[2].id);
+        let w = app.doc().pages[1].size.width;
+        let a = app.doc().page(p2).expect("p2").layers[0].shapes[0].id;
+        app.page = p3;
+        let add = |app: &mut App, x: f64, y: f64| {
+            app.new_shape(tracedraw_core::ShapeKind::Rect {
+                rect: Rect::new(x, y, x + 30.0, y + 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let b = add(&mut app, 50.0, 100.0);
+        let c = add(&mut app, 50.0, 200.0);
+        app.page = p2;
+        let page_of = |app: &App, id: ShapeId| {
+            app.doc()
+                .pages
+                .iter()
+                .find(|p| p.layers.iter().any(|l| l.shapes.iter().any(|s| s.id == id)))
+                .map(|p| p.id)
+        };
+        let shift_click = |app: &mut App, x: f64, y: f64| {
+            let s = app.view.to_screen(Point::new(x, y));
+            assert!(app.spread_shift_press(s));
+        };
+        // Selected together: b comes over while selected.
+        app.select(vec![a]);
+        shift_click(&mut app, w + 60.0, 110.0);
+        app.select(vec![a, b]);
+        app.return_spread_adopted();
+        assert_eq!(page_of(&app, b), Some(p2), "still selected: stays");
+        // Deselected: back on page 3, where it was.
+        app.select(Vec::new());
+        app.return_spread_adopted();
+        assert_eq!(page_of(&app, b), Some(p3));
+        let bb = app.doc().find_shape(b).expect("b").bounds();
+        assert!((bb.x0 - 50.0).abs() < 1e-6 && (bb.y0 - 100.0).abs() < 1e-6, "{bb:?}");
+        assert!(app.spread_adopted.is_empty());
+        // Moved onto page 2 while selected: it stays on page 2.
+        app.select(vec![a]);
+        shift_click(&mut app, w + 60.0, 210.0);
+        app.select(vec![a, c]);
+        app.run(tracedraw_core::Command::TransformShapes {
+            shapes: vec![c],
+            transform: tracedraw_core::geometry::Affine::translate((-(w - 10.0), 0.0)),
+        });
+        app.select(Vec::new());
+        app.return_spread_adopted();
+        assert_eq!(page_of(&app, c), Some(p2));
+        // Taken home by an undo: nothing more happens to it.
+        app.select(vec![a]);
+        let on_b = app.view.to_screen(Point::new(w + 60.0, 110.0));
+        assert!(app.spread_shift_press(on_b));
+        app.undo();
+        assert_eq!(page_of(&app, b), Some(p3));
+        app.select(Vec::new());
+        app.return_spread_adopted();
+        assert_eq!(page_of(&app, b), Some(p3));
+        assert!(app.spread_adopted.is_empty());
     }
 
     /// The facing page's guidelines show within it, snapping finds its

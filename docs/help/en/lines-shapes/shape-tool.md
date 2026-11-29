@@ -50,6 +50,9 @@ over a control handle, a wave over a segment.
   and effects, is drawn again once, when you release the button.
 - The arrow keys nudge the selected nodes (<kbd>Shift</kbd> for a larger
   step, <kbd>Ctrl</kbd> for a smaller one).
+- Click a control handle to choose it (a ring shows round its head): the
+  arrow keys then move that handle instead of the nodes. Click anywhere
+  else to let go of it.
 - Double-click a segment to add a node there, a node to delete it. Click a
   segment to mark a spot, then press <kbd>+</kbd> to add a node there.
 - <kbd>Delete</kbd> or <kbd>-</kbd> deletes the selected nodes; <kbd>+</kbd>
@@ -97,7 +100,9 @@ are off at first, so they do not get in the way of editing nodes; turn on
 - **Selection mode**: rectangular or freehand marquee.
 - **Add node** and **Delete node**. Add node puts a node in the middle of
   each segment ending at a selected node and keeps the nodes selected with
-  the new ones, so pressing it again doubles the nodes again.
+  the new ones, so pressing it again doubles the nodes again. With any tool,
+  **Object > Nodes > Add Node to Every Segment** puts a node in the middle of
+  every segment of the selected curves at once, their shape unchanged.
 - **Join nodes** joins two end nodes into one; **Break curve** splits the
   curve at the selected node.
 - **Convert to line** and **Convert to curve** make the segment ending at
@@ -154,7 +159,8 @@ them. (<kbd>C</kbd> keeps making a node cusp here.)
   a star.
 - Double-click a rectangle, ellipse or polygon to turn it into a curve.
 - Drag a corner of a picture to crop it: the picture goes into a frame whose
-  nodes you can edit like a curve.
+  nodes you can edit like a curve. Drag an edge of a picture, away from its
+  corners, to crop it from that side: both corners of the edge move together.
 - With text, the [[tool.shape]] tool moves single characters; see
   [Adding and editing text](../text/adding-text.md).
 

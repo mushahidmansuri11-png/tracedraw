@@ -4,7 +4,7 @@
 
 | Control | Default | Range |
 |---|---|---|
-| Type | Linear | Linear, Radial (elliptical), Conical, Square, Shaped |
+| Type | Linear | Linear, Radial (elliptical), Conical, Square, Shaped, Color points |
 | Stops | 2: colour 0% = object colour or black, 100% = white | 2..64 |
 | Angle (linear, conical, square) | 0 (left to right, counter-clockwise positive) | -360..360 |
 | Edge pad | 0% | 0..49% |
@@ -17,17 +17,48 @@
 | Steps | unticked (256, smooth) | ticked: 2..255 colour bands (16 when first ticked, then the count last used) |
 | Smooth transition | off | |
 | Acceleration | 0 | -100..100 |
+| Dither | off | on: each colour channel moved up or down by up to two levels, by an even noise fixed to the page, over what the fill covers (on screen and in bitmap export) |
 
 The editor shows the whole run as drawn (repeats, mirror, inversion and
 the blend settings in) in a strip under the type. The Interactive Fill
 property bar and the Transparency tool's gradient list offer the Shaped
 type too; a shaped gradient has no handles on the canvas.
 
+Color points (`FountainKind::Points`): each stop is a colour at a point
+of its own anywhere in the object (`Fountain::points`, box-relative as
+the handles are; a stop with no point yet sits on a circle of 0.6 round
+the centre, `point_places`). With the Interactive Fill or Shape tool the
+points show as nodes (numbered as mesh nodes, `crate::color_points`):
+a drag moves one (one undo step), a click chooses it and a palette
+colour then goes to it, a double click inside the object adds a point
+there in the colour the fill has there (on the Shape tool not on the
+outline, where a double click adds a node), and Delete takes the chosen
+one away while two stay. The stops are kept spread evenly, first to
+last, so the Properties docker lists them in order. The angle, offset,
+repeat and blend settings do not apply; the Transparency tool does not
+offer the type. `.cdr`, SVG and PDF get the closest radial gradient
+(`color_points::tests::color_points_are_added_coloured_moved_and_deleted`).
+
+Each colour point has a spread (#3947, `Fountain::spreads`, 1 by
+default, 0.1 to 10): how far its colour reaches. The chosen point shows
+a ring round it, of radius spread x 15 % of the box diagonal, with a
+handle on its right; dragging the handle sets the spread to the
+pointer's distance from the point over that 15 % (one undo step for the
+drag), and a press on it keeps the point chosen. On the Interactive
+Fill tool's property bar a Colour points type groups the chosen point's
+colour, transparency and Spread (10 to 1000 %, one undo step, "Colour
+Point Spread") and Delete Point between separators; with no point
+chosen it shows how to choose or add one, and the angle and edge pad,
+which the type does not use, are not shown. A point added gets spread
+1; a point deleted takes its spread along
+(`color_points::tests::a_color_point_spread_widens_its_reach`,
+`the_spread_handle_is_dragged_on_the_canvas`).
+
 Blend settings (#1208, the rows after Bilinear and Invert colours in the
 Properties docker): Blend direction as three buttons (the Blend effect's
 words: Direct, Clockwise, Counterclockwise), Steps as a checkbox with
-the count beside it while ticked, Smooth transition as a checkbox, and
-Acceleration as a field. Each is a fill field of its own
+the count beside it while ticked, Smooth transition as a checkbox,
+Acceleration as a field, and Dither as a checkbox. Each is a fill field of its own
 (`FillField::BlendDirection`, `Steps`, `Smooth`, `Acceleration`), so a
 change goes into each selected object's own gradient and is one undo
 step (`dockers::tests::gradient_blend_rows_show_and_patch`,
@@ -91,20 +122,51 @@ history and the saved state as they were (`App::preview_edit_fill`,
 Dragging with Interactive Fill on an object (anywhere inside it, filled
 or not) puts the start node at the press point and the end node at the
 release point, keeping the kind and colours of a gradient the object
-already has (a linear black to white one otherwise); the skew handle
-goes square to the line, as far from the start as the end. A click on
-an object with a gradient picks it (its nodes show); on one without, it
-gives the default fill; Ctrl constrains the angle to steps of the
+already has (otherwise a linear one from the object's solid colour, or
+the default colour when it has none, to white: a red circle gives red
+to white, #2498); the skew handle goes square to the line, as far from
+the start as the end. A click on an object with a fill picks it and
+keeps the fill (a gradient's nodes show); only an object without a fill
+takes the default fill (#2498,
+`fill_tool::tests::interactive_fill_starts_from_the_objects_colour`); a
+click on the selected fill's line keeps that fill picked, unless another
+object lies on top there, which is picked instead (#2508,
+`ui::tests::interactive_fill_click_picks_the_object_over_the_selected_fill_line`); Ctrl constrains the angle to steps of the
 constrain angle (15 degrees at first, #1661);
 dragging a palette colour onto a stop recolours it; dragging a colour
 onto the fill line adds a stop.
+
+On an object with a pattern fill (two-colour, vector or bitmap) the
+Interactive Fill tool edits the tiles instead of putting a gradient in
+their place (#3379, `pattern_fill_tool.rs`): the first tile shows as a
+dashed frame with a square node at its corner, which moves the tiles,
+and round nodes at the ends of its bottom side, which turns them and
+scales them with their proportions kept, and of its left side, which
+changes their height only. Each drag is one undo step "Fill". A drag
+across the object elsewhere lays the tiles from the press point, turned
+along the drag and as wide as it is long
+(`pattern_fill_tool::tests::a_drag_on_a_pattern_fill_keeps_it`). With
+Transform with object on, the nodes follow the object's transform.
 
 Property bar (Interactive Fill): the fill type (None, Uniform, Gradient,
 Pattern, Texture, Mesh), then the type's fields: the colour for a
 uniform fill; for a gradient the kind (Linear, Radial, Conical, Square),
 the start and end colours, the angle and the edge pad. With a selection
 the fields edit it; with nothing selected they set the default fill for
-the next object.
+the next object. After the fields, Copy Fill: clicked, it waits for a
+click on another object, and the selected objects take that object's
+whole fill (a colour, a gradient with its stops, angle and transparency,
+a pattern, a texture, a mesh fitted to each object), their outlines
+untouched, one undo step; inside a group the object clicked gives it,
+and a right click cancels (#2471,
+`pick_drag_tests::copy_fill_gives_the_selection_the_fill_of_the_object_clicked`).
+Beside it, a swatch of the selected object's fill: dragged onto another
+object and let go, that object takes the whole fill the same way, the
+selection staying as it was. While it is dragged the pointer shows
+whether letting go changes anything and the object that would take the
+fill is framed; let go over nothing or over the object it came from, it
+changes nothing, and Esc drops it (#2523,
+`pick_drag_tests::a_fill_dragged_from_the_bar_swatch_goes_to_the_object_under_it`).
 
 Handles on the canvas (Interactive Fill, gradient-filled selection):
 three nodes placed freely. The
@@ -117,7 +179,11 @@ the dashed ellipse their frame makes, square fills the parallelogram.
   line gets shorter or longer and turns); radial, conical and square
   fills move whole, end and skew handle with the start.
 - End: sets the length and the angle; the skew handle turns with the
-  line and keeps its length.
+  line. A linear fill's keeps its length; a radial, conical or square
+  fill's grows and shrinks with the line, so a circle stays a circle and
+  an ellipse keeps its ratio (#2373). With Ctrl or Shift the line turns
+  in steps of the constrain angle about the start (a linear fill's start
+  node, dragged so, turns it about the end).
 - Skew handle: sets the second axis on its own, so a radial fill
   becomes an ellipse and a linear fill's bands slant.
 - The line: a drag that starts on the line from the start to the end
@@ -148,9 +214,13 @@ pos_i)`.
   0.001 inside its neighbours.
 - Drag a midpoint slider: sets `mid` (0.01 to 0.99) of the blend.
 - Click a node (the start and the end too): picks it. The node bar
-  opens under it with the node's colour (the swatch opens the colour
-  picker) and its transparency (0 % opaque to 100 % clear); the
-  property bar shows the node's colour, transparency and position
+  opens under it, compact (a slider groove of 70 points), with the
+  node's colour (the swatch opens the colour picker) and the object's
+  uniform transparency (0 % opaque to 100 % clear, the value of the
+  Properties docker's Transparency; a run of slider changes is one undo
+  step, #2507,
+  `ui::tests::the_node_bar_is_compact_and_sets_the_objects_transparency`);
+  the property bar shows the node's colour, transparency and position
   (the position only for nodes between the ends). A palette colour
   clicked while a node is picked goes to the node. The node bar's
   dotted grip (at its left) and the colour picker's (along its top)
@@ -235,6 +305,12 @@ Bounding box `b` of the object in page space, centre `c`.
   of at most 384 pixels across the object (`edge_distance` in the
   renderer, two passes of the 1-D lower envelope of parabolas), drawn
   smoothed; they do not change with zoom.
+- Color points: no `t`; the colour at `p` is every point's colour
+  weighed by `k² / d²`, `d` the distance from `p` to the point over the
+  box diagonal and `k` the point's spread, so the nearest point counts
+  the most and a point with spread 2 weighs at distance `2d` what one
+  with spread 1 weighs at `d`; on a point, its own colour
+  (`Fountain::points_sample`, opacity alike).
 - The stop parameter `s` of `t` (`Fountain::stop_param`), in this order:
   1. Bilinear: `t = 1 - |2t - 1|` (first colour at both ends, last in
      the middle).

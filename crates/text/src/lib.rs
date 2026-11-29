@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use tracedraw_core::{
     document::{
@@ -25,7 +25,9 @@ pub mod catalog;
 pub mod hyphen;
 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
 mod installed;
+mod kashida;
 pub mod traits;
+pub mod type1;
 
 /// Points to millimetres.
 pub const PT_MM: f64 = 25.4 / 72.0;
@@ -53,6 +55,12 @@ pub struct FontSystem {
     /// each added.
     carried: RwLock<Vec<(Vec<String>, DocumentFont)>>,
     cache: Mutex<HashMap<String, CachedOutline>>,
+    /// The outline points held in `cache`, changed under its lock.
+    cached_points: AtomicUsize,
+    /// The texts laid out last, by [`FontSystem::cache_key`], newest
+    /// last: the caret, the marks of non-printing characters and the
+    /// outline of a text being typed share one layout (#4172).
+    laid: Mutex<std::collections::VecDeque<(String, Arc<TextLayout>)>>,
     /// Texts shaped lately, by [`FontSystem::shaping_key`].
     shaped: Mutex<HashMap<String, Arc<Shaped>>>,
     /// Families the application can fetch when text asks for them (the
@@ -93,6 +101,9 @@ pub fn install() {
     tracedraw_core::document::text_outline::set(|req| fonts().outline_cached(req).as_ref().clone());
     tracedraw_core::document::text_outline::set_bounds(|req| fonts().bounds_cached(req));
     tracedraw_core::document::text_outline::set_glyphs(|req| fonts().glyph_layout(req));
+    tracedraw_core::document::text_outline::set_glyph_indices(|req| {
+        fonts().resolve_glyph_indices(req)
+    });
     tracedraw_core::document::text_outline::set_lines(|req| {
         let layout = fonts().layout(req);
         // Lines past what fits the frame flow on (to a linked frame);
@@ -485,6 +496,26 @@ fn code_page_name(name: &ttf_parser::name::Name) -> Option<String> {
     (!bad && !text.trim().is_empty()).then(|| text.into_owned())
 }
 
+/// The English name among a face's family `names` (US English first)
+/// when `family` is one of its names in another language, or a legacy
+/// name in another script (#1249); none when `family` is the English
+/// name, or a Latin legacy name ("Arial Narrow" of a face named "Arial"),
+/// or the face has no English name.
+pub fn english_name(family: &str, names: &[(String, fontdb::Language)]) -> Option<String> {
+    let english = |l: &fontdb::Language| format!("{l:?}").starts_with("English");
+    match names.iter().find(|(n, _)| n == family) {
+        Some((_, l)) if english(l) => return None,
+        None if family.is_ascii() => return None,
+        _ => {}
+    }
+    names
+        .iter()
+        .find(|(_, l)| *l == fontdb::Language::English_UnitedStates)
+        .or_else(|| names.iter().find(|(_, l)| english(l)))
+        .map(|(n, _)| n.clone())
+        .filter(|n| n != family && !n.trim().is_empty())
+}
+
 /// The legacy family names (name ID 1) a face's name table gives that
 /// differ from the families fontdb lists for it (the typographic family,
 /// name ID 16): "Arial Narrow" for a face fontdb files under "Arial".
@@ -527,6 +558,219 @@ fn legacy_families(db: &fontdb::Database, id: fontdb::ID) -> Vec<String> {
         out
     })
     .unwrap_or_default()
+}
+
+/// The faces of a font file the font database leaves out because it reads
+/// no family name in them: older Chinese, Japanese and Korean fonts
+/// ("方正黑体_GBK") give every name only in their code page (Windows
+/// encodings 2 to 5, see [`code_page_name`]), with no Unicode or
+/// Macintosh English record, and the database drops such a face as
+/// unnamed, so the font was reported missing although installed
+/// (#1238). Each face that names a family that way (the typographic
+/// family, else the family) is described here as the database would
+/// describe it; faces with no such name are left out.
+fn code_page_face_infos(data: &[u8], source: &fontdb::Source) -> Vec<fontdb::FaceInfo> {
+    let count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
+    let mut out = Vec::new();
+    for index in 0..count {
+        let Ok(face) = ttf_parser::Face::parse(data, index) else {
+            continue;
+        };
+        let named = |id: u16| -> Vec<(String, fontdb::Language)> {
+            let mut names: Vec<(String, fontdb::Language)> = Vec::new();
+            for name in face.names() {
+                if name.name_id != id {
+                    continue;
+                }
+                let text = if name.is_unicode() {
+                    name.to_string()
+                } else {
+                    code_page_name(&name)
+                };
+                if let Some(text) = text.map(|t| t.trim().to_string()) {
+                    if !text.is_empty() && !names.iter().any(|(n, _)| *n == text) {
+                        // The language stays unknown: fontdb's own table
+                        // is not public, and nothing here reads it.
+                        names.push((text, fontdb::Language::Unknown));
+                    }
+                }
+            }
+            names
+        };
+        let mut families = named(ttf_parser::name_id::TYPOGRAPHIC_FAMILY);
+        if families.is_empty() {
+            families = named(ttf_parser::name_id::FAMILY);
+        }
+        let Some((first, _)) = families.first().cloned() else {
+            continue;
+        };
+        let post_script_name = named(ttf_parser::name_id::POST_SCRIPT_NAME)
+            .into_iter()
+            .next()
+            .map_or(first, |(n, _)| n);
+        let style = if face.is_italic() {
+            fontdb::Style::Italic
+        } else if face.is_oblique() {
+            fontdb::Style::Oblique
+        } else {
+            fontdb::Style::Normal
+        };
+        out.push(fontdb::FaceInfo {
+            id: fontdb::ID::dummy(),
+            source: source.clone(),
+            index,
+            families,
+            post_script_name,
+            style,
+            weight: fontdb::Weight(face.weight().to_number()),
+            stretch: match face.width().to_number() {
+                1 => fontdb::Stretch::UltraCondensed,
+                2 => fontdb::Stretch::ExtraCondensed,
+                3 => fontdb::Stretch::Condensed,
+                4 => fontdb::Stretch::SemiCondensed,
+                6 => fontdb::Stretch::SemiExpanded,
+                7 => fontdb::Stretch::Expanded,
+                8 => fontdb::Stretch::ExtraExpanded,
+                9 => fontdb::Stretch::UltraExpanded,
+                _ => fontdb::Stretch::Normal,
+            },
+            monospaced: face.is_monospaced(),
+        });
+    }
+    out
+}
+
+/// Load a font into `db`: as the font database loads it, else, when it
+/// takes no face from it, the faces named only in a code page (see
+/// [`code_page_face_infos`]). The faces added.
+fn load_source(db: &mut fontdb::Database, source: fontdb::Source) -> Vec<fontdb::ID> {
+    let ids: Vec<fontdb::ID> = db.load_font_source(source.clone()).into_iter().collect();
+    if !ids.is_empty() {
+        return ids;
+    }
+    let infos = match &source {
+        fontdb::Source::Binary(data) => code_page_face_infos((**data).as_ref(), &source),
+        #[cfg(not(target_arch = "wasm32"))]
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => std::fs::read(path)
+            .map(|data| code_page_face_infos(&data, &source))
+            .unwrap_or_default(),
+    };
+    infos
+        .into_iter()
+        .map(|info| db.push_face_info(info))
+        .collect()
+}
+
+/// Add the font files under `roots` (and their subfolders) that the font
+/// database read no face from and whose faces name their family only in
+/// a code page (see [`code_page_face_infos`]). Only files no loaded face
+/// comes from are opened, so the fonts the database took cost nothing.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_code_page_named_in(db: &mut fontdb::Database, roots: &[std::path::PathBuf]) {
+    use std::path::PathBuf;
+    // By file name, any case: the same folder can be spelt two ways
+    // (C:\WINDOWS\Fonts and C:\Windows\Fonts, a link's target), and opening every font
+    // again at startup would be slow.
+    let key = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let loaded: std::collections::HashSet<String> = db
+        .faces()
+        .filter_map(|f| match &f.source {
+            fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) => key(p),
+            fontdb::Source::Binary(_) => None,
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut seen_files = std::collections::HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = roots.iter().map(|r| (r.clone(), 0)).collect();
+    let mut added = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if depth < 8 {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let font = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                ["ttf", "ttc", "otf", "otc"]
+                    .iter()
+                    .any(|x| e.eq_ignore_ascii_case(x))
+            });
+            if !font {
+                continue;
+            }
+            // The database keeps a link's target ("fonts-japanese-gothic.ttf"
+            // is a link to a font it already read).
+            let path = if kind.is_symlink() {
+                std::fs::canonicalize(&path).unwrap_or(path)
+            } else {
+                path
+            };
+            let Some(name) = key(&path) else {
+                continue;
+            };
+            if loaded.contains(&name) || !seen_files.insert(path.clone()) {
+                continue;
+            }
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            // A file the database names was left out for its own reasons
+            // (a duplicate, say): not ours to add.
+            let mut probe = fontdb::Database::new();
+            probe.load_font_data(data.clone());
+            if !probe.is_empty() {
+                continue;
+            }
+            for info in code_page_face_infos(&data, &fontdb::Source::File(path.clone())) {
+                db.push_face_info(info);
+                added += 1;
+            }
+        }
+    }
+    if added > 0 {
+        log::info!("{added} font faces named only in a code page added");
+    }
+}
+
+/// Add the Type 1 fonts under `roots` (see [`type1::fonts_under`]),
+/// each turned into a font the engine reads. A face whose family and
+/// style a loaded font already has is left out: the font installed the
+/// usual way stays the one used.
+fn load_type1_in(db: &mut fontdb::Database, roots: &[std::path::PathBuf]) -> usize {
+    let key = |f: &fontdb::FaceInfo| {
+        f.families.first().map(|(n, _)| {
+            (
+                n.to_lowercase(),
+                f.weight.0,
+                f.style == fontdb::Style::Normal,
+            )
+        })
+    };
+    let have: std::collections::HashSet<_> = db.faces().filter_map(key).collect();
+    let mut added = 0;
+    for data in type1::fonts_under(roots) {
+        let mut probe = fontdb::Database::new();
+        probe.load_font_data(data.clone());
+        if probe.faces().filter_map(key).any(|k| have.contains(&k)) {
+            continue;
+        }
+        added += load_source(db, fontdb::Source::Binary(Arc::new(data))).len();
+    }
+    if added > 0 {
+        log::info!("{added} Type 1 font faces added");
+    }
+    added
 }
 
 /// How a family's fonts are built, for the icons of font lists.
@@ -590,6 +834,18 @@ pub struct FamilyInfo {
     pub feature_tags: Vec<[u8; 4]>,
     /// The folders its font files are in, sorted.
     pub folders: Vec<std::path::PathBuf>,
+    /// What the Font Manager's Favorites and collections remember its
+    /// faces by: each face's PostScript name, else its family and style
+    /// as `family|style` (see `catalog::FaceRecord::key`), sorted
+    /// (#867).
+    pub face_keys: Vec<String>,
+    /// A face of it is a font of the operating system's own folders,
+    /// which the Font Manager never uninstalls (#867).
+    pub system: bool,
+    /// The family's English name when the listed one is in another
+    /// language (a Hindi or Japanese name of the font), for the font
+    /// lists to show beside it (#1249).
+    pub english: Option<String>,
 }
 
 /// What a font list's filter reads of one face (#867).
@@ -970,6 +1226,9 @@ fn cp1252_remapped(face: &ttf_parser::Face, text: &str) -> Option<String> {
 /// such as ஷ there, #1937), and so does U+F020 to U+F0FF, where text
 /// from other programs keeps a symbol font's codes.
 pub(crate) fn face_glyph(face: &ttf_parser::Face, c: char) -> Option<ttf_parser::GlyphId> {
+    if !has_outlines(face) {
+        return None;
+    }
     let symbol = |c: char| {
         // The code typed, or the place the symbol map keeps it at, as
         // text from other programs holds it (U+F084 for 0x84).
@@ -990,6 +1249,38 @@ pub(crate) fn face_glyph(face: &ttf_parser::Face, c: char) -> Option<ttf_parser:
         .or_else(|| cp1252_twin(c).and_then(|t| face.glyph_index(t)))
         .or_else(|| symbol(c))
         .or_else(|| cp1252_twin(c).and_then(symbol))
+        .filter(|g| !picture_only(face, *g))
+}
+
+/// The glyph is only a picture (a colour font's bitmap with an empty
+/// outline, as in sbix fonts that carry a glyf table of blanks).
+fn picture_only(face: &ttf_parser::Face, g: ttf_parser::GlyphId) -> bool {
+    struct Any(bool);
+    impl ttf_parser::OutlineBuilder for Any {
+        fn move_to(&mut self, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn line_to(&mut self, _: f32, _: f32) {}
+        fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        fn close(&mut self) {}
+    }
+    let t = face.tables();
+    if t.cbdt.is_none() && t.sbix.is_none() {
+        return false;
+    }
+    let mut any = Any(false);
+    face.outline_glyph(g, &mut any);
+    !any.0 && face.glyph_raster_image(g, u16::MAX).is_some()
+}
+
+/// The face draws its letters as outlines. A colour font made only of
+/// pictures (Noto Color Emoji: CBDT, no glyf or CFF table) has none: text
+/// in it was drawn as nothing, on screen, in print and in PDF files, so
+/// its letters are taken from a font that draws them.
+pub(crate) fn has_outlines(face: &ttf_parser::Face) -> bool {
+    let t = face.tables();
+    t.glyf.is_some() || t.cff.is_some() || t.cff2.is_some()
 }
 
 /// A letter of a symbol-encoded family as the character it draws; others
@@ -1045,14 +1336,17 @@ fn right_to_left(c: char) -> bool {
 }
 
 /// `text` cut into runs of one direction, in the order they are seen,
-/// each with whether it runs right to left: the Unicode bidirectional
-/// algorithm, the text's first strong letter setting its direction. Text
-/// without right-to-left letters is one left-to-right run.
-fn bidi_runs(text: &str) -> Option<Vec<(Range<usize>, u8)>> {
-    if !text.chars().any(right_to_left) {
+/// each with its bidirectional level: the Unicode bidirectional
+/// algorithm, the text's first strong letter setting its direction, or
+/// right to left for a paragraph set to run right to left (`rtl`). Text
+/// without right-to-left letters in a left-to-right paragraph is one
+/// left-to-right run (`None`).
+fn bidi_runs(text: &str, rtl: bool) -> Option<Vec<(Range<usize>, u8)>> {
+    if !rtl && !text.chars().any(right_to_left) {
         return None;
     }
-    let info = unicode_bidi::BidiInfo::new(text, None);
+    let base = rtl.then_some(unicode_bidi::Level::rtl());
+    let info = unicode_bidi::BidiInfo::new(text, base);
     let mut out: Vec<(Range<usize>, u8)> = Vec::new();
     for (i, c) in text.char_indices() {
         let level = info.levels.get(i).map_or(0, |l| l.number());
@@ -1108,6 +1402,90 @@ fn display_order(glyphs: &[Glyph]) -> Option<Vec<usize>> {
         level -= 1;
     }
     Some(order)
+}
+
+/// One line of `text` as it is seen, its characters from left to right:
+/// the Unicode bidirectional algorithm, the first strong letter setting
+/// the direction, so the words of a Hebrew or Arabic name run from right
+/// to left and brackets inside them turn round. For a user interface
+/// whose text fields lay characters out in typed order (d#2122). `None`
+/// when the text holds no right-to-left letter.
+pub fn seen_order(text: &str) -> Option<String> {
+    let runs = bidi_runs(text, false)?;
+    let mut chars: Vec<(char, u8)> = Vec::new();
+    for (range, level) in runs {
+        chars.extend(text[range].chars().map(|c| (c, level)));
+    }
+    let base = if text.chars().find_map(strong_direction) == Some(true) {
+        1
+    } else {
+        0
+    };
+    // Spaces at the end take the paragraph's level, as on a line.
+    for (c, l) in chars.iter_mut().rev() {
+        if !c.is_whitespace() {
+            break;
+        }
+        *l = base;
+    }
+    let top = chars.iter().map(|&(_, l)| l).max().unwrap_or(0);
+    let lowest_odd = chars
+        .iter()
+        .map(|&(_, l)| l)
+        .filter(|l| l % 2 == 1)
+        .min()
+        .unwrap_or(top + 1);
+    let mut level = top;
+    while level >= lowest_odd && level > 0 {
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i].1 >= level {
+                let start = i;
+                while i < chars.len() && chars[i].1 >= level {
+                    i += 1;
+                }
+                chars[start..i].reverse();
+            } else {
+                i += 1;
+            }
+        }
+        level -= 1;
+    }
+    Some(
+        chars
+            .into_iter()
+            .map(|(c, l)| if l % 2 == 1 { mirror_bracket(c) } else { c })
+            .collect(),
+    )
+}
+
+/// Whether `c` is a strong right-to-left letter (`Some(true)`), a strong
+/// left-to-right one (`Some(false)`) or neither.
+fn strong_direction(c: char) -> Option<bool> {
+    if right_to_left(c) && c.is_alphabetic() {
+        Some(true)
+    } else if c.is_alphabetic() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The bracket that faces the other way, for text seen right to left.
+fn mirror_bracket(c: char) -> char {
+    match c {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        '\u{AB}' => '\u{BB}',
+        '\u{BB}' => '\u{AB}',
+        other => other,
+    }
 }
 
 /// `text` cut where its script changes (see [`script_of`]); what the
@@ -1186,6 +1564,7 @@ fn shapes_alike(a: &TextSpan, b: &TextSpan) -> bool {
         && a.tracking_pct == b.tracking_pct
         && a.baseline_shift_pt == b.baseline_shift_pt
         && a.offset_x_pct == b.offset_x_pct
+        && a.width_pct == b.width_pct
         && a.angle_deg == b.angle_deg
         && a.features == b.features
         && a.position == b.position
@@ -1302,6 +1681,62 @@ fn script_fonts(c: char) -> &'static [&'static str] {
             "Lohit Devanagari",
         ],
         0x0980..=0x09FF => &["Noto Sans Bengali", "Nirmala UI", "Vrinda", "Lohit Bengali"],
+        0x0A00..=0x0D7F => &[
+            "Nirmala UI",
+            "Noto Sans Tamil",
+            "Noto Sans Telugu",
+            "Noto Sans Kannada",
+            "Noto Sans Malayalam",
+            "Noto Sans Gujarati",
+            "Noto Sans Gurmukhi",
+            "Latha",
+            "Gautami",
+            "Tunga",
+            "Kartika",
+            "Shruti",
+            "Raavi",
+        ],
+        // Cyrillic and Cyrillic Extended (Russian, Ukrainian, Belarusian,
+        // Serbian, Bulgarian, Kazakh, Kyrgyz, Mongolian).
+        0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => &[
+            "Arial",
+            "Segoe UI",
+            "Calibri",
+            "Tahoma",
+            "Liberation Sans",
+            "DejaVu Sans",
+            "Noto Sans",
+            "FreeSans",
+        ],
+        // Greek and Greek Extended.
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => &[
+            "Arial",
+            "Segoe UI",
+            "Calibri",
+            "Tahoma",
+            "Liberation Sans",
+            "DejaVu Sans",
+            "Noto Sans",
+        ],
+        // Armenian and Georgian.
+        0x0530..=0x058F | 0x10A0..=0x10FF | 0x1C90..=0x1CBF | 0x2D00..=0x2D2F => &[
+            "Sylfaen",
+            "Segoe UI",
+            "DejaVu Sans",
+            "Noto Sans Armenian",
+            "Noto Sans Georgian",
+            "Arial",
+        ],
+        // Latin Extended (Central European, Turkish, Vietnamese, Baltic).
+        0x0100..=0x024F | 0x1E00..=0x1EFF => &[
+            "Arial",
+            "Segoe UI",
+            "Calibri",
+            "Tahoma",
+            "Liberation Sans",
+            "DejaVu Sans",
+            "Noto Sans",
+        ],
         _ => &[
             "DejaVu Sans",
             "Noto Sans",
@@ -1313,6 +1748,15 @@ fn script_fonts(c: char) -> &'static [&'static str] {
         ],
     }
 }
+
+/// How many texts' outlines [`FontSystem::cached`] keeps: enough for a
+/// map or a schematic with tens of thousands of labels (#4192).
+const OUTLINES_KEPT: usize = 60_000;
+
+/// How many outline points (path elements) [`FontSystem::cached`] keeps in
+/// all, about 170 MB: the texts of a drawing of short labels all fit,
+/// while one of long texts keeps as many as this holds.
+const OUTLINE_POINTS_KEPT: usize = 3_000_000;
 
 /// How many texts' shaped glyphs [`FontSystem::shaped`] keeps.
 const SHAPED_KEPT: usize = 64;
@@ -1346,6 +1790,10 @@ struct Glyph {
     advance: f64,
     x_offset: f64,
     y_offset: f64,
+    /// How far the character is moved sideways from its place (its
+    /// horizontal offset, mm), already in `path`: text fitted to a path
+    /// moves it along the path instead (#3252).
+    shift_x: f64,
     /// The character this glyph (cluster) starts; used for spaces and tabs.
     ch: char,
     /// Index of that character in the concatenated span text.
@@ -1369,6 +1817,14 @@ struct Glyph {
     /// The font glyph behind the outline, for writers that keep text as
     /// text; `None` for markers without an outline.
     src: Option<Arc<GlyphSource>>,
+    /// The paragraph's character spacing in `advance` (mm): the room it
+    /// puts before the next letter, left out at the end of a line when
+    /// the line is centred or set right (#2586).
+    spacing: f64,
+    /// On a cluster's first glyph, the rank of stretching the join after
+    /// the cluster with a kashida (1 the best place, see
+    /// [`kashida::rank`]); 0 when its letter does not join the next.
+    kashida: u8,
 }
 
 /// Where a shaped glyph's outline comes from.
@@ -1423,6 +1879,9 @@ struct Line {
     /// Where the paragraph's drop cap and bullet go, on its first line.
     cap_x: Option<f64>,
     bullet_x: Option<f64>,
+    /// The spaces that ended the line, left out of its width and its
+    /// alignment; the caret still steps over them (#4014).
+    trailing: Vec<Glyph>,
 }
 
 pub struct TextLayout {
@@ -1458,9 +1917,77 @@ pub struct TextLayout {
     /// up (`baselines` and `lines` grow from 0) and the columns run right
     /// from the frame's left edge, the letters keeping their orientation.
     pub columns_left_to_right: bool,
+    /// Text on a path: how the straight line of `lines` is laid along the
+    /// path, so carets, selections and clicks follow the letters (#2423).
+    pub on_path: Option<PathPlacement>,
+}
+
+/// How the one line of a text on a path is laid along its baseline: a
+/// point of the straight line (x along it, y up from its baseline) goes
+/// where [`place_on_path`] puts the letters standing there.
+#[derive(Debug, Clone)]
+pub struct PathPlacement {
+    baseline: tracedraw_core::document::Baseline,
+    /// Arc length where the line's left end lands.
+    start: f64,
+    /// The line's left end, x, and its baseline, y, in the straight layout.
+    line_x0: f64,
+    line_y: f64,
+    /// The line's length along the path.
+    width: f64,
+    lift: f64,
+    flip: bool,
+    orientation: PathTextOrientation,
+    /// The middle of the path's box, which radial letters line up with.
+    centre: Point,
+}
+
+impl PathPlacement {
+    /// The point of the straight layout `p` as placed along the path.
+    pub fn place(&self, p: Point) -> Option<Point> {
+        let (at, dir) = self.baseline.at(self.start + p.x - self.line_x0)?;
+        let flip = if self.flip { -1.0 } else { 1.0 };
+        let local = Point::new(0.0, flip * (p.y - self.line_y + self.lift));
+        Some(
+            Affine::translate(at.to_vec2())
+                * path_letter_frame(self.orientation, dir, at, self.centre)
+                * local,
+        )
+    }
+
+    /// The point of the straight layout placed nearest the point `p`
+    /// beside the path: along it for x, away from it for y.
+    pub fn unplace(&self, p: Point) -> Option<Point> {
+        let (s, d) = self.baseline.nearest(p)?;
+        let d = if self.flip { -d } else { d };
+        // Round a closed path the letters go on past its end from its
+        // start: a point there is that far along the line, not a whole
+        // round back (#2714: the letters past the path's start could not
+        // be clicked or selected). Measured from the line's middle, a
+        // point is placed on the nearer side of the gap.
+        let mut along = s - self.start;
+        let total = self.baseline.length();
+        if self.baseline.is_closed() && total > 0.0 {
+            let middle = self.width / 2.0;
+            along = (along - middle + total / 2.0).rem_euclid(total) - total / 2.0 + middle;
+        }
+        Some(Point::new(
+            self.line_x0 + along,
+            self.line_y + d - self.lift,
+        ))
+    }
 }
 
 impl TextLayout {
+    /// A point of the space of `lines` and `baselines` where it is drawn:
+    /// along the path for text on a path, else where it is.
+    pub fn placed(&self, p: Point) -> Point {
+        self.on_path
+            .as_ref()
+            .and_then(|pp| pp.place(p))
+            .unwrap_or(p)
+    }
+
     /// From the space of `lines` and `baselines` to the space of `path`:
     /// the identity, or the quarter turn of vertical text.
     pub fn line_frame(&self) -> Affine {
@@ -1495,6 +2022,11 @@ pub struct LineBox {
     /// The right x of each character's own glyph, `end_char - start_char`
     /// entries: with `starts`, the stretch a selection highlights.
     pub ends: Vec<f64>,
+    /// The paragraph's drop cap, on its first line: the right x of the
+    /// letter, the y of its baseline, lines below, and how many
+    /// characters it holds (a letter and its marks). They are the line's
+    /// first characters, clicked anywhere on the letter (#2576).
+    pub cap: Option<(f64, f64, usize)>,
 }
 
 impl LineBox {
@@ -1540,6 +2072,18 @@ impl TextLayout {
                 0.0
             }
         };
+        // On a drop cap, below its first line too: its character.
+        let on_cap = self.lines.iter().find_map(|l| {
+            let (right, base, chars) = l.cap?;
+            let left = l.starts.first().copied().unwrap_or(right);
+            (p.x >= left && p.x <= right && p.y <= l.baseline + l.ascent && p.y >= base)
+                .then_some((l, left, right, chars))
+        });
+        if let Some((l, left, right, chars)) = on_cap {
+            // The caret goes before or after it, by the nearer half.
+            let after = p.x > (left + right) / 2.0;
+            return Some(l.start_char + if after { chars } else { 0 });
+        }
         let in_band = self
             .lines
             .iter()
@@ -1588,6 +2132,20 @@ pub fn system_font_roots() -> Vec<std::path::PathBuf> {
     ROOTS.get_or_init(read_system_font_roots).clone()
 }
 
+/// The folders of `found` that are not the system's font folders (or
+/// inside them), except those added to the font libraries (`library`):
+/// the filter's Folders offer the Font Manager's folders, Installed fonts
+/// already standing for the system's (#867).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn without_system_folders(
+    mut found: Vec<std::path::PathBuf>,
+    library: &[std::path::PathBuf],
+    system: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    found.retain(|p| library.contains(p) || !system.iter().any(|s| p.starts_with(s)));
+    found
+}
+
 /// [`system_font_roots`] read from the system now.
 fn read_system_font_roots() -> Vec<std::path::PathBuf> {
     let mut out: Vec<std::path::PathBuf> = Vec::new();
@@ -1611,6 +2169,9 @@ fn read_system_font_roots() -> Vec<std::path::PathBuf> {
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     out.extend(fontconfig_font_roots(&|name| std::env::var(name).ok()));
+    // Adobe Fonts activated in Creative Cloud count as installed (#2741).
+    #[cfg(any(windows, target_os = "macos"))]
+    out.extend(adobe_font_dirs(&|name| std::env::var(name).ok()));
     let mut seen = std::collections::HashSet::new();
     out.retain(|dir| seen.insert(dir.clone()));
     out
@@ -1724,6 +2285,88 @@ fn fontconfig_font_roots(var: &dyn Fn(&str) -> Option<String>) -> Vec<std::path:
     out
 }
 
+/// The folders Creative Cloud keeps the Adobe Fonts it activates in
+/// (#2741): `Adobe\CoreSync\plugins\livetype` under the roaming
+/// `APPDATA` on Windows, under `~/Library/Application Support` on macOS,
+/// in its hidden `.r` folder (`r` in older versions). Windows' font
+/// registry does not list them and their files have no extension, so
+/// neither the font database nor the installed fonts' list finds them.
+/// `var` reads an environment variable.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn adobe_font_dirs(var: &dyn Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
+    let mut bases = Vec::new();
+    if let Some(app_data) = var("APPDATA") {
+        bases.push(std::path::PathBuf::from(app_data));
+    }
+    if let Some(home) = var("HOME") {
+        bases.push(
+            std::path::PathBuf::from(home)
+                .join("Library")
+                .join("Application Support"),
+        );
+    }
+    let mut out = Vec::new();
+    for base in bases {
+        let livetype = base
+            .join("Adobe")
+            .join("CoreSync")
+            .join("plugins")
+            .join("livetype");
+        for name in [".r", "r"] {
+            out.push(livetype.join(name));
+        }
+    }
+    out
+}
+
+/// Whether `head`, a file's first bytes, starts a font: OpenType with
+/// outlines or curves, TrueType or a collection.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn starts_a_font(head: &[u8]) -> bool {
+    matches!(
+        head.get(..4),
+        Some(b"OTTO") | Some(b"true") | Some(b"ttcf") | Some([0, 1, 0, 0])
+    )
+}
+
+/// Add the font files right in `dirs` whatever their names, as Adobe's
+/// have no extension (#2741), when no loaded face comes from them yet.
+/// Files that do not start as a font (its lists and settings) are left.
+/// Gives the number of faces added.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn load_font_files_in(db: &mut fontdb::Database, dirs: &[std::path::PathBuf]) -> usize {
+    use std::io::Read;
+    let loaded: std::collections::HashSet<std::path::PathBuf> = db
+        .faces()
+        .filter_map(|f| match &f.source {
+            fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) => Some(p.clone()),
+            fontdb::Source::Binary(_) => None,
+        })
+        .collect();
+    let mut added = 0;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|k| k.is_file()) || loaded.contains(&path) {
+                continue;
+            }
+            let mut head = [0u8; 4];
+            let is_font = std::fs::File::open(&path)
+                .and_then(|mut f| f.read_exact(&mut head))
+                .is_ok()
+                && starts_a_font(&head);
+            if is_font {
+                added += load_source(db, fontdb::Source::File(path)).len();
+            }
+        }
+    }
+    added
+}
+
 /// The folder `file` counts as in: the deepest of `roots` it lies
 /// under, else the folder it is in (#867).
 fn folder_under(
@@ -1749,12 +2392,29 @@ impl FontSystem {
         for dir in ANDROID_FONT_DIRS {
             db.load_fonts_dir(dir);
         }
+        // Fonts the database leaves out as unnamed (#1238).
+        #[cfg(not(target_arch = "wasm32"))]
+        load_code_page_named_in(&mut db, &system_font_roots());
         #[cfg(windows)]
         installed::drop_unregistered(&mut db);
+        // Type 1 fonts (.pfb with its .pfm) in the system's font folders,
+        // as older Windows systems installed many (#193).
+        #[cfg(not(target_arch = "wasm32"))]
+        load_type1_in(&mut db, &system_font_roots());
+        // Adobe Fonts activated in Creative Cloud (#2741), after the
+        // registry's list, which does not name them.
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let added =
+                load_font_files_in(&mut db, &adobe_font_dirs(&|name| std::env::var(name).ok()));
+            if added > 0 {
+                log::info!("{added} Adobe font faces added");
+            }
+        }
         if let Ok(extra) = EXTRA_FONTS.lock() {
             for data in extra.iter() {
                 let source: Arc<dyn AsRef<[u8]> + Sync + Send> = data.clone();
-                db.load_font_source(fontdb::Source::Binary(source));
+                load_source(&mut db, fontdb::Source::Binary(source));
             }
         }
         Self::from_db(db)
@@ -1793,6 +2453,8 @@ impl FontSystem {
             document_families: RwLock::new(Vec::new()),
             carried: RwLock::new(Vec::new()),
             cache: Mutex::new(HashMap::new()),
+            cached_points: AtomicUsize::new(0),
+            laid: Mutex::new(std::collections::VecDeque::new()),
             shaped: Mutex::new(HashMap::new()),
             offered: RwLock::new(Vec::new()),
             requests: Mutex::new((Vec::new(), Vec::new())),
@@ -1890,6 +2552,10 @@ impl FontSystem {
     /// Fonts were added: drop what was laid out or chosen without them.
     fn fonts_changed(&self) {
         if let Ok(mut c) = self.cache.lock() {
+            c.clear();
+            self.cached_points.store(0, Ordering::Relaxed);
+        }
+        if let Ok(mut c) = self.laid.lock() {
             c.clear();
         }
         if let Ok(mut c) = self.shaped.lock() {
@@ -1993,6 +2659,23 @@ impl FontSystem {
         }
     }
 
+    /// The loaded family whose name is `family` with other spaces,
+    /// hyphens or case: "DejaVuSans" or "dejavu-sans" for DejaVu Sans.
+    fn family_spelt_otherwise(&self, family: &str) -> Option<String> {
+        fn key(s: &str) -> impl Iterator<Item = char> + '_ {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+        }
+        key(family).next()?;
+        self.families
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|f| f.as_str() != family && key(f).eq(key(family)))
+            .cloned()
+    }
+
     /// Whether a family of exactly this name (or legacy name) is loaded.
     fn has_exact_family(&self, family: &str) -> bool {
         self.families
@@ -2012,7 +2695,7 @@ impl FontSystem {
         let mut db = self.db.write().unwrap_or_else(|e| e.into_inner());
         for data in files {
             let source = fontdb::Source::Binary(Arc::new(data));
-            let ids = db.load_font_source(source);
+            let ids = load_source(&mut db, source);
             for id in ids {
                 if let Some(face) = db.face(id) {
                     added.extend(face.families.iter().map(|(n, _)| n.clone()));
@@ -2279,6 +2962,24 @@ impl FontSystem {
         .flatten()
     }
 
+    /// Calls `f` with the family name, weight, file data and face index
+    /// of every upright face loaded (installed or brought by documents),
+    /// for the trace's comparison of small print with fonts.
+    pub fn each_upright_face(&self, mut f: impl FnMut(&str, u16, &[u8], u32)) {
+        let db = self.db();
+        let faces: Vec<(fontdb::ID, String, u16)> = db
+            .faces()
+            .filter(|face| face.style == fontdb::Style::Normal)
+            .filter_map(|face| {
+                let name = face.families.first()?.0.clone();
+                Some((face.id, name, face.weight.0))
+            })
+            .collect();
+        for (id, name, weight) in faces {
+            db.with_face_data(id, |d, i| f(&name, weight, d, i));
+        }
+    }
+
     /// Raw file data and face index of the first installed family in
     /// `candidates`, for registering UI fallback fonts (scripts the bundled
     /// UI font lacks: CJK, Arabic, Devanagari, Bengali...).
@@ -2514,10 +3215,18 @@ impl FontSystem {
         let mut embedding: Option<catalog::Embedding> = None;
         let mut feature_tags: Vec<[u8; 4]> = Vec::new();
         let mut folders: Vec<std::path::PathBuf> = Vec::new();
+        let mut face_keys: Vec<String> = Vec::new();
+        let mut system = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let system_roots = system_font_roots();
+        let mut english: Option<String> = None;
         for id in ids {
             let Some(info) = db.face(id) else {
                 continue;
             };
+            if english.is_none() {
+                english = english_name(family, &info.families);
+            }
             let read = db.with_face_data(id, |data, index| {
                 let f = ttf_parser::Face::parse(data, index).ok()?;
                 let tables = f.tables();
@@ -2558,6 +3267,7 @@ impl FontSystem {
                 if let Some(dir) = folder_under(p, roots) {
                     folders.push(dir);
                 }
+                system |= system_roots.iter().any(|r| p.starts_with(r));
             }
             if class == traits::FontClass::Unknown {
                 class = face_traits.class;
@@ -2580,6 +3290,11 @@ impl FontSystem {
                     (true, true) => "Bold Italic",
                 }
                 .to_string()
+            });
+            face_keys.push(if info.post_script_name.is_empty() {
+                format!("{family}|{name}")
+            } else {
+                info.post_script_name.clone()
             });
             if !faces.iter().any(|f| f.name == name) {
                 faces.push(FaceStyle {
@@ -2616,13 +3331,20 @@ impl FontSystem {
                 folders.dedup();
                 folders
             },
+            face_keys: {
+                face_keys.sort();
+                face_keys.dedup();
+                face_keys
+            },
+            system,
+            english,
         })
     }
 
     /// The folders the installed font files are in, sorted, each once
     /// (a font list's filter offers them, #867): the font libraries'
-    /// folders and the system's, not every subfolder (see
-    /// [`FontSystem::folder_of`]).
+    /// folders, not every subfolder (see [`FontSystem::folder_of`]), and
+    /// not the system's, which Installed fonts already shows.
     pub fn font_folders(&self) -> Vec<std::path::PathBuf> {
         #[cfg(not(target_arch = "wasm32"))]
         let roots = self.folder_roots();
@@ -2639,6 +3361,11 @@ impl FontSystem {
             .collect();
         out.sort();
         out.dedup();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let library = self.roots.read().map(|r| r.clone()).unwrap_or_default();
+            out = without_system_folders(out, &library, &system_font_roots());
+        }
         out
     }
 
@@ -2774,6 +3501,82 @@ impl FontSystem {
         self.face_and_weight(family, bold, italic).map(|(id, _)| id)
     }
 
+    /// Resolve a metafile `ETO_GLYPH_INDEX` run against the installed face
+    /// of `req.family`: back to Unicode text when every glyph has a Unicode
+    /// `cmap` entry, else to exact vector outlines placed with
+    /// `req.advances_mm`.
+    pub fn resolve_glyph_indices(
+        &self,
+        req: &tracedraw_core::document::text_outline::GlyphRunRequest<'_>,
+    ) -> Option<tracedraw_core::document::text_outline::ResolvedGlyphRun> {
+        use tracedraw_core::document::text_outline::ResolvedGlyphRun;
+        if req.gids.is_empty() {
+            return None;
+        }
+        self.ask_for(req.family);
+        let db = self.db();
+        let (id, _) = self.own_face(&db, req.family, req.bold, req.italic)?;
+        db.with_face_data(id, |data, index| {
+            let face = ttf_parser::Face::parse(data, index).ok()?;
+            let mut chars: HashMap<u16, char> = HashMap::new();
+            if let Some(cmap) = face.tables().cmap {
+                for st in cmap.subtables {
+                    if !st.is_unicode() {
+                        continue;
+                    }
+                    st.codepoints(|cp| {
+                        if let (Some(c), Some(g)) = (
+                            char::from_u32(cp).filter(|c| !c.is_control()),
+                            st.glyph_index(cp).filter(|g| g.0 != 0),
+                        ) {
+                            chars.entry(g.0).or_insert(c);
+                        }
+                    });
+                }
+            }
+            if req.gids.iter().all(|g| chars.contains_key(g)) {
+                let s: String = req
+                    .gids
+                    .iter()
+                    .filter_map(|g| chars.get(g).copied())
+                    .collect();
+                if !s.is_empty() {
+                    return Some(ResolvedGlyphRun::Text(s));
+                }
+            }
+            let upm = f64::from(face.units_per_em().max(1));
+            let scale = req.em_mm / upm;
+            if !scale.is_finite() || scale <= 0.0 {
+                return None;
+            }
+            let mut sink = OutlineSink {
+                path: BezPath::new(),
+                scale,
+                x: 0.0,
+                y: 0.0,
+            };
+            let mut pen_x = 0.0;
+            for (i, &gid) in req.gids.iter().enumerate() {
+                sink.x = pen_x;
+                let _ = face.outline_glyph(ttf_parser::GlyphId(gid), &mut sink);
+                let adv = req
+                    .advances_mm
+                    .get(i)
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or_else(|| {
+                        f64::from(
+                            face.glyph_hor_advance(ttf_parser::GlyphId(gid))
+                                .unwrap_or(0),
+                        ) * scale
+                    });
+                pen_x += adv;
+            }
+            (!sink.path.elements().is_empty()).then_some(ResolvedGlyphRun::Path(sink.path))
+        })
+        .flatten()
+    }
+
     /// [`FontSystem::face_for`] with the weight the text is to be drawn
     /// at: 400 or 700 when a face lists `family` itself ("Archivo Black"
     /// is a regular face of its own family), else the weight the name ends
@@ -2856,6 +3659,19 @@ impl FontSystem {
                 id
             };
             return Some((id, plain));
+        }
+        // The family under its name spelt without its spaces, as a PDF
+        // names it ("DejaVuSans" for DejaVu Sans, #2323).
+        if let Some(name) = self.family_spelt_otherwise(family) {
+            let q = fontdb::Query {
+                families: &[fontdb::Family::Name(&name)],
+                weight,
+                stretch: fontdb::Stretch::Normal,
+                style,
+            };
+            if let Some(id) = db.query(&q) {
+                return Some((id, plain));
+            }
         }
         let target = target_weight(family, bold);
         let weight = fontdb::Weight(target);
@@ -2978,7 +3794,7 @@ impl FontSystem {
             req.spans
                 .iter()
                 .map(|s| format!(
-                    "{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
+                    "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
                     s.layout_only,
                     s.font_family,
                     s.size_pt,
@@ -2987,6 +3803,7 @@ impl FontSystem {
                     s.tracking_pct,
                     s.baseline_shift_pt,
                     s.offset_x_pct,
+                    s.width_pct,
                     s.angle_deg,
                     s.underline,
                     s.strikethrough,
@@ -3012,13 +3829,32 @@ impl FontSystem {
                 return hit.clone();
             }
         }
-        let p = Arc::new(self.layout(req).path);
+        let p = Arc::new(self.layout_shared(req).path.clone());
         let b = (!p.elements().is_empty()).then(|| p.bounding_box());
         if let Ok(mut c) = self.cache.lock() {
-            if c.len() > 2000 {
-                c.clear();
+            // Evict down to the limit one entry at a time: clearing the
+            // whole cache made every text re-shape after any overflow,
+            // which on a drawing with many texts cost a full re-shape per
+            // keystroke. The limit counts outline points as well as
+            // texts: 2000 texts left drawings with thousands of labels
+            // shaping again every frame (#4192), and the points keep a
+            // drawing of long texts from holding all of its outlines.
+            let size = p.elements().len().max(1);
+            while c.len() >= OUTLINES_KEPT
+                || (!c.is_empty()
+                    && self.cached_points.load(Ordering::Relaxed) + size > OUTLINE_POINTS_KEPT)
+            {
+                let Some(k) = c.keys().next().cloned() else { break };
+                if let Some((gone, _)) = c.remove(&k) {
+                    self.cached_points
+                        .fetch_sub(gone.elements().len().max(1), Ordering::Relaxed);
+                }
             }
-            c.insert(key, (p.clone(), b));
+            self.cached_points.fetch_add(size, Ordering::Relaxed);
+            if let Some((was, _)) = c.insert(key, (p.clone(), b)) {
+                self.cached_points
+                    .fetch_sub(was.elements().len().max(1), Ordering::Relaxed);
+            }
         }
         (p, b)
     }
@@ -3151,7 +3987,7 @@ impl FontSystem {
         // The runs of each direction, in text order, each with its level
         // (#628); text with no right-to-left letter is one run whose
         // direction harfbuzz takes from its script.
-        let runs = bidi_runs(text);
+        let runs = bidi_runs(text, para.direction.is_right_to_left());
         let runs: Vec<(Range<usize>, Option<u8>)> = match runs {
             Some(r) => r.into_iter().map(|(r, l)| (r, Some(l))).collect(),
             None => vec![(0..text.len(), None)],
@@ -3299,7 +4135,8 @@ impl FontSystem {
             db.with_face_data(id, |d, i| {
                 ttf_parser::Face::parse(d, i)
                     .ok()
-                    .and_then(|f| f.glyph_index(c))
+                    .filter(has_outlines)
+                    .and_then(|f| f.glyph_index(c).filter(|g| !picture_only(&f, *g)))
                     .is_some()
             })
             .unwrap_or(false)
@@ -3321,6 +4158,9 @@ impl FontSystem {
                     return Some(id);
                 }
             }
+        }
+        if !searched_in_every_face(c) {
+            return None;
         }
         let db = self.db();
         let mut any = None;
@@ -3399,6 +4239,14 @@ impl FontSystem {
         let synth_bold = target >= 600 && weight < 600 && !own_weight;
         let synth_italic = span.italic && !slanted && !own_slant;
         let tracking = span.tracking_pct / 100.0 * full_size_pt * PT_MM;
+        // Character width (#2190): each glyph and its advance narrowed or
+        // widened about its origin; the tracking stays with the size.
+        let width = if span.width_pct.is_finite() {
+            (span.width_pct / 100.0).clamp(0.01, 100.0)
+        } else {
+            1.0
+        };
+        let widen = (width != 1.0).then(|| Affine::scale_non_uniform(width, 1.0));
         let mut baseline = span.baseline_shift_pt * PT_MM;
         if synthetic {
             baseline += span.position.synthetic_shift() * full_size_pt * PT_MM;
@@ -3536,7 +4384,9 @@ impl FontSystem {
         let mut starts: Vec<usize> = infos.iter().map(|i| i.cluster as usize).collect();
         starts.sort_unstable();
         starts.dedup();
-        let mut claimed: Vec<usize> = Vec::new();
+        // (Looked up by halves and in a set: a search from the start for
+        // each glyph made a long text take seconds to lay out.)
+        let mut claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let size_mm = size_pt * PT_MM;
         let hyphen_glyph = {
             let gid = face.glyph_index('-');
@@ -3549,8 +4399,8 @@ impl FontSystem {
                 };
                 face.outline_glyph(g, &mut sink);
                 Arc::new(HyphenGlyph {
-                    path: sink.path,
-                    advance: face.glyph_hor_advance(g).unwrap_or(0) as f64 * scale,
+                    path: widen.map_or_else(|| sink.path.clone(), |w| w * sink.path.clone()),
+                    advance: face.glyph_hor_advance(g).unwrap_or(0) as f64 * scale * width,
                 })
             })
         };
@@ -3584,7 +4434,12 @@ impl FontSystem {
                 let g2 = Affine::translate((off, 0.0)) * gp.clone();
                 gp.extend(g2.elements().iter().copied());
             }
-            let cluster = chars.iter().position(|(i, _)| *i == info.cluster as usize);
+            if let Some(w) = widen {
+                gp = w * gp;
+            }
+            let cluster = chars
+                .binary_search_by_key(&(info.cluster as usize), |(i, _)| *i)
+                .ok();
             let ch = cluster
                 .and_then(|k| chars.get(k))
                 .map(|(_, c)| *c)
@@ -3593,6 +4448,7 @@ impl FontSystem {
                 Some(g) => face.glyph_hor_advance(g).unwrap_or(0) as f64 * scale,
                 None => pos.x_advance as f64 * scale,
             };
+            adv *= width;
             if ch == ' ' {
                 adv *= word_scale;
             }
@@ -3615,9 +4471,8 @@ impl FontSystem {
             }
             let start = info.cluster as usize;
             let cluster_end = starts
-                .iter()
+                .get(starts.partition_point(|c| *c <= start))
                 .copied()
-                .find(|c| *c > start)
                 .unwrap_or(text.len());
             let further = claimed.contains(&start);
             let joins = further
@@ -3630,16 +4485,28 @@ impl FontSystem {
                                 .and_then(|t| t.chars().next())
                                 .is_some_and(|c| continues_syllable(p, c))
                         });
+            // The join after the cluster, on its first glyph (#3827).
+            let kashida = if further || !rtl {
+                0
+            } else {
+                kashida::rank_after_cluster(text, start, cluster_end).unwrap_or(0)
+            };
             let cluster_text = if further {
                 String::new()
             } else {
-                claimed.push(start);
+                claimed.insert(start);
                 text.get(start..cluster_end).unwrap_or("").to_string()
             };
-            let mut local = Affine::translate((ring_shift, baseline)) * Affine::scale(size_mm);
+            // As the outline above: slanted, widened, then moved into the
+            // ring's room.
+            let mut local = Affine::translate((0.0, baseline)) * Affine::scale(size_mm);
             if synth_italic {
                 local = Affine::new([1.0, 0.0, 0.2, 1.0, 0.0, 0.0]) * local;
             }
+            if let Some(w) = widen {
+                local = w * local;
+            }
+            local = Affine::translate((ring_shift, 0.0)) * local;
             if let Some(a) = place {
                 local = a * local;
             }
@@ -3651,11 +4518,23 @@ impl FontSystem {
                 // A ring drawn round the glyph goes with it as curves.
                 exact: !synth_bold && !(ring && !ch.is_whitespace()),
             });
+            // Character spacing goes between letters: a space takes the
+            // word spacing alone, and the letter before it gives back its
+            // character spacing (#2586).
+            let word_break = ch == ' ' || ch == '\u{3000}';
+            let spacing = if word_break { 0.0 } else { char_spacing };
+            if word_break && !rtl {
+                if let Some(prev) = out.last_mut().filter(|g| g.spacing != 0.0 && !g.rtl) {
+                    prev.advance -= prev.spacing;
+                    prev.spacing = 0.0;
+                }
+            }
             out.push(Glyph {
                 path: Arc::new(gp),
-                advance: adv + tracking + char_spacing,
-                x_offset: pos.x_offset as f64 * scale,
+                advance: adv + tracking + spacing,
+                x_offset: pos.x_offset as f64 * scale * width,
                 y_offset: pos.y_offset as f64 * scale,
+                shift_x,
                 ch,
                 char_idx: char_base + cluster.unwrap_or(0),
                 char_end: char_base + chars.partition_point(|(i, _)| *i < cluster_end),
@@ -3664,7 +4543,9 @@ impl FontSystem {
                 span: span_idx,
                 joins,
                 hyphen_after: hyphen_glyph.clone(),
+                spacing,
                 src: Some(src),
+                kashida,
             });
         }
         // Right to left the glyphs come as they are seen: back to text
@@ -3680,6 +4561,40 @@ impl FontSystem {
     /// Full layout of a text object.
     pub fn layout(&self, req: &TextRequest) -> TextLayout {
         self.layout_with(req, false, false)
+    }
+
+    /// [`FontSystem::layout`], shared: the same text asked for again
+    /// (by the caret, the marks of non-printing characters, the outline
+    /// drawn, in the same frame or the frames after) gets the layout
+    /// already made instead of breaking its lines anew (#4172). Any
+    /// change to the text, its formatting, its frame or path, the
+    /// default tab step or the fonts makes a new one.
+    pub fn layout_shared(&self, req: &TextRequest) -> Arc<TextLayout> {
+        /// Texts kept: those edited and drawn around the same time.
+        const KEPT: usize = 16;
+        let key = Self::cache_key(req);
+        if let Ok(c) = self.laid.lock() {
+            if let Some((_, hit)) = c.iter().rev().find(|(k, _)| *k == key) {
+                return hit.clone();
+            }
+        }
+        let laid = Arc::new(self.layout(req));
+        if let Ok(mut c) = self.laid.lock() {
+            if !c.iter().any(|(k, _)| *k == key) {
+                c.push_back((key, laid.clone()));
+            }
+            while c.len() > KEPT {
+                c.pop_front();
+            }
+        }
+        laid
+    }
+
+    /// True when [`FontSystem::layout_shared`] keeps `req` laid out.
+    #[cfg(test)]
+    fn is_laid(&self, req: &TextRequest) -> bool {
+        let key = Self::cache_key(req);
+        self.laid.lock().is_ok_and(|c| c.iter().any(|(k, _)| *k == key))
     }
 
     /// The glyphs of a text object as its fonts draw them, placed as
@@ -3708,6 +4623,17 @@ impl FontSystem {
     }
 
     fn layout_with(&self, req: &TextRequest, collect: bool, fitted_only: bool) -> TextLayout {
+        if req.para.type_block && req.frame.is_some() && req.on_path.is_none() {
+            if let Some((spans, para)) = self.type_block(req) {
+                let block = TextRequest {
+                    spans: &spans,
+                    para: &para,
+                    align: TextAlign::ForceJustify,
+                    ..*req
+                };
+                return self.layout_scaled(&block, 1.0, collect, fitted_only);
+            }
+        }
         if req.para.fit_to_frame && req.frame.is_some() {
             // Scale the font size so the text fills the frame height.
             let (mut lo, mut hi) = (0.1, 20.0);
@@ -3725,6 +4651,295 @@ impl FontSystem {
             return self.layout_scaled(req, best, collect, fitted_only);
         }
         self.layout_scaled(req, 1.0, collect, fitted_only)
+    }
+
+    /// A type block of `req` (see `ParagraphStyle::type_block`): its
+    /// spans with each line's sizes scaled to fill the frame's width and
+    /// the space before each line turned into a line break (one
+    /// character for another, so the characters keep their places), and
+    /// the paragraph settings that lay it out line by line. The breaks
+    /// come from a target width: each paragraph is broken into lines of
+    /// about that natural width, every line scaled to the frame's width,
+    /// and of the targets tried the one whose lines fill the frame's
+    /// height most nearly without passing it wins (the most nearly, if
+    /// every one passes it). `None` with no words.
+    fn type_block(&self, req: &TextRequest) -> Option<(Vec<TextSpan>, ParagraphStyle)> {
+        let frame = req.frame?;
+        let para = req.para;
+        let width = (frame.width - para.left_indent - para.right_indent).max(1.0);
+        // The characters with the span each comes from.
+        let chars: Vec<(char, usize)> = req
+            .spans
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| s.text.chars().map(move |c| (c, i)))
+            .collect();
+        // Words: runs of characters between spaces and line breaks, by
+        // paragraph.
+        let mut paras: Vec<Vec<(usize, usize)>> = vec![Vec::new()];
+        let mut start = None;
+        for (k, (c, _)) in chars.iter().enumerate() {
+            let gap = c.is_whitespace();
+            if gap {
+                if let Some(s) = start.take() {
+                    if let Some(p) = paras.last_mut() {
+                        p.push((s, k));
+                    }
+                }
+                if *c == '\n' || *c == '\u{2029}' {
+                    paras.push(Vec::new());
+                }
+            } else if start.is_none() {
+                start = Some(k);
+            }
+        }
+        if let Some(s) = start {
+            if let Some(p) = paras.last_mut() {
+                p.push((s, chars.len()));
+            }
+        }
+        if paras.iter().all(|p| p.is_empty()) {
+            return None;
+        }
+        // The spans of characters `a..b`, sizes times `scale`.
+        let slice = |a: usize, b: usize, scale: f64| -> Vec<TextSpan> {
+            let mut out: Vec<TextSpan> = Vec::new();
+            for &(c, i) in &chars[a..b] {
+                match out.last_mut() {
+                    Some(last) if last_span_is(last, &req.spans[i], scale) => {
+                        last.text.push(c)
+                    }
+                    _ => {
+                        let mut s = req.spans[i].clone();
+                        s.size_pt *= scale;
+                        s.text = c.to_string();
+                        out.push(s);
+                    }
+                }
+            }
+            out
+        };
+        fn last_span_is(last: &TextSpan, src: &TextSpan, scale: f64) -> bool {
+            let mut a = src.clone();
+            a.size_pt *= scale;
+            a.text.clear();
+            let mut b = last.clone();
+            b.text.clear();
+            a == b
+        }
+        let plain = ParagraphStyle {
+            first_line_indent: 0.0,
+            left_indent: 0.0,
+            right_indent: 0.0,
+            space_before: 0.0,
+            space_after: 0.0,
+            space_before_pct: None,
+            space_after_pct: None,
+            bullets: false,
+            drop_cap_lines: 0,
+            columns: 1,
+            column_widths: Vec::new(),
+            column_gutters: Vec::new(),
+            fit_to_frame: false,
+            type_block: false,
+            hyphenate: false,
+            ..para.clone()
+        };
+        // Each word's natural width and the size of its letters (mm).
+        let measure = |a: usize, b: usize| -> f64 {
+            let spans = slice(a, b, 1.0);
+            let r = TextRequest {
+                spans: &spans,
+                frame: None,
+                align: TextAlign::Left,
+                para: &plain,
+                on_path: None,
+            };
+            self.layout_scaled(&r, 1.0, false, false).bounds.width().max(0.0)
+        };
+        let size_of = |a: usize, b: usize| -> f64 {
+            chars[a..b]
+                .iter()
+                .map(|(_, i)| req.spans[*i].size_pt * 25.4 / 72.0)
+                .fold(0.0, f64::max)
+        };
+        let words: Vec<Vec<(f64, f64)>> = paras
+            .iter()
+            .map(|p| p.iter().map(|&(a, b)| (measure(a, b), size_of(a, b))).collect())
+            .collect();
+        // Lines of about `target` natural width: (first word, last word)
+        // per paragraph.
+        let lines_for = |target: f64| -> Vec<Vec<(usize, usize)>> {
+            words
+                .iter()
+                .map(|ws| {
+                    let mut lines = Vec::new();
+                    let mut first = 0;
+                    let mut run = 0.0;
+                    for (k, (w, size)) in ws.iter().enumerate() {
+                        let space = if k > first { size * 0.25 } else { 0.0 };
+                        let with = run + space + w;
+                        // Break before this word when the line without it
+                        // is nearer the target than the line with it.
+                        if k > first && (with - target).abs() > (run - target).abs() {
+                            lines.push((first, k - 1));
+                            first = k;
+                            run = *w;
+                        } else {
+                            run = with;
+                        }
+                    }
+                    if !ws.is_empty() {
+                        lines.push((first, ws.len() - 1));
+                    }
+                    lines
+                })
+                .collect()
+        };
+        // Each line's natural width and letter size.
+        let line_of = |p: usize, (a, b): (usize, usize)| -> (f64, f64) {
+            let ws = &words[p][a..=b];
+            let w: f64 = ws.iter().map(|(w, _)| w).sum::<f64>()
+                + ws.iter().skip(1).map(|(_, s)| s * 0.25).sum::<f64>();
+            let size = ws.iter().map(|(_, s)| *s).fold(0.0, f64::max);
+            (w.max(1e-6), size.max(1e-6))
+        };
+        // How high the lines stand once each fills the width.
+        let lead = 1.3;
+        let height_of = |lines: &[Vec<(usize, usize)>]| -> f64 {
+            lines
+                .iter()
+                .enumerate()
+                .flat_map(|(p, ls)| ls.iter().map(move |l| (p, *l)))
+                .map(|(p, l)| {
+                    let (w, size) = line_of(p, l);
+                    size * lead * width / w
+                })
+                .sum()
+        };
+        let widest = words
+            .iter()
+            .flatten()
+            .map(|(w, _)| *w)
+            .fold(0.0, f64::max);
+        let longest = (0..words.len())
+            .map(|p| {
+                if words[p].is_empty() {
+                    0.0
+                } else {
+                    line_of(p, (0, words[p].len() - 1)).0
+                }
+            })
+            .fold(0.0, f64::max);
+        // The targets' line sets, best first: those whose lines fit the
+        // height before those that pass it, each the nearer the better.
+        // (fits, how far from the height, the lines)
+        type LineSet = (bool, f64, Vec<Vec<(usize, usize)>>);
+        let mut sets: Vec<LineSet> = Vec::new();
+        let tries = 48;
+        for t in 0..=tries {
+            let target = widest + (longest - widest).max(0.0) * t as f64 / tries as f64;
+            let lines = lines_for(target);
+            if sets.iter().any(|(_, _, l)| *l == lines) {
+                continue;
+            }
+            let h = height_of(&lines);
+            sets.push((h <= frame.height, (frame.height - h).abs(), lines));
+        }
+        sets.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.total_cmp(&y.1)));
+        let block_para = ParagraphStyle {
+            left_indent: para.left_indent,
+            right_indent: para.right_indent,
+            ..plain.clone()
+        };
+        // A line's own width as laid out (its words and the spaces
+        // between them), characters `a..b`.
+        let line_width = |a: usize, b: usize| -> f64 {
+            let spans = slice(a, b, 1.0);
+            let r = TextRequest {
+                spans: &spans,
+                frame: None,
+                align: TextAlign::Left,
+                para: &plain,
+                on_path: None,
+            };
+            let l = self.layout_scaled(&r, 1.0, false, false);
+            l.lines
+                .first()
+                .and_then(|x| Some(x.ends.last()? - x.starts.first()?))
+                .filter(|w| *w > 1e-6)
+                .unwrap_or_else(|| l.bounds.width().max(1e-6))
+        };
+        // The spans of a line set, every line `fill` of the width: each
+        // line's characters scaled, a line break for the space before
+        // each line but a paragraph's first.
+        let build = |lines: &[Vec<(usize, usize)>], fill: f64| -> Vec<TextSpan> {
+            let mut scale_at = vec![1.0f64; chars.len()];
+            let mut breaks = Vec::new();
+            for (p, ls) in lines.iter().enumerate() {
+                for (n, &(a, b)) in ls.iter().enumerate() {
+                    let (from, to) = (paras[p][a].0, paras[p][b].1);
+                    let s = fill * width / line_width(from, to);
+                    for v in &mut scale_at[from..to] {
+                        *v = s;
+                    }
+                    if n > 0 {
+                        // The gap before the line's first word.
+                        let gap_start = paras[p][a - 1].1;
+                        for v in &mut scale_at[gap_start..from] {
+                            *v = s;
+                        }
+                        breaks.push(gap_start);
+                    }
+                }
+            }
+            let mut out: Vec<TextSpan> = Vec::new();
+            for (k, &(c, i)) in chars.iter().enumerate() {
+                let c = if breaks.binary_search(&k).is_ok() { '\n' } else { c };
+                let s = scale_at[k];
+                match out.last_mut() {
+                    Some(last) if last_span_is(last, &req.spans[i], s) => last.text.push(c),
+                    _ => {
+                        let mut span = req.spans[i].clone();
+                        span.size_pt *= s;
+                        span.text = c.to_string();
+                        out.push(span);
+                    }
+                }
+            }
+            out
+        };
+        // The first set whose block fits the frame, laid out for real (a
+        // hair under the width, so rounding never wraps a line; forced
+        // justification takes up the rest). None fits: the best set made
+        // smaller as a whole until it does.
+        let fits = |spans: &[TextSpan]| -> bool {
+            let r = TextRequest {
+                spans,
+                frame: req.frame,
+                align: TextAlign::ForceJustify,
+                para: &block_para,
+                on_path: None,
+            };
+            !self.layout_scaled(&r, 1.0, false, true).overflow
+        };
+        for (_, _, lines) in sets.iter().take(8) {
+            let spans = build(lines, 0.99);
+            if fits(&spans) {
+                return Some((spans, block_para));
+            }
+        }
+        let lines = &sets.first()?.2;
+        let mut fill = 0.99;
+        let mut spans = build(lines, fill);
+        for _ in 0..12 {
+            if fits(&spans) {
+                break;
+            }
+            fill *= 0.92;
+            spans = build(lines, fill);
+        }
+        Some((spans, block_para))
     }
 
     /// The key of a text's shaped glyphs: what [`FontSystem::cache_key`]
@@ -3762,9 +4977,16 @@ impl FontSystem {
         if glyphs <= SHAPED_GLYPHS {
             if let Ok(mut c) = self.shaped.lock() {
                 // Few: what is kept is for the texts being worked on now.
-                let kept: usize = c.values().map(|s| s.glyphs()).sum();
-                if c.len() >= SHAPED_KEPT || kept + glyphs > SHAPED_GLYPHS {
-                    c.clear();
+                // Evict one entry at a time until the new one fits, instead
+                // of clearing everything: a full clear made every text
+                // re-shape on the next frame, a full re-shape per keystroke
+                // on drawings with many texts.
+                let mut kept: usize = c.values().map(|s| s.glyphs()).sum();
+                while c.len() >= SHAPED_KEPT || kept + glyphs > SHAPED_GLYPHS {
+                    let Some(k) = c.keys().next().cloned() else { break };
+                    if let Some(old) = c.remove(&k) {
+                        kept = kept.saturating_sub(old.glyphs());
+                    }
                 }
                 c.insert(key, shaped.clone());
             }
@@ -3817,9 +5039,12 @@ impl FontSystem {
                 }
                 first = false;
                 // Tabs are kept as glyph-less markers so the line breaker can
-                // expand them to the next tab stop.
-                let mut parts = piece.split('\t').enumerate().peekable();
-                while let Some((ti, part)) = parts.next() {
+                // expand them to the next tab stop, and so is a line break
+                // inside the paragraph (Shift+Enter, U+2028), where the
+                // breaker ends the line; shaped, it drew the font's empty
+                // box (d#2238).
+                let mut parts = split_markers(piece).into_iter().enumerate().peekable();
+                while let Some((ti, (marker, part))) = parts.next() {
                     if ti > 0 {
                         if let Some(p) = paragraphs.last_mut() {
                             p.push(Glyph {
@@ -3827,7 +5052,8 @@ impl FontSystem {
                                 advance: 0.0,
                                 x_offset: 0.0,
                                 y_offset: 0.0,
-                                ch: '\t',
+                                shift_x: 0.0,
+                                ch: marker,
                                 char_idx,
                                 char_end: char_idx + 1,
                                 rtl: false,
@@ -3836,6 +5062,8 @@ impl FontSystem {
                                 joins: false,
                                 hyphen_after: None,
                                 src: None,
+                                spacing: 0.0,
+                                kashida: 0,
                             })
                         }
                         char_idx += 1;
@@ -3856,7 +5084,10 @@ impl FontSystem {
                         for (sj, next) in spans.iter().enumerate().skip(si + 1) {
                             let mut n = 0;
                             if shapes_alike(span, next) {
-                                n = next.text.find(['\n', '\t']).unwrap_or(next.text.len());
+                                n = next
+                                    .text
+                                    .find(['\n', '\t', LINE_BREAK])
+                                    .unwrap_or(next.text.len());
                                 if let Some(c) =
                                     next.text.get(..n).and_then(|t| t.chars().next_back())
                                 {
@@ -3946,6 +5177,7 @@ impl FontSystem {
                 glyph_layout: GlyphLayout::default(),
                 vertical: false,
                 columns_left_to_right: false,
+                on_path: None,
             };
         }
         let para = req.para;
@@ -3984,8 +5216,15 @@ impl FontSystem {
         // line has (the column, less indents, drop caps and the objects the
         // text wraps around) and give every line its place.
         let columns = para.columns.max(1) as usize;
-        let col_width = frame
-            .map(|f| ((f.width - para.gutter * (columns as f64 - 1.0)) / columns as f64).max(1.0));
+        // Each column's left edge and width: equal ones, or widths of
+        // their own, in the order the text flows (#2192).
+        let col_boxes = frame.map(|f| para.column_boxes(f.width));
+        let col_w = |col: usize| -> f64 {
+            col_boxes
+                .as_ref()
+                .and_then(|b| b.get(col.min(columns - 1)))
+                .map_or(1.0, |b| b.1)
+        };
         let frame_h = frame.map(|f| f.height);
         let artistic = frame.is_none();
         // Vertical text does not wrap around objects.
@@ -4023,8 +5262,12 @@ impl FontSystem {
                 _ => (col, next),
             }
         };
-        let col_x_of =
-            |col: usize| col.min(columns - 1) as f64 * (col_width.unwrap_or(0.0) + para.gutter);
+        let col_x_of = |col: usize| -> f64 {
+            col_boxes
+                .as_ref()
+                .and_then(|b| b.get(col.min(columns - 1)))
+                .map_or(0.0, |b| b.0)
+        };
         let mut lines: Vec<Line> = Vec::new();
         let mut overflow = false;
         // The first line that does not fit the frame.
@@ -4033,52 +5276,104 @@ impl FontSystem {
         let mut col = 0usize;
         let mut y = 0.0f64; // top of the frame or baseline of artistic text
         let mut prev_para: Option<usize> = None;
+        // A drop cap taller than its paragraph (#1995): the right edge of
+        // its letter (from the column's left), the baseline of the last
+        // line it spans and its column. The next paragraphs' lines beside
+        // it are narrowed as its own are, and a paragraph with a drop cap
+        // of its own starts below it, so the letters do not overlap. Then
+        // how far its ink reaches below that baseline (a g, y or j hangs
+        // over the next line, #2575).
+        let mut cap_below: Option<(f64, f64, usize, f64)> = None;
         'paragraphs: for (pi, glyphs) in paragraphs.iter().enumerate() {
             let (_, ps) = style_of(pi);
+            // A paragraph running right to left (#2670): its indents
+            // change sides, the first line's going to the right edge.
+            let mirrored: ParagraphStyle;
+            let (ps, first_right) = if ps.direction.is_right_to_left() && !vertical {
+                let mut m = ps.clone();
+                m.left_indent = ps.right_indent;
+                m.right_indent = ps.left_indent;
+                m.first_line_indent = 0.0;
+                mirrored = m;
+                (&mirrored, ps.first_line_indent)
+            } else {
+                (ps, 0.0)
+            };
             let m_para = glyphs
                 .first()
                 .map(|g| metrics[g.span])
                 .unwrap_or_else(|| metrics[0]);
-            let bullet = if ps.bullets { ps.bullet_indent } else { 0.0 };
+            // The text starts past the bullet's distance from the frame
+            // and its indent; the lines after the first hang there too,
+            // or go back under the bullet (#1443).
+            let bullet = if ps.bullets {
+                ps.bullet.lead() + ps.bullet_indent
+            } else {
+                0.0
+            };
             let indent_first = ps.left_indent + ps.first_line_indent + bullet;
-            let indent_rest = ps.left_indent + bullet;
+            // Without hanging, the lines after the first go back under the
+            // bullet, set in by its list level (#3685).
+            let under = if ps.bullets {
+                ps.bullet.lead() - ps.bullet.offset.max(0.0)
+            } else {
+                0.0
+            };
+            let indent_rest = ps.left_indent + if ps.bullet.no_hanging { under } else { bullet };
             let para_start = para_starts.get(pi).copied().unwrap_or(0);
-            let Some(w) = col_width else {
-                // Artistic text: one line a paragraph.
-                let m = line_metrics(glyphs, metrics, m_para);
-                let advance = if pi == 0 {
-                    0.0
-                } else {
-                    ps.line_step(m.line_height, m.size)
-                };
-                y -= advance;
+            if col_boxes.is_none() {
+                // Artistic text: one line a paragraph, and one more for
+                // each line break inside it (Shift+Enter).
+                let pieces = split_at_line_breaks(glyphs);
+                let count = pieces.len();
+                for (k, piece) in pieces.into_iter().enumerate() {
+                    let m = line_metrics(&piece, metrics, m_para);
+                    let advance = if pi == 0 && k == 0 {
+                        0.0
+                    } else {
+                        ps.line_step(m.line_height, m.size)
+                    };
+                    y -= advance;
+                    let start_char = if k == 0 {
+                        para_start
+                    } else {
+                        piece.first().map_or(para_start, |g| g.char_idx)
+                    };
+                    lines.push(Line {
+                        glyphs: piece,
+                        hyphen: None,
+                        metrics: m,
+                        last_in_para: k + 1 == count,
+                        para: pi,
+                        start_char,
+                        y,
+                        x0: if k == 0 { indent_first } else { indent_rest },
+                        avail: f64::INFINITY,
+                        col_x: 0.0,
+                        cap_x: None,
+                        bullet_x: None,
+                        trailing: Vec::new(),
+                    });
+                }
                 prev_para = Some(pi);
-                lines.push(Line {
-                    glyphs: glyphs.clone(),
-                    hyphen: None,
-                    metrics: m,
-                    last_in_para: true,
-                    para: pi,
-                    start_char: para_start,
-                    y,
-                    x0: indent_first,
-                    avail: f64::INFINITY,
-                    col_x: 0.0,
-                    cap_x: None,
-                    bullet_x: None,
-                });
                 continue;
             };
             // A drop cap takes the first glyph out of the first line and
             // narrows the lines beside it.
-            let cap = glyphs.first().filter(|_| ps.drop_cap_lines > 1).map(|g| {
+            let cap = glyphs.first().filter(|_| ps.drop_cap_lines > 1).map(|_| {
                 let step = ps.line_step(m_para.line_height, m_para.size);
                 let n = ps.drop_cap_lines as f64;
-                let (scale, _) = drop_cap_placement(&g.path, n, step, 0.0, m_para.ascent);
+                let (outline, advance) = drop_cap_outline(glyphs);
+                let below = drop_cap_room_below(step, m_para.ascent, m_para.descent);
+                let (scale, base) =
+                    drop_cap_placement(&outline, n, step, 0.0, m_para.ascent, below);
+                // Below the last line's baseline.
+                let last = -(n - 1.0) * step;
                 DropCap {
-                    width: g.advance * scale + 1.0,
+                    width: drop_cap_extent(&outline, advance).1 * scale + 1.0,
+                    depth: (drop_cap_depth(&outline) * scale - (base - last)).max(0.0),
                     lines: ps.drop_cap_lines as usize,
-                    glyph_advance: g.advance,
+                    glyph_advance: advance,
                 }
             });
             let mut br = Breaker::new(
@@ -4090,6 +5385,15 @@ impl FontSystem {
                 pi,
                 para_start,
             );
+            if cap_below.is_some_and(|(_, _, c, _)| c != col) {
+                cap_below = None;
+            }
+            if let (Some(_), Some((_, last, _, depth))) = (cap, cap_below) {
+                // Its first line goes on the line after the cap above,
+                // below the ink hanging from it.
+                y = y.min(last - depth);
+                cap_below = None;
+            }
             let mut row = 0usize;
             // How far a line moves down from the one before it.
             let advance_of = |m: &Metrics, first: bool, prev: Option<usize>| -> f64 {
@@ -4098,9 +5402,11 @@ impl FontSystem {
                 };
                 let mut a = ps.line_step(m.line_height, m.size);
                 if first {
-                    a += ps.space_before;
+                    // In percent of the character height, the space
+                    // follows the line's font (#2613).
+                    a += ps.space_before_mm(m.line_height);
                     if pp != pi {
-                        a += style_of(pp).1.space_after;
+                        a += style_of(pp).1.space_after_mm(m.line_height);
                     }
                 }
                 a
@@ -4108,8 +5414,27 @@ impl FontSystem {
             loop {
                 let first = br.first;
                 let indent = if first { indent_first } else { indent_rest };
-                let cap_w = match cap {
-                    Some(c) if row < c.lines => c.width,
+                let right_indent = ps.right_indent + if first { first_right } else { 0.0 };
+                // Whether the next line still stands beside the cap whose
+                // last baseline is `last`: up to that line, and past it
+                // while the line's letters would reach the ink hanging
+                // below it.
+                let beside = |last: f64, depth: f64| {
+                    let m_est = br.peek().map(|g| metrics[g.span]).unwrap_or(m_para);
+                    let next = y - advance_of(&m_est, first, prev_para);
+                    next >= last - 1e-6 || (depth > 0.05 && next + m_est.ascent > last - depth)
+                };
+                let cap_w = match (cap, cap_below) {
+                    (Some(c), _) if row < c.lines => c.width,
+                    (Some(c), Some((_, last, _, depth))) if beside(last, depth) => c.width,
+                    (None, Some((right, last, c, depth))) if c == col => {
+                        if beside(last, depth) {
+                            (right - indent).max(0.0)
+                        } else {
+                            cap_below = None;
+                            0.0
+                        }
+                    }
                     _ => 0.0,
                 };
                 // The first line gives the letter it drops back.
@@ -4117,7 +5442,14 @@ impl FontSystem {
                     Some(c) if first => c.glyph_advance,
                     _ => 0.0,
                 };
-                let base = (w - indent - ps.right_indent).max(1.0);
+                // The width of the column the line goes in: the one it
+                // is expected to land in, for columns of their own widths.
+                let est_col = {
+                    let m_est = br.peek().map(|g| metrics[g.span]).unwrap_or(m_para);
+                    row_at(y, col, advance_of(&m_est, first, prev_para), &m_est).0
+                };
+                let w = col_w(est_col);
+                let base = (w - indent - right_indent).max(1.0);
                 let room = |seg: f64| (seg + back).max(1.0);
                 let mut row_lines: Vec<Line> = Vec::new();
                 let (row_col, row_y);
@@ -4134,7 +5466,7 @@ impl FontSystem {
                     row_col = c;
                     row_y = ny;
                     row_lines.push(Line {
-                        avail: w - indent - ps.right_indent - cap_w,
+                        avail: w - indent - right_indent - cap_w,
                         ..line
                     });
                 } else {
@@ -4152,7 +5484,7 @@ impl FontSystem {
                     let segs = loop {
                         let col_x = col_x_of(c);
                         let lo = col_x + indent;
-                        let hi = col_x + w - ps.right_indent;
+                        let hi = col_x + col_w(c) - right_indent;
                         if c >= columns || guard > 20_000 {
                             break vec![(lo + cap_w, hi.max(lo + cap_w + 1.0))];
                         }
@@ -4252,10 +5584,18 @@ impl FontSystem {
                             line.cap_x = Some(line.x0 - cap_w);
                         }
                         if ps.bullets {
-                            line.bullet_x = Some(line.x0 - cap_w - indent + ps.left_indent);
+                            line.bullet_x =
+                                Some(line.x0 - cap_w - indent + ps.left_indent + ps.bullet.lead());
                         }
                     }
                     lines.push(line);
+                }
+                if let (Some(c), 0, Some(l)) = (cap, row, lines.last()) {
+                    // The baseline of the cap's last line, in case the
+                    // paragraph ends before it.
+                    let step = ps.line_step(m_para.line_height, m_para.size);
+                    let last = l.y - (c.lines as f64 - 1.0) * step;
+                    cap_below = Some((indent + c.width, last, col, c.depth));
                 }
                 row += 1;
                 // The rest does not show: no need to break it into lines.
@@ -4273,6 +5613,11 @@ impl FontSystem {
         // room but are not drawn (a text drawn in parts, one per character
         // colour).
         let span_drawn = |span: usize| spans.get(span).is_none_or(|s| !s.layout_only);
+        // Each paragraph's bullet number (#1443).
+        let bullet_nums = tracedraw_core::bullet_numbers((0..paragraphs.len()).map(|pi| {
+            let (_, ps) = style_of(pi);
+            (ps.bullets, &ps.bullet)
+        }));
         let mut path = BezPath::new();
         let mut glyphs_out = GlyphLayout::default();
         let mut glyph_count = 0usize;
@@ -4328,11 +5673,13 @@ impl FontSystem {
                 p
             }
         };
+        // The kashida of each span's face (#3827), shaped when a line
+        // first stretches a join in it; `None` when the face has none.
+        let mut tatweels: HashMap<usize, Option<Glyph>> = HashMap::new();
         for (li, line) in lines.iter().enumerate() {
             let m = line.metrics;
             let (align, ps) = style_of(line.para);
             let align = *align;
-            let step = ps.line_step(m.line_height, m.size);
             let y = if mirror {
                 mirrored_baseline(line.y, m.ascent, m.descent)
             } else {
@@ -4350,9 +5697,25 @@ impl FontSystem {
             // baseline of the Nth line.
             let mut glyphs: &[Glyph] = &line.glyphs;
             let x0 = line.x0;
+            // The drop cap's character and where its letter stands: from,
+            // to, left and right x and its baseline.
+            let mut cap_box: Option<(usize, usize, f64, f64, f64)> = None;
             if let (Some(cap_x), Some(g), false) = (line.cap_x, glyphs.first(), artistic) {
                 let n = ps.drop_cap_lines as f64;
-                let (scale, baseline) = drop_cap_placement(&g.path, n, step, line.y, m.ascent);
+                // The letter and the marks of its cluster (an accent, the
+                // vowel sign of a syllable) drop together: a mark left in
+                // the line stood over the text beside the letter (#2575).
+                let count = drop_cap_glyphs(glyphs);
+                let (outline, advance) = drop_cap_outline(glyphs);
+                // Sized by its own paragraph's first letter, as the room
+                // beside it was: a larger word on the first line made the
+                // letter wider than its room (#2575).
+                let mp = metrics.get(g.span).copied().unwrap_or(m);
+                let cap_step = ps.line_step(mp.line_height, mp.size);
+                let below = drop_cap_room_below(cap_step, mp.ascent, mp.descent);
+                let (scale, baseline) =
+                    drop_cap_placement(&outline, n, cap_step, line.y, mp.ascent, below);
+                let (lead, extent) = drop_cap_extent(&outline, advance);
                 // Mirrored: the cap's band runs from the first line's top
                 // to its own descent, its baseline on the band's left.
                 let baseline = if mirror {
@@ -4360,26 +5723,83 @@ impl FontSystem {
                 } else {
                     baseline
                 };
-                let a = Affine::translate((cap_x, baseline)) * Affine::scale(scale);
-                let a = orient(a, g, m.ascent * scale);
-                if span_drawn(g.span) {
-                    place_glyph(collect, a, g, &mut line_glyphs);
-                    let gp = a * g.path.as_ref().clone();
-                    line_path.extend(gp.elements().iter().copied());
+                let to = glyphs
+                    .get(count)
+                    .filter(|n| n.char_idx > g.char_idx)
+                    .map_or_else(
+                        || {
+                            glyphs[..count]
+                                .iter()
+                                .map(|c| c.char_end)
+                                .max()
+                                .unwrap_or(g.char_end)
+                        },
+                        |n| n.char_idx,
+                    )
+                    .max(g.char_idx + 1);
+                cap_box = Some((g.char_idx, to, cap_x, cap_x + extent * scale, baseline));
+                let mut pen_x = 0.0;
+                for c in &glyphs[..count] {
+                    let a = Affine::translate((cap_x + lead * scale, baseline))
+                        * Affine::scale(scale)
+                        * Affine::translate((pen_x + c.x_offset, c.y_offset));
+                    let a = orient(a, c, m.ascent * scale);
+                    if span_drawn(c.span) {
+                        place_glyph(collect, a, c, &mut line_glyphs);
+                        let gp = a * c.path.as_ref().clone();
+                        line_path.extend(gp.elements().iter().copied());
+                    }
+                    pen_x += c.advance;
                 }
-                glyphs = &glyphs[1..];
-                glyph_count += 1;
+                glyphs = &glyphs[count..];
+                glyph_count += count;
             }
             // Bullet.
             if let (Some(bx), false) = (line.bullet_x, artistic) {
                 let first_span = glyphs.first().map(|g| g.span).unwrap_or(0);
-                if let Some(span) = spans.get(first_span).filter(|_| span_drawn(first_span)) {
-                    let b = self.shape_run(span, 0, &ps.bullet_char, size_scale, 0, ps, &[]);
+                // In a text drawn in parts, a bullet of its own colour is
+                // drawn in that colour's part (#3682).
+                let drawn = tracedraw_core::BulletPart::draws(
+                    ps.bullet_part,
+                    ps.bullet.color,
+                    span_drawn(first_span),
+                );
+                if let Some(span) = spans.get(first_span).filter(|_| drawn) {
+                    // The symbol or the paragraph's number, in the
+                    // bullet's own font, size and shift (#1443).
+                    let label = ps.bullet.label(
+                        &ps.bullet_char,
+                        bullet_nums.get(line.para).copied().unwrap_or(1),
+                    );
+                    let mut bspan = span.clone();
+                    if let Some(f) = ps.bullet.font.as_ref().filter(|f| !f.is_empty()) {
+                        bspan.font_family = f.clone();
+                    }
+                    if ps.bullet.size_pct.is_finite() && ps.bullet.size_pct > 0.0 {
+                        bspan.size_pt *= (ps.bullet.size_pct / 100.0).clamp(0.01, 100.0);
+                    }
+                    if ps.bullet.baseline_shift.is_finite() {
+                        bspan.baseline_shift_pt += ps.bullet.baseline_shift / PT_MM;
+                    }
+                    // Its own bold and italic (#3682).
+                    if let Some(b) = ps.bullet.bold {
+                        bspan.bold = b;
+                    }
+                    if let Some(i) = ps.bullet.italic {
+                        bspan.italic = i;
+                    }
+                    let b = self.shape_run(&bspan, 0, &label, size_scale, 0, ps, &[]);
+                    let mut bpen = bx;
                     for g in &b {
-                        let a = orient(Affine::translate((bx, y)), g, m.ascent);
+                        let a = orient(
+                            Affine::translate((bpen + g.x_offset, y + g.y_offset)),
+                            g,
+                            m.ascent,
+                        );
                         place_glyph(collect, a, g, &mut line_glyphs);
                         let gp = a * g.path.as_ref().clone();
                         line_path.extend(gp.elements().iter().copied());
+                        bpen += g.advance;
                     }
                 }
             }
@@ -4389,17 +5809,74 @@ impl FontSystem {
             let content_w = line_width(glyphs, ps, x0 - col_start, tab_step);
             let hyphen_w = line.hyphen.as_ref().map(|h| h.advance).unwrap_or(0.0);
             let total_w = content_w + hyphen_w;
+            // A centred or right-set line is placed by its letters: the
+            // spaces it ends with and the character spacing after its last
+            // letter take no room (#2586).
+            let total_w = match align {
+                TextAlign::Center | TextAlign::Right if line.hyphen.is_none() => {
+                    let kept = glyphs
+                        .iter()
+                        .rposition(|g| !matches!(g.ch, ' ' | '\u{3000}' | '\n' | '\r' | LINE_BREAK))
+                        .map_or(0, |i| i + 1);
+                    let trimmed = &glyphs[..kept];
+                    let w = line_width(trimmed, ps, x0 - col_start, tab_step);
+                    w - trimmed.last().map_or(0.0, |g| g.spacing)
+                }
+                _ => total_w,
+            };
+            // The joins stretched on this line: (the character of the
+            // cluster before the join, width), see [`kashida_widths`].
+            let mut kash: Vec<(usize, f64)> = Vec::new();
             let (dx, extras) = match align {
                 TextAlign::Left | TextAlign::None => (0.0, Vec::new()),
                 TextAlign::Center => (((avail.min(1e9)) - total_w).max(0.0) / 2.0, Vec::new()),
                 TextAlign::Right => ((avail.min(1e9) - total_w).max(0.0), Vec::new()),
                 TextAlign::Justify | TextAlign::ForceJustify => {
                     // Forced justification spreads the last line too.
-                    let last = line.last_in_para && align == TextAlign::Justify;
-                    if last || !avail.is_finite() {
+                    // So is a line ended by a line break (Shift+Enter).
+                    let last = (line.last_in_para || glyphs.iter().any(|g| g.ch == LINE_BREAK))
+                        && align == TextAlign::Justify;
+                    // A paragraph running right to left (set so, or by
+                    // its first strong letter) ends at the right: its
+                    // last line is set from the right edge (#3216).
+                    let rtl = ps.direction.is_right_to_left()
+                        || glyphs
+                            .iter()
+                            .filter(|g| !g.ch.is_whitespace())
+                            .map(|g| g.level)
+                            .min()
+                            .is_some_and(|l| l % 2 == 1);
+                    if last && rtl && avail.is_finite() {
+                        ((avail - total_w).max(0.0), Vec::new())
+                    } else if last || !avail.is_finite() {
                         (0.0, Vec::new())
-                    } else {
+                    } else if ps.kashida.is_off() {
                         (0.0, justify_extras(glyphs, avail - total_w))
+                    } else {
+                        // Arabic-script words take their share by
+                        // stretching a join; the spaces take the rest.
+                        for g in glyphs.iter().filter(|g| g.kashida > 0) {
+                            tatweels.entry(g.span).or_insert_with(|| {
+                                spans.get(g.span).and_then(|span| {
+                                    self.shape_run(span, g.span, "\u{0640}", size_scale, 0, ps, &[])
+                                        .into_iter()
+                                        .next()
+                                        .filter(|t| {
+                                            t.advance > 1e-6
+                                                && t.src.as_ref().is_some_and(|s| s.gid != 0)
+                                        })
+                                })
+                            });
+                        }
+                        kash = kashida_widths(
+                            glyphs,
+                            avail - total_w,
+                            ps.kashida,
+                            |si| metrics.get(si).map_or(0.0, |m| m.size),
+                            |si| tatweels.get(&si).is_some_and(Option::is_some),
+                        );
+                        let used: f64 = kash.iter().map(|k| k.1).sum();
+                        (0.0, justify_extras(glyphs, avail - total_w - used))
                     }
                 }
             };
@@ -4465,6 +5942,12 @@ impl FontSystem {
                     }
                 }
             };
+            // The drop cap's character covers its letter, so a click or a
+            // drag selects it for its colour or font (#2576); the caret
+            // after it stands where the line's text starts.
+            if let Some((from, to, a, b, _)) = cap_box {
+                record(from, to, a, b, false);
+            }
             // The first pen x of the right-to-left cluster being placed,
             // so the glyphs of one cluster (a letter and its marks) count
             // as one.
@@ -4482,7 +5965,11 @@ impl FontSystem {
                 let next_idx = match glyphs.get(gi + 1) {
                     Some(n) if n.char_idx > g.char_idx => n.char_idx,
                     Some(_) => g.char_end,
-                    None => end_char,
+                    // The spaces ending the line follow it (#4014).
+                    None => match line.trailing.first() {
+                        Some(t) if !g.rtl && t.char_idx > g.char_idx => t.char_idx,
+                        _ => end_char,
+                    },
                 }
                 .max(g.char_idx + 1);
                 if g.ch == '\t' {
@@ -4529,6 +6016,43 @@ impl FontSystem {
                     record(g.char_idx, next_idx, before, pen, false);
                     continue;
                 }
+                // A stretched join: the kashida drawn, widened, on the
+                // left of the cluster before it (that cluster's first
+                // glyph seen), where its next letter ends (#3827).
+                let lead = match kash.iter().position(|(c, _)| *c == g.char_idx) {
+                    Some(p) => {
+                        let (_, w) = kash.swap_remove(p);
+                        if let Some(Some(t)) = tatweels.get(&g.span).filter(|_| span_drawn(g.span))
+                        {
+                            let stretched = Glyph {
+                                char_idx: g.char_idx,
+                                char_end: g.char_idx,
+                                span: g.span,
+                                src: t.src.as_ref().map(|s| {
+                                    Arc::new(GlyphSource {
+                                        font: s.font.clone(),
+                                        gid: s.gid,
+                                        local: s.local,
+                                        text: String::new(),
+                                        exact: s.exact,
+                                    })
+                                }),
+                                ..t.clone()
+                            };
+                            let a = orient(
+                                Affine::translate((pen, y + t.y_offset)),
+                                &stretched,
+                                metrics[g.span].ascent,
+                            ) * Affine::scale_non_uniform(w / t.advance, 1.0);
+                            place_glyph(collect, a, &stretched, &mut line_glyphs);
+                            let gp = a * t.path.as_ref().clone();
+                            line_path.extend(gp.elements().iter().copied());
+                        }
+                        pen += w;
+                        w
+                    }
+                    None => 0.0,
+                };
                 if span_drawn(g.span) {
                     let a = Affine::translate((pen + g.x_offset, y + g.y_offset));
                     let a = orient(a, g, metrics[g.span].ascent);
@@ -4545,11 +6069,13 @@ impl FontSystem {
                         if !style.is_on() || (space && style.word_only()) {
                             return;
                         }
+                        // From before the kashida, which the line runs under too.
+                        let from = pen - lead;
                         match runs.last_mut() {
-                            Some((s, _, end)) if *s == g.span && (*end - pen).abs() < 1e-6 => {
+                            Some((s, _, end)) if *s == g.span && (*end - from).abs() < 1e-6 => {
                                 *end = pen + adv
                             }
-                            _ => runs.push((g.span, pen, pen + adv)),
+                            _ => runs.push((g.span, from, pen + adv)),
                         }
                     };
                     extend(&mut underline_runs, span.underline);
@@ -4568,6 +6094,25 @@ impl FontSystem {
                 }
                 pen += adv;
                 glyph_count += 1;
+            }
+            // The spaces that ended the line: no room in it. At the end
+            // of a paragraph, where the text is being typed, the caret
+            // after each stands a space further on, so a space typed
+            // there moves the caret at once; it stayed put until the next
+            // letter came (#4014). Where a line wraps, they stay at its
+            // end, the line's width as before.
+            if glyphs.last().is_none_or(|g| !g.rtl) {
+                let mut x = pen;
+                for (k, t) in line.trailing.iter().enumerate() {
+                    let next = line
+                        .trailing
+                        .get(k + 1)
+                        .map_or(end_char, |n| n.char_idx)
+                        .max(t.char_idx + 1);
+                    let adv = if line.last_in_para { t.advance } else { 0.0 };
+                    record(t.char_idx, next, x, x + adv, false);
+                    x += adv;
+                }
             }
             let starts: Vec<f64> = starts
                 .iter()
@@ -4588,6 +6133,7 @@ impl FontSystem {
                 edges,
                 starts,
                 ends,
+                cap: cap_box.map(|(from, to, _, right, base)| (right, base, to - from)),
             });
             if let Some(h) = &line.hyphen {
                 if line.glyphs.last().is_none_or(|g| span_drawn(g.span)) {
@@ -4700,7 +6246,15 @@ impl FontSystem {
         // 4. Text on a path: re-place the glyphs of artistic text along the curve.
         if let (Some(tp), true) = (req.on_path, artistic) {
             let mut on_path = GlyphLayout::default();
-            let placed = place_on_path(&lines, tp, style_of(0).0, spans, collect, &mut on_path);
+            let (placed, placement) =
+                place_on_path(&lines, tp, style_of(0).0, spans, collect, &mut on_path);
+            let placement = placement.map(|mut pp| {
+                if let Some(l) = line_boxes.first() {
+                    pp.line_x0 = l.x_range().0;
+                    pp.line_y = l.baseline;
+                }
+                pp
+            });
             return TextLayout {
                 path: placed,
                 bounds,
@@ -4712,6 +6266,7 @@ impl FontSystem {
                 glyph_layout: on_path,
                 vertical: false,
                 columns_left_to_right: false,
+                on_path: placement,
             };
         }
 
@@ -4726,6 +6281,7 @@ impl FontSystem {
             glyph_layout: glyphs_out,
             vertical,
             columns_left_to_right: mirror,
+            on_path: None,
         }
     }
 }
@@ -4770,6 +6326,17 @@ pub fn upright(ch: char) -> bool {
     )
 }
 
+/// Whether a character missing from its own face is looked for in every
+/// font of the system. Not a private-use character (U+E000 to U+F8FF and
+/// the two supplementary private planes): each font puts its own pictures
+/// there, so another font's glyph is never the one meant, and the search
+/// read every font once per such character. A drawing in an old symbol
+/// font that is not installed, whose letters sit in that range, took
+/// minutes to open on a system with thousands of fonts (#3371).
+fn searched_in_every_face(c: char) -> bool {
+    !matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF)
+}
+
 /// The tallest metrics among a line's glyphs; `fallback` for a line with
 /// none (a larger first span elsewhere in the paragraph, such as a big
 /// first letter, does not open up the other lines).
@@ -4792,13 +6359,17 @@ fn line_metrics(glyphs: &[Glyph], metrics: &[Metrics], fallback: Metrics) -> Met
 /// whose first line has its baseline at `baseline` (y up): the letter sits
 /// on the last line's baseline and its top meets the top of the first
 /// line's letters (the glyph's own height there, or 70 % of `ascent` for
-/// a glyph without outline).
+/// a glyph without outline). A letter whose ink hangs below its baseline
+/// (g, y, j, p) is made smaller so that ink ends within `below` under the
+/// last baseline, the room the last line's own descenders take: scaled
+/// to its top alone, a g hung into the line after the set count (#2979).
 fn drop_cap_placement(
     glyph: &BezPath,
     lines: f64,
     step: f64,
     baseline: f64,
     ascent: f64,
+    below: f64,
 ) -> (f64, f64) {
     let top = glyph.bounding_box().y1;
     let letter = if top.is_finite() && top > 1e-6 {
@@ -4813,7 +6384,79 @@ fn drop_cap_placement(
     } else {
         lines
     };
-    (scale.max(1.0), last)
+    let scale = scale.max(1.0);
+    let depth = drop_cap_depth(glyph);
+    let below = below.max(0.0);
+    if depth * scale > below + 1e-9 {
+        // From the first line's top down to `below` under the last
+        // baseline, the ink's top and bottom.
+        let fit = (height + below) / (letter + depth);
+        if fit < scale {
+            return (fit, baseline + letter - letter * fit);
+        }
+    }
+    (scale, last)
+}
+
+/// The room under a drop cap's last baseline its ink may take: the
+/// line's descent, short of the next line's letters.
+fn drop_cap_room_below(step: f64, ascent: f64, descent: f64) -> f64 {
+    descent.min(step - ascent - 0.01).max(0.0)
+}
+
+/// How many glyphs at the start of `glyphs` a drop cap takes: the first
+/// and the further glyphs of its cluster (marks, the parts of a syllable
+/// shaped as one cluster).
+fn drop_cap_glyphs(glyphs: &[Glyph]) -> usize {
+    let Some(first) = glyphs.first() else {
+        return 0;
+    };
+    1 + glyphs
+        .iter()
+        .skip(1)
+        .take_while(|g| {
+            g.char_idx >= first.char_idx && g.char_idx < first.char_end.max(first.char_idx + 1)
+        })
+        .count()
+}
+
+/// The outline of a drop cap's glyphs (see [`drop_cap_glyphs`]) at text
+/// size, from the pen origin, and their advance.
+fn drop_cap_outline(glyphs: &[Glyph]) -> (BezPath, f64) {
+    let n = drop_cap_glyphs(glyphs);
+    let mut path = BezPath::new();
+    let mut pen = 0.0;
+    for g in glyphs.iter().take(n) {
+        let gp = Affine::translate((pen + g.x_offset, g.y_offset)) * g.path.as_ref().clone();
+        path.extend(gp.elements().iter().copied());
+        pen += g.advance;
+    }
+    (path, pen)
+}
+
+/// How far a drop cap's ink reaches below its baseline at text size (0
+/// for a letter standing on it).
+fn drop_cap_depth(glyph: &BezPath) -> f64 {
+    let y0 = glyph.bounding_box().y0;
+    if y0.is_finite() {
+        (-y0).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// How far a drop cap's letter moves right so its ink starts at its
+/// place, and the width it takes from there, at text size: the advance,
+/// or the ink where it reaches past it (italic letters, a W or a J lean
+/// out of their advance, and scaled up by the cap they ran over the text
+/// beside them, #2575).
+fn drop_cap_extent(glyph: &BezPath, advance: f64) -> (f64, f64) {
+    let ink = glyph.bounding_box();
+    if !(ink.x0.is_finite() && ink.x1.is_finite()) || ink.x1 <= ink.x0 {
+        return (0.0, advance.max(0.0));
+    }
+    let lead = (-ink.x0).max(0.0);
+    (lead, (advance + lead).max(ink.x1 + lead).max(0.0))
 }
 
 /// Width of a line's glyphs with tab expansion, for a line starting
@@ -4833,6 +6476,76 @@ fn tabbed_width(glyphs: &[Glyph], tabs: &[TabStop], step: f64, start: f64) -> f6
         }
     }
     x - start
+}
+
+/// The joins a justified line stretches with a kashida (#3827), as (the
+/// character that starts the cluster before the join, width), and so
+/// the share of `room` they take; the line's spaces take the rest.
+///
+/// Each word of connected Arabic-script letters stretches one join: the
+/// best-ranked one (see [`kashida::rank`]), the last of equal ones. The
+/// joins share the part of `room` that `setting` gives them equally,
+/// none by more than its most (in ems of the letters' size), the rest
+/// going back to the spaces; a line without spaces gives the joins all
+/// of it. `size` is a span's font size (mm), and `has_kashida` whether
+/// its face has a kashida to draw.
+fn kashida_widths(
+    glyphs: &[Glyph],
+    room: f64,
+    setting: tracedraw_core::document::Kashida,
+    size: impl Fn(usize) -> f64,
+    has_kashida: impl Fn(usize) -> bool,
+) -> Vec<(usize, f64)> {
+    let (share, cap_em) = setting.share_and_cap();
+    if room <= 1e-9 || !room.is_finite() || share <= 0.0 {
+        return Vec::new();
+    }
+    let last = glyphs
+        .iter()
+        .rposition(|g| !g.ch.is_whitespace())
+        .unwrap_or(0);
+    let spaces = glyphs[..last]
+        .iter()
+        .any(|g| g.ch == ' ' || g.ch == '\u{3000}');
+    // The best join of each word: (rank, cluster character, span).
+    let mut chosen: Vec<(u8, usize, usize)> = Vec::new();
+    let mut best: Option<(u8, usize, usize)> = None;
+    for (i, g) in glyphs.iter().enumerate().take(last + 1) {
+        if g.ch.is_whitespace() || !g.rtl {
+            chosen.extend(best.take());
+            continue;
+        }
+        if g.kashida == 0 || !has_kashida(g.span) {
+            continue;
+        }
+        // The next cluster must follow on this line, joined to this one.
+        let next = glyphs[i + 1..].iter().find(|n| n.char_idx != g.char_idx);
+        if !next.is_some_and(|n| {
+            n.rtl && n.char_idx == g.char_end && n.char_idx <= glyphs[last].char_idx
+        }) {
+            continue;
+        }
+        if best.is_none_or(|(r, _, _)| g.kashida <= r) {
+            best = Some((g.kashida, g.char_idx, g.span));
+        }
+    }
+    chosen.extend(best);
+    if chosen.is_empty() {
+        return Vec::new();
+    }
+    let (share, capped) = if spaces { (share, true) } else { (1.0, false) };
+    let each = room * share / chosen.len() as f64;
+    chosen
+        .into_iter()
+        .map(|(_, c, si)| {
+            let w = if capped {
+                each.min(cap_em * size(si))
+            } else {
+                each
+            };
+            (c, w)
+        })
+        .collect()
 }
 
 /// The width added after each glyph of a justified line (indexed like
@@ -5040,6 +6753,41 @@ fn cjk_break(a: char, b: char) -> bool {
     (cjk_char(a) || cjk_char(b)) && !no_line_start(b) && !no_line_end(a)
 }
 
+/// The line break inside a paragraph (Shift+Enter): U+2028 LINE SEPARATOR.
+const LINE_BREAK: char = '\u{2028}';
+
+/// `piece` cut at its tabs and line breaks: each part with the marker
+/// that comes before it (the first part's is unused).
+fn split_markers(piece: &str) -> Vec<(char, &str)> {
+    let mut out = Vec::new();
+    let mut marker = '\t';
+    let mut from = 0;
+    for (i, c) in piece.char_indices() {
+        if c == '\t' || c == LINE_BREAK {
+            out.push((marker, &piece[from..i]));
+            marker = c;
+            from = i + c.len_utf8();
+        }
+    }
+    out.push((marker, &piece[from..]));
+    out
+}
+
+/// A paragraph's glyphs cut into lines after each line break (the break
+/// stays at the end of its line); one line when there is none.
+fn split_at_line_breaks(glyphs: &[Glyph]) -> Vec<Vec<Glyph>> {
+    let mut out = vec![Vec::new()];
+    for g in glyphs {
+        if let Some(l) = out.last_mut() {
+            l.push(g.clone());
+        }
+        if g.ch == LINE_BREAK {
+            out.push(Vec::new());
+        }
+    }
+    out
+}
+
 /// Greedy line breaking at spaces, with optional hyphenation and a
 /// fallback to breaking inside words that do not fit alone, one line at a
 /// time for the room each line has.
@@ -5051,8 +6799,11 @@ struct Breaker<'a> {
     tail: Option<Vec<Glyph>>,
     /// The next line is the paragraph's first.
     first: bool,
-    /// An empty paragraph still owes its one empty line.
+    /// An empty paragraph still owes its one empty line, as does a line
+    /// break at the end of a paragraph.
     empty_pending: bool,
+    /// Where that empty line after a line break starts, in characters.
+    after_break: Option<usize>,
     hyphenate: bool,
     /// The paragraph's tab stops (a line's width depends on them) and
     /// the default spacing past them.
@@ -5076,7 +6827,7 @@ impl<'a> Breaker<'a> {
         let mut words: Vec<Vec<Glyph>> = Vec::new();
         let mut cur: Vec<Glyph> = Vec::new();
         for (k, g) in glyphs.iter().enumerate() {
-            let is_sep = g.ch == ' ' || g.ch == '\t';
+            let is_sep = g.ch == ' ' || g.ch == '\t' || g.ch == LINE_BREAK;
             cur.push(g.clone());
             // Text without spaces (Chinese, Japanese) breaks between its
             // characters, where the line-start and line-end rules allow.
@@ -5092,6 +6843,7 @@ impl<'a> Breaker<'a> {
         }
         Breaker {
             empty_pending: words.is_empty(),
+            after_break: None,
             words,
             i: 0,
             tail: None,
@@ -5102,6 +6854,15 @@ impl<'a> Breaker<'a> {
             metrics,
             pi,
             para_start,
+        }
+    }
+
+    /// After the line break ending `line`: the paragraph's last word
+    /// leaves one empty line to come.
+    fn break_after(&mut self, line: &[Glyph]) {
+        if self.i >= self.words.len() {
+            self.empty_pending = true;
+            self.after_break = line.last().map(|g| g.char_idx + 1);
         }
     }
 
@@ -5122,11 +6883,14 @@ impl<'a> Breaker<'a> {
         let start_char = glyphs
             .first()
             .map(|g| g.char_idx)
+            .or(self.after_break)
             .unwrap_or(self.para_start);
         // Trailing spaces do not count toward alignment: strip them.
+        let mut trailing = Vec::new();
         while glyphs.last().map(|g| g.ch == ' ').unwrap_or(false) {
-            glyphs.pop();
+            trailing.extend(glyphs.pop());
         }
+        trailing.reverse();
         let fallback = self.metrics.first().copied().unwrap_or_default();
         Line {
             metrics: line_metrics(&glyphs, self.metrics, fallback),
@@ -5141,6 +6905,7 @@ impl<'a> Breaker<'a> {
             col_x: 0.0,
             cap_x: None,
             bullet_x: None,
+            trailing,
         }
     }
 
@@ -5172,10 +6937,17 @@ impl<'a> Breaker<'a> {
                     None => break,
                 },
             };
+            let forced = word.last().is_some_and(|g| g.ch == LINE_BREAK);
             if trimmed(&[line.as_slice(), word.as_slice()].concat()) <= avail {
                 line.extend(word);
                 self.tail = None;
                 self.i += 1;
+                if forced {
+                    // A line break inside the paragraph ends the line; one
+                    // at its end still leaves the empty line after it.
+                    self.break_after(&line);
+                    break;
+                }
                 continue;
             }
             // Try hyphenating the word.
@@ -5223,6 +6995,9 @@ impl<'a> Breaker<'a> {
                 line.extend(word);
                 self.tail = None;
                 self.i += 1;
+                if forced {
+                    self.break_after(&line);
+                }
             }
             break;
         }
@@ -5235,6 +7010,8 @@ impl<'a> Breaker<'a> {
 struct DropCap {
     /// The indent of the lines beside it, mm.
     width: f64,
+    /// How far its ink reaches below its baseline, mm (a g, y or j).
+    depth: f64,
     /// How many lines it spans.
     lines: usize,
     /// The advance of the letter at text size (it leaves the first line).
@@ -5251,15 +7028,15 @@ fn place_on_path(
     spans: &[TextSpan],
     collect: bool,
     glyphs: &mut GlyphLayout,
-) -> BezPath {
+) -> (BezPath, Option<PathPlacement>) {
     let mut out = BezPath::new();
     let Some(line) = lines.first() else {
-        return out;
+        return (out, None);
     };
     let baseline = tp.baseline();
     let total = baseline.length();
     if total <= 0.0 {
-        return out;
+        return (out, None);
     }
     let text_w: f64 = line.glyphs.iter().map(|g| g.advance).sum();
     let start = tp.offset
@@ -5283,22 +7060,25 @@ fn place_on_path(
     } else {
         Affine::IDENTITY
     };
+    let centre = tp.path.bounding_box().center();
     let mut pen = start;
     let order = display_order(&line.glyphs);
     for k in 0..line.glyphs.len() {
         let Some(g) = line.glyphs.get(order.as_ref().map_or(k, |o| o[k])) else {
             continue;
         };
-        let mid = pen + g.advance / 2.0;
+        // A character moved sideways goes that far along the path, turned
+        // as the path is there (#3252).
+        let mid = pen + g.advance / 2.0 + g.shift_x;
         pen += g.advance;
         let Some((p, dir)) = baseline.at(mid) else {
             continue;
         };
-        let along = letter_frame(tp.orientation, dir);
+        let along = path_letter_frame(tp.orientation, dir, p, centre);
         let place = Affine::translate(p.to_vec2())
             * along
             * flip
-            * Affine::translate((-g.advance / 2.0 + g.x_offset, g.y_offset + lift));
+            * Affine::translate((-g.advance / 2.0 + g.x_offset - g.shift_x, g.y_offset + lift));
         if spans.get(g.span).is_some_and(|s| s.layout_only) {
             continue;
         }
@@ -5306,7 +7086,18 @@ fn place_on_path(
         let gp = place * g.path.as_ref().clone();
         out.extend(gp.elements().iter().copied());
     }
-    out
+    let placement = PathPlacement {
+        baseline,
+        start,
+        line_x0: 0.0,
+        line_y: 0.0,
+        width: text_w,
+        lift,
+        flip: tp.flipped(),
+        orientation: tp.orientation,
+        centre,
+    };
+    (out, Some(placement))
 }
 
 /// Add glyph `g`, placed by `a`, to the glyph layout when glyphs are
@@ -5323,6 +7114,7 @@ fn place_glyph(collect: bool, a: Affine, g: &Glyph, out: &mut GlyphLayout) {
             transform: a * src.local,
             text: src.text.clone(),
             span: g.span,
+            char_idx: g.char_idx,
             path,
             exact: src.exact,
         }),
@@ -5330,9 +7122,15 @@ fn place_glyph(collect: bool, a: Affine, g: &Glyph, out: &mut GlyphLayout) {
     }
 }
 
-/// How a letter centred at a point of the path with unit direction `dir`
-/// is turned or sheared there (before the letter's own flip).
-fn letter_frame(o: PathTextOrientation, dir: tracedraw_core::geometry::Vec2) -> Affine {
+/// How a letter centred at the point `at` of the path with unit direction
+/// `dir` is turned or sheared there (before the letter's own flip);
+/// `centre` is the middle of the path's box, for radial letters.
+pub fn path_letter_frame(
+    o: PathTextOrientation,
+    dir: tracedraw_core::geometry::Vec2,
+    at: Point,
+    centre: Point,
+) -> Affine {
     // The direction's horizontal part, kept away from zero so a nearly
     // vertical stretch of path does not shear a letter to a line.
     let cx = if dir.x.abs() < 0.2 {
@@ -5347,6 +7145,18 @@ fn letter_frame(o: PathTextOrientation, dir: tracedraw_core::geometry::Vec2) -> 
         PathTextOrientation::VerticalSkew => Affine::new([1.0, dir.y / cx, 0.0, 1.0, 0.0, 0.0]),
         // x stays horizontal, y leans along the path's normal.
         PathTextOrientation::HorizontalSkew => Affine::new([1.0, 0.0, -dir.y / cx, 1.0, 0.0, 0.0]),
+        // The letter's upright lies on the line through the centre, its
+        // top on the side of the path the letters stand on (its left); at
+        // the centre itself, turned with the path.
+        PathTextOrientation::Radial => {
+            let out = at - centre;
+            if out.hypot() < 1e-9 {
+                return Affine::rotate(dir.y.atan2(dir.x));
+            }
+            let left = tracedraw_core::geometry::Vec2::new(-dir.y, dir.x);
+            let up = if out.dot(left) < 0.0 { -out } else { out };
+            Affine::rotate(up.y.atan2(up.x) - std::f64::consts::FRAC_PI_2)
+        }
     }
 }
 
@@ -5381,7 +7191,16 @@ impl ttf_parser::OutlineBuilder for OutlineSink {
             .curve_to(self.p(x1, y1), self.p(x2, y2), self.p(x, y));
     }
     fn close(&mut self) {
-        self.path.close_path();
+        // Only an outline begun is closed: a path starting with a close
+        // cannot be measured (#4119).
+        if self
+            .path
+            .elements()
+            .last()
+            .is_some_and(|e| !matches!(e, kurbo::PathEl::ClosePath))
+        {
+            self.path.close_path();
+        }
     }
 }
 
@@ -5484,6 +7303,80 @@ fn decoration_rects(
 mod tests {
     use super::*;
 
+    /// #3371: a private-use character missing from its face is not looked
+    /// for in every installed font; other characters still are.
+    #[test]
+    fn private_use_characters_are_not_searched_in_every_font() {
+        for c in ['\u{E000}', '\u{F041}', '\u{F8FF}', '\u{F0000}', '\u{10FFFD}'] {
+            assert!(!searched_in_every_face(c), "{c:?}");
+        }
+        for c in ['a', '\u{0915}', '\u{D7FF}', '\u{F900}', '\u{1F600}'] {
+            assert!(searched_in_every_face(c), "{c:?}");
+        }
+    }
+
+    /// d#2122: a Hebrew file name of two words reads right to left, the
+    /// second word left of the first, with Latin and digits kept left to
+    /// right inside it; a name without right-to-left letters is left alone.
+    #[test]
+    fn a_hebrew_name_is_seen_right_to_left() {
+        // "שלום עולם": the first word (shin lamed vav mem) on the right.
+        let name = "\u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{5E2}\u{5D5}\u{5DC}\u{5DD}";
+        assert_eq!(
+            seen_order(name).as_deref(),
+            Some("\u{5DD}\u{5DC}\u{5D5}\u{5E2} \u{5DD}\u{5D5}\u{5DC}\u{5E9}")
+        );
+        // Digits and a Latin word keep their own order inside it.
+        let mixed = "\u{5D0}\u{5D1} 2026 abc";
+        assert_eq!(
+            seen_order(mixed).as_deref(),
+            Some("abc 2026 \u{5D1}\u{5D0}")
+        );
+        // Brackets turn round in right-to-left text.
+        assert_eq!(
+            seen_order("\u{5D0}(\u{5D1})").as_deref(),
+            Some("(\u{5D1})\u{5D0}")
+        );
+        // A Latin name with one Hebrew word keeps its own order around it.
+        assert_eq!(
+            seen_order("logo \u{5D0}\u{5D1}.tdraw").as_deref(),
+            Some("logo \u{5D1}\u{5D0}.tdraw")
+        );
+        assert_eq!(seen_order("plain name"), None);
+    }
+
+    #[test]
+    fn a_name_in_another_language_shows_its_english_name() {
+        use fontdb::Language as L;
+        let names = vec![
+            ("Mangal".to_string(), L::English_UnitedStates),
+            (
+                "\u{092e}\u{0902}\u{0917}\u{0932}".to_string(),
+                L::Hindi_India,
+            ),
+        ];
+        let hindi = "\u{092e}\u{0902}\u{0917}\u{0932}";
+        assert_eq!(english_name(hindi, &names).as_deref(), Some("Mangal"));
+        assert_eq!(english_name("Mangal", &names), None, "already English");
+        // A Latin legacy name of a face filed under another family.
+        let arial = vec![("Arial".to_string(), L::English_UnitedStates)];
+        assert_eq!(english_name("Arial Narrow", &arial), None);
+        // A legacy name in another script (a code page name, #860).
+        assert_eq!(
+            english_name("\u{30e1}\u{30a4}\u{30ea}\u{30aa}", &arial).as_deref(),
+            Some("Arial")
+        );
+        // Only names in other languages: nothing to show.
+        let only = vec![(hindi.to_string(), L::Hindi_India)];
+        assert_eq!(english_name(hindi, &only), None);
+        // Any English when there is no US English one.
+        let uk = vec![
+            ("Gill".to_string(), L::English_UnitedKingdom),
+            ("Gill FR".to_string(), L::French_France),
+        ];
+        assert_eq!(english_name("Gill FR", &uk).as_deref(), Some("Gill"));
+    }
+
     /// Lines of `text` broken to `chars` full-width cells (every glyph is
     /// 1 mm wide), as strings.
     fn cjk_lines(text: &str, chars: usize) -> Vec<String> {
@@ -5495,6 +7388,7 @@ mod tests {
                 advance: 1.0,
                 x_offset: 0.0,
                 y_offset: 0.0,
+                shift_x: 0.0,
                 ch,
                 char_idx: i,
                 char_end: i + 1,
@@ -5504,6 +7398,8 @@ mod tests {
                 joins: false,
                 hyphen_after: None,
                 src: None,
+                spacing: 0.0,
+                kashida: 0,
             })
             .collect();
         let metrics = [Metrics::default()];
@@ -5689,19 +7585,187 @@ mod tests {
         assert_eq!(line.ends[..], line.edges[1..]);
     }
 
+    /// #3216: a justified paragraph running right to left sets its last
+    /// line from the right edge, as a left-to-right one sets it from the
+    /// left; set so, or by its Hebrew letters.
+    #[test]
+    fn a_justified_right_to_left_paragraph_ends_at_the_right() {
+        if !has_fonts() {
+            return;
+        }
+        use tracedraw_core::TextDirection;
+        let width = 40.0;
+        let lay = |text: &str, para: &ParagraphStyle| {
+            fonts().layout(&TextRequest {
+                spans: &[span(text)],
+                frame: Some(Size::new(width, 100.0)),
+                align: TextAlign::Justify,
+                para,
+                on_path: None,
+            })
+        };
+        let words = "ab cd ef gh ij kl mn op qr st uv wx yz ab cd";
+        let ltr = ParagraphStyle::default();
+        let rtl = ParagraphStyle {
+            direction: TextDirection::RightToLeft,
+            ..ParagraphStyle::default()
+        };
+        let span_of = |l: &LineBox| {
+            let lo = l.edges.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = l.edges.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (lo, hi)
+        };
+        let l = lay(words, &ltr);
+        if l.glyphs == 0 || l.lines.len() < 2 {
+            return;
+        }
+        let (lo, hi) = span_of(l.lines.last().unwrap());
+        assert!(lo.abs() < 1e-6 && hi < width - 1.0, "{lo} {hi}");
+        let r = lay(words, &rtl);
+        let (lo, hi) = span_of(r.lines.last().unwrap());
+        assert!((hi - width).abs() < 1e-3 && lo > 1.0, "{lo} {hi}");
+        // Hebrew letters make the paragraph right to left by themselves.
+        let hebrew = "\u{5D0}\u{5D1} \u{5D2}\u{5D3} ".repeat(8);
+        let h = lay(&hebrew, &ltr);
+        if h.lines.len() > 1 {
+            let (lo, hi) = span_of(h.lines.last().unwrap());
+            assert!((hi - width).abs() < 1e-3 && lo > 1.0, "{lo} {hi}");
+        }
+    }
+
+    /// A paragraph set to run right to left (#2670): Latin letters keep
+    /// their order, the full stop goes to the left end, a right-to-left
+    /// word after them to their left, and the indents change
+    /// sides (the first line's going to the right).
+    #[test]
+    fn a_right_to_left_paragraph_runs_from_the_right() {
+        if !has_fonts() {
+            return;
+        }
+        use tracedraw_core::TextDirection;
+        let lay = |text: &str, para: &ParagraphStyle| {
+            fonts().layout(&TextRequest {
+                spans: &[span(text)],
+                frame: Some(Size::new(100.0, 50.0)),
+                align: TextAlign::Right,
+                para,
+                on_path: None,
+            })
+        };
+        let ltr = ParagraphStyle::default();
+        let rtl = ParagraphStyle {
+            direction: TextDirection::RightToLeft,
+            ..ParagraphStyle::default()
+        };
+        let l = lay("abc.", &ltr);
+        if l.glyphs == 0 {
+            return;
+        }
+        let s = &l.lines[0].starts;
+        assert!(s[0] < s[1] && s[1] < s[2] && s[2] < s[3], "{s:?}");
+        let r = lay("abc.", &rtl);
+        let s = &r.lines[0].starts;
+        assert!(s[0] < s[1] && s[1] < s[2], "letters keep their order {s:?}");
+        assert!(s[3] < s[0], "the full stop goes left {s:?}");
+        // Latin words stay in their order between themselves, as the
+        // bidirectional algorithm has them; a Hebrew word after them goes
+        // to their left.
+        let r = lay("ab cd \u{5D0}\u{5D1}", &rtl);
+        let s = &r.lines[0].starts;
+        assert!(s[0] < s[3], "{s:?}");
+        assert!(s[6] < s[0], "{s:?}");
+        // Indents: the left one is kept at the right edge, the first
+        // line's indent too.
+        let ind = ParagraphStyle {
+            left_indent: 10.0,
+            first_line_indent: 5.0,
+            ..rtl.clone()
+        };
+        let r = lay("abc", &ind);
+        let right = r.lines[0].ends.iter().copied().fold(f64::MIN, f64::max);
+        assert!(right <= 85.0 + 1e-6 && right > 80.0, "{right}");
+        let back = ParagraphStyle {
+            direction: TextDirection::LeftToRight,
+            ..ind.clone()
+        };
+        let l = lay("abc", &back);
+        let right = l.lines[0].ends.iter().copied().fold(f64::MIN, f64::max);
+        assert!((right - 100.0).abs() < 1.0, "{right}");
+        // Arabic text in a right-to-left paragraph reads as before.
+        let ar = "\u{645}\u{631}\u{62D}\u{628}\u{627}";
+        let a = lay(ar, &ltr);
+        let b = lay(ar, &rtl);
+        assert_eq!(a.lines[0].starts, b.lines[0].starts);
+    }
+
+    /// Shift+Enter puts a line break (U+2028) in the paragraph: the line
+    /// ends there and the next one starts under it, with no first-line
+    /// indent and no space before, and nothing is drawn for the break
+    /// itself (it showed as an empty box, d#2238).
+    #[test]
+    fn a_line_break_inside_a_paragraph_starts_a_new_line() {
+        if !has_fonts() {
+            return;
+        }
+        let para = ParagraphStyle {
+            first_line_indent: 5.0,
+            space_before: 4.0,
+            ..ParagraphStyle::default()
+        };
+        let lay = |text: &str, frame: Option<Size>| {
+            fonts().layout(&TextRequest {
+                spans: &[span(text)],
+                frame,
+                align: TextAlign::Left,
+                para: &para,
+                on_path: None,
+            })
+        };
+        let frame = Some(Size::new(100.0, 50.0));
+        let one = lay("ab", frame);
+        if one.glyphs == 0 {
+            return;
+        }
+        let two = lay("ab\u{2028}cd", frame);
+        assert_eq!(two.lines.len(), 2, "two lines");
+        assert_eq!(
+            two.lines[1].start_char, 3,
+            "the second starts after the break"
+        );
+        let w = |l: &TextLayout| l.path.bounding_box().width();
+        let first_line = lay("ab\u{2028}", frame);
+        assert!((w(&first_line) - w(&one)).abs() < 1e-6, "no box drawn");
+        // The second line is the paragraph's: no first-line indent, and
+        // one line step below the first, with no space before.
+        let (x0, y0) = two.baselines[0];
+        let (x1, y1) = two.baselines[1];
+        assert!(x1 < x0 - 4.0, "{x0} {x1}");
+        let paras = lay("ab\ncd", frame);
+        let step_para = paras.baselines[0].1 - paras.baselines[1].1;
+        assert!((y0 - y1) < step_para - 1.0, "{} {}", y0 - y1, step_para);
+        // A break at the end leaves an empty line to type on.
+        assert_eq!(first_line.lines.len(), 2);
+        assert_eq!(first_line.lines[1].start_char, 3);
+        // Artistic text breaks there too.
+        let art = lay("ab\u{2028}cd", None);
+        assert_eq!(art.lines.len(), 2);
+        assert_eq!(art.lines[1].start_char, 3);
+        assert!(art.baselines[1].1 < art.baselines[0].1, "under the first");
+    }
+
     /// Text mixing directions is cut into runs of one level, in text
     /// order; the first strong letter sets the text's own direction, and
     /// text with no right-to-left letter is not analysed (#628).
     #[test]
     fn mixed_text_is_cut_into_runs_of_one_direction() {
         let runs = |t: &str| -> Vec<(String, u8)> {
-            bidi_runs(t)
+            bidi_runs(t, false)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(r, l)| (t[r].to_string(), l))
                 .collect()
         };
-        assert!(bidi_runs("plain text").is_none());
+        assert!(bidi_runs("plain text", false).is_none());
         let ar = "\u{645}\u{631}\u{62D}\u{628}\u{627}";
         assert_eq!(runs(ar), [(ar.into(), 1)]);
         assert_eq!(
@@ -5782,6 +7846,7 @@ mod tests {
             advance: 1.0,
             x_offset: 0.0,
             y_offset: 0.0,
+            shift_x: 0.0,
             ch,
             char_idx: 0,
             char_end: 1,
@@ -5790,6 +7855,8 @@ mod tests {
             span: 0,
             hyphen_after: None,
             src: None,
+            spacing: 0.0,
+            kashida: 0,
             joins: false,
         };
         let order = |v: &[(u8, char)]| {
@@ -5880,6 +7947,7 @@ mod tests {
             tracking_pct: 0.0,
             baseline_shift_pt: 0.0,
             offset_x_pct: 0.0,
+            width_pct: 100.0,
             angle_deg: 0.0,
             underline: LineStyle::None,
             strikethrough: LineStyle::None,
@@ -5900,6 +7968,35 @@ mod tests {
 
     fn has_fonts() -> bool {
         !fonts().families().is_empty()
+    }
+
+    /// #4172: the text drawn and the caret's layout of it are laid out
+    /// once: the outline's layout is kept, asked for again it is the
+    /// same one, and any change to the text makes a new one.
+    #[test]
+    fn the_outline_and_the_caret_share_one_layout() {
+        let f = fonts();
+        let para = ParagraphStyle::default();
+        let spans = [span("shared layout 4172")];
+        let req = TextRequest {
+            spans: &spans,
+            frame: Some(tracedraw_core::geometry::Size::new(40.0, 30.0)),
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        f.outline_cached(&req);
+        assert!(f.is_laid(&req), "the outline's layout is kept");
+        let a = f.layout_shared(&req);
+        let b = f.layout_shared(&req);
+        assert!(Arc::ptr_eq(&a, &b), "asked again: the same layout");
+        assert_eq!(a.fitted_chars, f.layout(&req).fitted_chars);
+        let typed = [span("shared layout 41723")];
+        let c = f.layout_shared(&TextRequest {
+            spans: &typed,
+            ..req
+        });
+        assert!(!Arc::ptr_eq(&a, &c), "a letter more: laid out anew");
     }
 
     #[test]
@@ -5943,6 +8040,259 @@ mod tests {
         assert!(turned.path.bounding_box().x0 < -1.0);
     }
 
+    /// Spaces typed at the end of a line of paragraph text move the
+    /// caret a space each, though they take no room in the line's
+    /// alignment (#4014); in centred text the letters stay centred.
+    #[test]
+    fn spaces_ending_a_paragraph_line_move_the_caret() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        for align in [TextAlign::Left, TextAlign::Center] {
+            let lay = |text: &str| {
+                f.layout(&TextRequest {
+                    spans: &[span(text)],
+                    frame: Some(Size::new(100.0, 40.0)),
+                    align,
+                    para: &ParagraphStyle::default(),
+                    on_path: None,
+                })
+            };
+            let bare = lay("ab");
+            let spaced = lay("ab   ");
+            let x = |l: &TextLayout, i: usize| l.caret(i).expect("caret").0;
+            assert!((x(&spaced, 2) - x(&bare, 2)).abs() < 1e-6, "{align:?}");
+            assert!(x(&spaced, 3) > x(&spaced, 2) + 0.1, "{align:?}");
+            assert!(x(&spaced, 4) > x(&spaced, 3) + 0.1, "{align:?}");
+            assert!(x(&spaced, 5) > x(&spaced, 4) + 0.1, "{align:?}");
+            // The letters themselves sit where they did without the spaces.
+            assert_eq!(spaced.lines[0].starts[..2], bare.lines[0].starts[..2]);
+        }
+    }
+
+    /// Character width (#2190): at 50 % the letters and their advances
+    /// are half as wide, their height as before; at 200 % twice as wide.
+    /// The exact glyphs (exports) carry the same width.
+    #[test]
+    fn character_width_scales_letters_and_advances() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let at = |w: f64| {
+            let mut s = span("Hamburg");
+            s.width_pct = w;
+            f.outline(&[s])
+        };
+        let (plain, narrow, wide) = (at(100.0), at(50.0), at(200.0));
+        let width = |l: &TextLayout| *l.lines[0].edges.last().expect("edges");
+        assert!((width(&narrow) - width(&plain) / 2.0).abs() < 1e-6);
+        assert!((width(&wide) - width(&plain) * 2.0).abs() < 1e-6);
+        let (pb, nb) = (plain.path.bounding_box(), narrow.path.bounding_box());
+        assert!(
+            (nb.width() - pb.width() / 2.0).abs() < 1e-6,
+            "{nb:?} {pb:?}"
+        );
+        assert!((nb.height() - pb.height()).abs() < 1e-6);
+        // The glyphs as the fonts draw them match the outline.
+        let mut s = span("H");
+        s.width_pct = 50.0;
+        let req = TextRequest {
+            spans: &[s],
+            frame: None,
+            align: TextAlign::Left,
+            para: &ParagraphStyle::default(),
+            on_path: None,
+        };
+        let g = f.glyph_layout(&req);
+        let outline = f.layout(&req).path.bounding_box();
+        let exact = g
+            .glyphs
+            .iter()
+            .map(|gl| gl.transform.determinant())
+            .next()
+            .expect("a glyph");
+        let mut full = span("H");
+        full.width_pct = 100.0;
+        let g_full = f.glyph_layout(&TextRequest {
+            spans: &[full],
+            ..req
+        });
+        let exact_full = g_full.glyphs[0].transform.determinant();
+        assert!((exact / exact_full - 0.5).abs() < 1e-9);
+        assert!(outline.width() > 0.0);
+    }
+
+    /// Columns of their own widths (#2192): the lines of each column
+    /// start at its own left edge and keep to its width; right to left,
+    /// the text starts in the right-hand column.
+    #[test]
+    fn uneven_columns_take_their_own_widths_and_order() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let text = "word ".repeat(400);
+        let lay = |para: &ParagraphStyle| {
+            f.layout(&TextRequest {
+                spans: &[span(&text)],
+                frame: Some(Size::new(100.0, 40.0)),
+                align: TextAlign::Left,
+                para,
+                on_path: None,
+            })
+        };
+        let uneven = ParagraphStyle {
+            columns: 2,
+            column_widths: vec![70.0, 20.0],
+            column_gutters: vec![10.0],
+            ..Default::default()
+        };
+        let l = lay(&uneven);
+        let starts: Vec<f64> = l.lines.iter().map(|b| b.edges[0]).collect();
+        let ends: Vec<f64> = l
+            .lines
+            .iter()
+            .map(|b| *b.edges.last().expect("edge"))
+            .collect();
+        let first_col: Vec<usize> = (0..starts.len()).filter(|&i| starts[i] < 1.0).collect();
+        let second_col: Vec<usize> = (0..starts.len()).filter(|&i| starts[i] > 79.0).collect();
+        assert!(
+            !first_col.is_empty() && !second_col.is_empty(),
+            "{starts:?}"
+        );
+        assert_eq!(
+            first_col.len() + second_col.len(),
+            starts.len(),
+            "{starts:?}"
+        );
+        assert!(
+            first_col.iter().all(|&i| ends[i] <= 70.0 + 1e-6),
+            "{ends:?}"
+        );
+        // The narrow column holds narrow lines.
+        assert!(second_col
+            .iter()
+            .all(|&i| ends[i] <= 100.0 + 1e-6 && ends[i] - starts[i] <= 20.0 + 1e-6));
+        // Right to left: the first line is in the right-hand column.
+        let rtl = lay(&ParagraphStyle {
+            columns: 2,
+            gutter: 10.0,
+            columns_right_to_left: true,
+            ..Default::default()
+        });
+        assert!(
+            (rtl.lines[0].edges[0] - 55.0).abs() < 1e-6,
+            "{:?}",
+            rtl.lines[0].edges[0]
+        );
+        let last = rtl.lines.last().expect("line");
+        assert!(last.edges[0] < 1.0, "{:?}", last.edges[0]);
+    }
+
+    /// Numbered bullets (#1443): each paragraph shows its number with the
+    /// suffix in place of the symbol, counting from the start set; with
+    /// the hanging indent off, the second line of a paragraph goes back
+    /// under the bullet.
+    #[test]
+    fn numbered_bullets_count_the_paragraphs() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let lay = |text: &str, para: &ParagraphStyle| {
+            f.layout(&TextRequest {
+                spans: &[span(text)],
+                frame: Some(Size::new(60.0, 200.0)),
+                align: TextAlign::Left,
+                para,
+                on_path: None,
+            })
+        };
+        let symbols = ParagraphStyle {
+            bullets: true,
+            ..Default::default()
+        };
+        let mut numbers = symbols.clone();
+        numbers.bullet.numbering = tracedraw_core::Numbering::Arabic;
+        numbers.bullet.start = 9;
+        // a, b, c: one glyph bullet each, or "9.", "10." and "11.".
+        let drawn = |para: &ParagraphStyle| {
+            f.glyph_layout(&TextRequest {
+                spans: &[span("a\nb\nc")],
+                frame: Some(Size::new(60.0, 200.0)),
+                align: TextAlign::Left,
+                para,
+                on_path: None,
+            })
+            .glyphs
+            .len()
+        };
+        let plain = drawn(&symbols);
+        let counted = drawn(&numbers);
+        assert_eq!(plain, 6);
+        assert_eq!(counted, 3 + 2 + 3 + 3);
+        // The bullet's distance from the frame moves the text along.
+        let mut off = symbols.clone();
+        off.bullet.offset = 4.0;
+        let x = |l: &TextLayout| l.lines[0].edges[0];
+        assert!((x(&lay("a", &off)) - x(&lay("a", &symbols)) - 4.0).abs() < 1e-6);
+        // Hanging off: the second line starts at the left indent.
+        let long = "word ".repeat(40);
+        let hang = lay(&long, &symbols);
+        let mut flat = symbols.clone();
+        flat.bullet.no_hanging = true;
+        let back = lay(&long, &flat);
+        assert!((hang.lines[1].edges[0] - symbols.bullet_indent).abs() < 1e-6);
+        assert!(
+            back.lines[1].edges[0].abs() < 1e-6,
+            "{}",
+            back.lines[1].edges[0]
+        );
+        // A list level sets the bullet and the text in by its indent, and
+        // without hanging the next lines go back under the bullet there
+        // (#3685).
+        let mut deep = symbols.clone();
+        deep.bullet.level = 2;
+        deep.bullet.level_indent = 5.0;
+        assert!((x(&lay("a", &deep)) - x(&lay("a", &symbols)) - 10.0).abs() < 1e-6);
+        deep.bullet.no_hanging = true;
+        let back = lay(&long, &deep);
+        assert!((back.lines[1].edges[0] - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn numbered_bullet_glyphs_advance_without_overlapping() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let mut numbers = ParagraphStyle {
+            bullets: true,
+            ..Default::default()
+        };
+        numbers.bullet.numbering = tracedraw_core::Numbering::Arabic;
+        numbers.bullet.start = 10;
+        // "10." (3 glyphs) + "a" (1 glyph) = 4 glyphs.
+        let layout = f.glyph_layout(&TextRequest {
+            spans: &[span("a")],
+            frame: Some(Size::new(60.0, 200.0)),
+            align: TextAlign::Left,
+            para: &numbers,
+            on_path: None,
+        });
+        assert_eq!(layout.glyphs.len(), 4);
+        let xs: Vec<f64> = layout.glyphs[..3]
+            .iter()
+            .map(|g| g.transform.as_coeffs()[4])
+            .collect();
+        assert!(
+            xs[0] < xs[1] && xs[1] < xs[2],
+            "bullet glyphs overlapped at {xs:?}"
+        );
+    }
+
     #[test]
     fn character_and_word_spacing_widen_the_text() {
         if !has_fonts() {
@@ -5951,7 +8301,7 @@ mod tests {
         let f = fonts();
         let measure = |para: &ParagraphStyle| {
             let l = f.layout(&TextRequest {
-                spans: &[span("a b c")],
+                spans: &[span("ab cd")],
                 frame: None,
                 align: TextAlign::Left,
                 para,
@@ -5968,17 +8318,48 @@ mod tests {
             word_spacing_pct: 300.0,
             ..Default::default()
         });
-        // Five characters, each one space wider; two spaces three times as
-        // wide.
+        // Character spacing goes after each letter but the one before
+        // the space (a, c and d: the letters' gaps and the end), never
+        // after the space itself (#2586); the space three times as wide.
         let space = f.measure(&span(" "), " ");
         assert!(
-            (wide - base - 5.0 * space).abs() < 1e-6,
+            (wide - base - 3.0 * space).abs() < 1e-6,
             "{base} {wide} {space}"
         );
         assert!(
-            (words - base - 4.0 * space).abs() < 1e-6,
+            (words - base - 2.0 * space).abs() < 1e-6,
             "{base} {words} {space}"
         );
+    }
+
+    #[test]
+    fn centred_lines_leave_out_the_spaces_they_end_with() {
+        // CorelDRAW centres "AAAAA " on its letters (#2586): the ending
+        // space, and the character spacing after the last letter, take no
+        // room, so every line shares the text's centre.
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let para = ParagraphStyle {
+            char_spacing_pct: 50.0,
+            ..Default::default()
+        };
+        let ink = |text: &str| {
+            let l = f.layout(&TextRequest {
+                spans: &[span(text)],
+                frame: None,
+                align: TextAlign::Center,
+                para: &para,
+                on_path: None,
+            });
+            l.path.bounding_box()
+        };
+        let plain = ink("HHH");
+        let spaced = ink("HHH  ");
+        assert!((plain.x0 - spaced.x0).abs() < 1e-9, "{plain:?} {spaced:?}");
+        // The letters sit evenly about the origin (H's bearings are equal).
+        assert!((plain.x0 + plain.x1).abs() < 0.05, "{plain:?}");
     }
 
     #[test]
@@ -5990,7 +8371,7 @@ mod tests {
         glyph.line_to((1.0, 2.0));
         glyph.line_to((2.0, 0.0));
         glyph.close_path();
-        let (scale, base) = drop_cap_placement(&glyph, 3.0, 5.0, -4.0, 3.0);
+        let (scale, base) = drop_cap_placement(&glyph, 3.0, 5.0, -4.0, 3.0, 1.0);
         assert!((base - (-14.0)).abs() < 1e-9, "{base}");
         assert!((base + 2.0 * scale - (-4.0 + 2.0)).abs() < 1e-9, "{scale}");
         if !has_fonts() {
@@ -6024,6 +8405,288 @@ mod tests {
             let right = l.edges.last().copied().unwrap_or(0.0);
             assert!(right <= 40.0 + 0.01, "line ends at {right}");
         }
+    }
+
+    /// A drop cap whose letter hangs below its baseline (g, y) keeps to
+    /// its set line count: scaled to its low top alone it hung into the
+    /// line after, which was narrowed too (#2979).
+    #[test]
+    fn a_drop_cap_with_a_descender_keeps_to_its_lines() {
+        let mut g = BezPath::new();
+        g.move_to((0.0, -1.0));
+        g.line_to((1.0, 2.0));
+        g.line_to((2.0, -1.0));
+        g.close_path();
+        // Top meets the first line's top, the ink ends 1 mm under the
+        // third baseline.
+        let (scale, base) = drop_cap_placement(&g, 3.0, 5.0, -4.0, 3.0, 1.0);
+        assert!((base + 2.0 * scale - (-2.0)).abs() < 1e-9, "{scale} {base}");
+        assert!((base - scale - (-15.0)).abs() < 1e-9, "{scale} {base}");
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        for word in ["ghjghj", "yghjg", "jfhfgh", "pfdhfd", "Ghjghj"] {
+            let words = format!(
+                "{word} dfhfgh fhfghf ghfghf fdhfdh dfhfgh fhfghf ghfghf \
+                 fdhfdh dfhfgh fhfghf ghfghf fdhfdh dfhfgh fhfghf ghfghf"
+            );
+            let lay = f.layout(&TextRequest {
+                spans: &[span(&words)],
+                frame: Some(Size::new(40.0, 100.0)),
+                align: TextAlign::Left,
+                para: &ParagraphStyle {
+                    drop_cap_lines: 3,
+                    ..Default::default()
+                },
+                on_path: None,
+            });
+            assert!(lay.lines.len() > 4, "{word}: {}", lay.lines.len());
+            let x = |i: usize| lay.lines[i].edges.first().copied().unwrap_or(0.0);
+            for i in 1..3 {
+                assert!(x(i) > 3.0, "{word}: line {i} starts at {}", x(i));
+            }
+            assert!(x(3) < 1.0, "{word}: line 3 starts at {}", x(3));
+        }
+    }
+
+    /// The letter of a drop cap is a character to click and select like
+    /// the others, for its colour or font (#2576): its caret edges span
+    /// the letter, and a click anywhere on it, below the first line too,
+    /// lands before or after it.
+    #[test]
+    fn a_drop_cap_letter_can_be_clicked_and_selected() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let words = "Words in a paragraph long enough to wrap over several lines.";
+        let lay = f.layout(&TextRequest {
+            spans: &[span(words)],
+            frame: Some(Size::new(40.0, 100.0)),
+            align: TextAlign::Left,
+            para: &ParagraphStyle {
+                drop_cap_lines: 3,
+                ..Default::default()
+            },
+            on_path: None,
+        });
+        let first = &lay.lines[0];
+        let (right, base, chars) = first.cap.expect("drop cap on the first line");
+        assert_eq!(chars, 1);
+        let (left, text_x) = (first.starts[0], first.edges[1]);
+        assert!(right - left > 3.0, "letter from {left} to {right}");
+        assert!((first.ends[0] - right).abs() < 1e-6);
+        assert!(
+            text_x >= right - 1e-6,
+            "text at {text_x}, letter to {right}"
+        );
+        assert!(base < lay.lines[1].baseline, "cap baseline {base}");
+        // The second line's band, on the letter's left and right halves.
+        let y = lay.lines[1].baseline + 0.5;
+        assert_eq!(lay.hit_char(Point::new(left + 0.2, y)), Some(0));
+        assert_eq!(lay.hit_char(Point::new(right - 0.2, y)), Some(1));
+        // Beside the letter, the second line's text.
+        assert!(lay.hit_char(Point::new(text_x + 5.0, y)).unwrap_or(0) > 1);
+        // Plain paragraphs keep no cap.
+        let plain = f.layout(&TextRequest {
+            spans: &[span(words)],
+            frame: Some(Size::new(40.0, 100.0)),
+            align: TextAlign::Left,
+            para: &ParagraphStyle::default(),
+            on_path: None,
+        });
+        assert!(plain.lines.iter().all(|l| l.cap.is_none()));
+    }
+
+    /// A drop cap never runs over the text beside it (#2575): an italic
+    /// letter whose ink leans past its advance gets the room of its ink,
+    /// and a larger word on the first line does not make the letter
+    /// larger than the room it was given.
+    #[test]
+    fn a_drop_cap_keeps_clear_of_the_text_beside_it() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let para = ParagraphStyle {
+            drop_cap_lines: 3,
+            ..Default::default()
+        };
+        let lay = |spans: &[TextSpan]| {
+            f.layout(&TextRequest {
+                spans,
+                frame: Some(Size::new(60.0, 100.0)),
+                align: TextAlign::Left,
+                para: &para,
+                on_path: None,
+            })
+        };
+        let italic = |t: &str| {
+            let mut s = span(t);
+            s.italic = true;
+            s
+        };
+        for letter in ["W", "V", "f", "T"] {
+            // The letter alone: its ink as the cap draws it.
+            let alone = lay(&[italic(letter)]);
+            let ink = alone.path.bounding_box();
+            let with_text = lay(&[italic(&format!(
+                "{letter}ords in a paragraph long enough to wrap over several lines."
+            ))]);
+            let first = &with_text.lines[0];
+            let (right, _, _) = first.cap.expect("cap");
+            assert!(
+                ink.x1 <= right + 1e-6,
+                "{letter}: ink to {} past {right}",
+                ink.x1
+            );
+            assert!(ink.x0 >= -1e-6, "{letter}: ink from {}", ink.x0);
+            for l in &with_text.lines[1..3] {
+                let x = l.starts.first().copied().unwrap_or(0.0);
+                assert!(x > ink.x1, "{letter}: line at {x}, ink to {}", ink.x1);
+            }
+            assert!(
+                first.edges[1] > ink.x1,
+                "{letter}: {} {}",
+                first.edges[1],
+                ink.x1
+            );
+        }
+        // A larger word on the first line: the letter keeps its size.
+        let plain = lay(&[span("Words in a paragraph long enough to wrap over lines.")]);
+        let mut big = span("BIG ");
+        big.size_pt = 20.0;
+        let mixed = lay(&[
+            span("Wo "),
+            big,
+            span("in a paragraph long enough to wrap."),
+        ]);
+        let cap_right = |l: &TextLayout| l.lines[0].cap.expect("cap").0;
+        assert!(
+            (cap_right(&plain) - cap_right(&mixed)).abs() < 1e-6,
+            "{} {}",
+            cap_right(&plain),
+            cap_right(&mixed)
+        );
+        assert!(mixed.lines[0].edges[1] > cap_right(&mixed));
+        // A letter with a combining accent drops whole: the accent is
+        // not left in the line, and both characters are the cap's.
+        let accented = lay(&[span("E\u{301}cole in a paragraph long enough to wrap.")]);
+        let first = &accented.lines[0];
+        let (right, base, chars) = first.cap.expect("cap");
+        assert_eq!(chars, 2);
+        assert!(first.edges[2] > right, "{} {right}", first.edges[2]);
+        let y = accented.lines[1].baseline + 0.5;
+        assert!(y > base);
+        assert_eq!(accented.hit_char(Point::new(right - 0.2, y)), Some(2));
+        let alone = lay(&[span("E\u{301}")]).path.bounding_box();
+        assert!(alone.x1 <= right + 1e-6, "{} {right}", alone.x1);
+    }
+
+    /// A drop cap with a descender (a g, y or j) keeps the lines its ink
+    /// hangs beside narrowed, past the lines it spans, as the video of
+    /// #2575 shows a "g" over the fourth line.
+    #[test]
+    fn a_drop_cap_descender_keeps_the_lines_below_clear() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let para = ParagraphStyle {
+            drop_cap_lines: 3,
+            ..Default::default()
+        };
+        let lay = |t: &str| {
+            let mut s = span(t);
+            s.bold = true;
+            f.layout(&TextRequest {
+                spans: &[s],
+                frame: Some(Size::new(40.0, 100.0)),
+                align: TextAlign::Left,
+                para: &para,
+                on_path: None,
+            })
+        };
+        for letter in ["g", "y", "j", "u"] {
+            let ink = lay(letter).path.bounding_box();
+            let text = lay(&format!(
+                "{letter}ood gkgd gjkkas gjhgkasd gkgkjad fsdg cfghffg cghf xcgd more words to wrap"
+            ));
+            assert!(text.lines.len() > 5, "{}", text.lines.len());
+            for l in &text.lines[1..] {
+                let left = l.starts.first().copied().unwrap_or(0.0);
+                if l.baseline + l.ascent > ink.y0 + 1e-6 {
+                    assert!(
+                        left > ink.x1,
+                        "{letter}: line at {} beside the ink down to {}, starts {left} < {}",
+                        l.baseline,
+                        ink.y0,
+                        ink.x1
+                    );
+                }
+            }
+            // The lines below the ink go back to the margin.
+            let last = text.lines.last().expect("lines");
+            assert!(
+                last.starts.first().copied().unwrap_or(9.0) < 1.0,
+                "{letter}"
+            );
+        }
+    }
+
+    /// A drop cap taller than its paragraph (#1995): the next paragraph
+    /// with a drop cap of its own starts below the letter instead of
+    /// putting its letter over it, and one without a drop cap has its
+    /// lines beside the letter narrowed as the paragraph's own are.
+    #[test]
+    fn a_drop_cap_taller_than_its_paragraph_keeps_the_next_one_clear() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let long = "Words in a paragraph long enough to wrap over several lines, \
+                    so the drop cap has room to span three of them.";
+        let text = format!("Short one.\n{long}");
+        let para = ParagraphStyle {
+            drop_cap_lines: 3,
+            ..Default::default()
+        };
+        let lay = |spans: &[TextSpan]| {
+            f.layout(&TextRequest {
+                spans,
+                frame: Some(Size::new(40.0, 100.0)),
+                align: TextAlign::Left,
+                para: &para,
+                on_path: None,
+            })
+        };
+        // Both with a drop cap: the second's first line comes after the
+        // three lines the first letter spans.
+        let both = lay(&[span(&text)]);
+        let first_of_second = both
+            .lines
+            .iter()
+            .position(|l| l.start_char >= 11)
+            .expect("second paragraph");
+        assert_eq!(first_of_second, 1);
+        let step = both.lines[1].baseline - both.lines[2].baseline;
+        let gap = both.lines[0].baseline - both.lines[1].baseline;
+        assert!(gap > 2.5 * step, "{gap} {step}");
+        // The second without one: its lines beside the letter start where
+        // the first paragraph's text does, the next ones at the margin.
+        let mut plain = span(long);
+        plain.paragraph = Some(Box::new(tracedraw_core::paragraphs::ParagraphFormat::of(
+            TextAlign::Left,
+            &ParagraphStyle::default(),
+        )));
+        let mixed = lay(&[span("Short one.\n"), plain]);
+        // The first line starts with the letter (#2576): its text after it.
+        let left = |i: usize| mixed.lines[i].edges[usize::from(i == 0)];
+        assert!(left(0) > 3.0, "{}", left(0));
+        assert!((left(1) - left(0)).abs() < 0.01, "{} {}", left(1), left(0));
+        assert!((left(2) - left(0)).abs() < 0.01, "{} {}", left(2), left(0));
+        assert!(left(3) < 0.5, "{}", left(3));
     }
 
     #[test]
@@ -6173,6 +8836,56 @@ mod tests {
         assert_eq!(l.caret(99), Some(c5));
     }
 
+    /// A type block: the words shared out between lines, each line as
+    /// wide as the frame, its letters a size of their own; a narrower
+    /// frame takes more lines; the characters keep their places.
+    #[test]
+    fn a_type_block_fills_the_frame_width_line_by_line() {
+        if !has_fonts() {
+            return;
+        }
+        use kurbo::Shape as _;
+        let f = fonts();
+        let s = span("TAKE IT EASY HOMIES WE ARE GOING TO OUTER SPACE");
+        let para = ParagraphStyle {
+            type_block: true,
+            ..ParagraphStyle::default()
+        };
+        let lay = |w: f64, h: f64| {
+            f.layout(&TextRequest {
+                spans: std::slice::from_ref(&s),
+                frame: Some(Size::new(w, h)),
+                align: TextAlign::Left,
+                para: &para,
+                on_path: None,
+            })
+        };
+        let l = lay(60.0, 80.0);
+        assert!(!l.overflow);
+        assert!(l.lines.len() >= 3, "{} lines", l.lines.len());
+        // Every line reaches across the frame.
+        for line in &l.lines {
+            let (a, b) = (line.starts.first().copied(), line.ends.last().copied());
+            let (Some(a), Some(b)) = (a, b) else { continue };
+            assert!(b - a > 60.0 * 0.93 && b - a <= 60.0 + 0.5, "line {a}..{b}");
+        }
+        // Lines of other sizes: the heights of the lines differ.
+        let tall: Vec<f64> = l.lines.iter().map(|x| x.ascent).collect();
+        let (lo, hi) = tall
+            .iter()
+            .fold((f64::MAX, 0.0f64), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        assert!(hi > lo * 1.2, "{tall:?}");
+        // The block stays inside the frame's height.
+        let b = l.path.bounding_box();
+        assert!(b.height() <= 80.0 + 2.0, "{b:?}");
+        // Narrower and taller: more lines.
+        let n = lay(30.0, 120.0);
+        assert!(n.lines.len() > l.lines.len(), "{} vs {}", n.lines.len(), l.lines.len());
+        // The characters keep their places: the lines cover them all.
+        let last = l.lines.last().map(|x| x.end_char).unwrap_or(0);
+        assert!(last + 1 >= s.text.chars().count(), "{last}");
+    }
+
     #[test]
     fn overflow_is_reported_and_fit_to_frame_fixes_it() {
         if !has_fonts() {
@@ -6288,6 +9001,7 @@ mod tests {
                 advance: 1.0,
                 x_offset: 0.0,
                 y_offset: 0.0,
+                shift_x: 0.0,
                 ch,
                 char_idx: i,
                 char_end: i + 1,
@@ -6297,6 +9011,8 @@ mod tests {
                 joins: false,
                 hyphen_after: None,
                 src: None,
+                spacing: 0.0,
+                kashida: 0,
             })
             .collect()
     }
@@ -6376,6 +9092,133 @@ mod tests {
             lines(&far, 10.0),
             vec!["ab\t".to_string(), "cd".to_string()]
         );
+    }
+
+    /// Kashida (#3827): each word stretches its best-ranked join, the
+    /// last of equal ones; the joins share the setting's part of the room
+    /// up to their most, the spaces taking the rest, and a line without
+    /// spaces gives them all of it. A face without a kashida stretches
+    /// nothing.
+    #[test]
+    fn a_justified_line_stretches_the_best_join_of_each_word() {
+        use tracedraw_core::document::Kashida;
+        // Two words of four letters, ranks after each letter.
+        let mut g = cells("abcd efgh");
+        for x in &mut g {
+            x.rtl = true;
+            x.level = 1;
+        }
+        for (i, r) in [(0, 8), (1, 2), (2, 8), (5, 4), (6, 4)] {
+            g[i].kashida = r;
+        }
+        let size = |_| 4.0;
+        let w = kashida_widths(&g, 9.0, Kashida::High, size, |_| true);
+        assert_eq!(w.iter().map(|k| k.0).collect::<Vec<_>>(), [1, 6]);
+        // High: all the room, up to 2.5 ems (10 mm) each.
+        assert!(w.iter().all(|k| (k.1 - 4.5).abs() < 1e-9), "{w:?}");
+        let w = kashida_widths(&g, 100.0, Kashida::High, size, |_| true);
+        assert!(w.iter().all(|k| (k.1 - 10.0).abs() < 1e-9), "{w:?}");
+        // Low: about a third, up to half an em.
+        let w = kashida_widths(&g, 3.0, Kashida::Low, size, |_| true);
+        let low: f64 = w.iter().map(|k| k.1).sum();
+        assert!(low > 0.0 && low < 3.0 * 0.5, "{w:?}");
+        assert!(kashida_widths(&g, 9.0, Kashida::Off, size, |_| true).is_empty());
+        assert!(kashida_widths(&g, 9.0, Kashida::High, size, |_| false).is_empty());
+        // No spaces: the one word takes the whole room, past its most.
+        let one: Vec<Glyph> = g[..4].to_vec();
+        let w = kashida_widths(&one, 30.0, Kashida::Low, size, |_| true);
+        assert_eq!(w.len(), 1);
+        assert!((w[0].1 - 30.0).abs() < 1e-9, "{w:?}");
+        // Never after a word's last letter, nor joining the next line.
+        let mut end = g.clone();
+        end[3].kashida = 1;
+        let w = kashida_widths(&end[..4], 4.0, Kashida::High, size, |_| true);
+        assert_eq!(w.iter().map(|k| k.0).collect::<Vec<_>>(), [1]);
+    }
+
+    /// Kashida (#3827) in a justified Arabic paragraph: the lines break
+    /// where they did, still fill the width, and each line but the last
+    /// stretches joins of connected letters with the face's kashida,
+    /// more for High than for Low; with it off nothing is stretched.
+    #[test]
+    fn justified_arabic_stretches_joins_with_kashida() {
+        if !has_fonts() {
+            return;
+        }
+        use tracedraw_core::document::Kashida;
+        let text = "كتب الطالب درسه في المدرسة الكبيرة ".repeat(6);
+        let width = 45.0;
+        let req = |para: &ParagraphStyle| -> (TextLayout, GlyphLayout) {
+            let spans = [span(&text)];
+            let r = TextRequest {
+                spans: &spans,
+                frame: Some(Size::new(width, 200.0)),
+                align: TextAlign::Justify,
+                para,
+                on_path: None,
+            };
+            (fonts().layout(&r), fonts().glyph_layout(&r))
+        };
+        let style = |k: Kashida| ParagraphStyle {
+            kashida: k,
+            ..ParagraphStyle::default()
+        };
+        let (off, off_g) = req(&style(Kashida::Off));
+        // A face with the letters and the kashida is needed.
+        let tatweel = fonts().glyph_layout(&TextRequest {
+            spans: &[span("\u{0640}")],
+            frame: None,
+            align: TextAlign::Left,
+            para: &ParagraphStyle::default(),
+            on_path: None,
+        });
+        let Some(t_id) = tatweel
+            .glyphs
+            .first()
+            .map(|g| g.glyph_id)
+            .filter(|id| *id != 0)
+        else {
+            return;
+        };
+        if off.lines.len() < 3 || off_g.glyphs.iter().any(|g| g.glyph_id == 0) {
+            return;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let stretched = |g: &GlyphLayout| -> Vec<(usize, f64)> {
+            g.glyphs
+                .iter()
+                .filter(|p| p.glyph_id == t_id && p.text.is_empty())
+                .map(|p| (p.char_idx, p.path.bounding_box().width()))
+                .collect()
+        };
+        assert!(stretched(&off_g).is_empty());
+        let mut total = Vec::new();
+        for k in [Kashida::Low, Kashida::High] {
+            let (lay, g) = req(&style(k));
+            let ranges = |l: &TextLayout| -> Vec<(usize, usize)> {
+                l.lines.iter().map(|b| (b.start_char, b.end_char)).collect()
+            };
+            assert_eq!(ranges(&lay), ranges(&off), "{k:?}");
+            for b in &lay.lines[..lay.lines.len() - 1] {
+                let lo = b.edges.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = b.edges.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    lo.abs() < 0.05 && (hi - width).abs() < 0.05,
+                    "{k:?} {lo} {hi}"
+                );
+            }
+            let s = stretched(&g);
+            assert!(s.len() >= lay.lines.len() - 1, "{k:?} {s:?}");
+            for (c, _) in &s {
+                let (a, b) = (chars[*c], chars[*c + 1]);
+                assert!(
+                    kashida::rank(a, b, false).is_some() || kashida::rank(a, b, true).is_some(),
+                    "{k:?}: no join between {a} and {b}"
+                );
+            }
+            total.push(s.iter().map(|x| x.1).sum::<f64>());
+        }
+        assert!(total[1] > total[0] && total[0] > 0.0, "{total:?}");
     }
 
     /// Chinese text has no spaces: justification spreads the room between
@@ -6654,6 +9497,40 @@ mod tests {
         assert!(r.x1 < end - 0.5, "{r:?} {end}");
     }
 
+    /// #4192: a text's own box comes from the cached outline box, moved as
+    /// its outline is, and matches the box of the outline itself for
+    /// artistic and paragraph text.
+    #[test]
+    fn a_text_box_is_measured_without_its_outline() {
+        if !has_fonts() {
+            return;
+        }
+        install();
+        for frame in [None, Some(tracedraw_core::geometry::Size::new(30.0, 20.0))] {
+            let s = tracedraw_core::document::Shape::new(
+                tracedraw_core::ShapeId(1),
+                tracedraw_core::ShapeKind::Text {
+                    spans: vec![span("Box 4192 gjq")],
+                    origin: Point::new(10.0, 20.0),
+                    frame,
+                    align: TextAlign::Left,
+                    para: ParagraphStyle::default(),
+                    on_path: None,
+                },
+            );
+            let fast = s.local_bounds();
+            let slow = s.local_path().bounding_box();
+            for (a, b) in [
+                (fast.x0, slow.x0),
+                (fast.y0, slow.y0),
+                (fast.x1, slow.x1),
+                (fast.y1, slow.y1),
+            ] {
+                assert!((a - b).abs() < 1e-9, "{frame:?}: {fast:?} {slow:?}");
+            }
+        }
+    }
+
     #[test]
     fn custom_hyphens_come_before_the_patterns() {
         hyphen::set_custom(vec![("zebracorn".into(), vec![3])]);
@@ -6715,6 +9592,58 @@ mod tests {
         assert!((right_end - 100.0).abs() < 0.05, "{right_end}");
         assert!(l.baselines[1].0 > 50.0);
         assert!((plain.baselines[1].1 - l.baselines[1].1 - 4.0).abs() < 1e-6);
+    }
+
+    /// The space before and after a paragraph in percent of the
+    /// character height, as the reference program gives them: before
+    /// 150 % is half a line more than the line spacing, after 131 % of
+    /// the paragraph above 1.31 lines more, at any size (#2613).
+    #[test]
+    fn paragraph_space_in_percent_of_the_character_height() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let gap = |size: f64, before: Option<f64>, after: Option<f64>| {
+            let mut sp = span("one\ntwo");
+            sp.size_pt = size;
+            let mut kind = tracedraw_core::ShapeKind::Text {
+                spans: vec![sp],
+                origin: Point::ZERO,
+                frame: Some(Size::new(100.0, 200.0)),
+                align: TextAlign::Left,
+                para: ParagraphStyle {
+                    space_after_pct: after,
+                    ..ParagraphStyle::default()
+                },
+                on_path: None,
+            };
+            tracedraw_core::paragraphs::edit_paragraph_formats(&mut kind, Some((4, 4)), |p| {
+                p.space_before_pct = before;
+            });
+            let tracedraw_core::ShapeKind::Text { spans, para, .. } = &kind else {
+                unreachable!()
+            };
+            let l = frame_layout(f, spans, para, 100.0);
+            assert_eq!(l.baselines.len(), 2);
+            l.baselines[0].1 - l.baselines[1].1
+        };
+        for size in [12.0, 30.0] {
+            let plain = gap(size, None, None);
+            assert!(plain > 0.0);
+            // 100 % before and 0 % after: no room.
+            assert!((gap(size, Some(100.0), Some(0.0)) - plain).abs() < 1e-6);
+            let before = gap(size, Some(150.0), None);
+            assert!(
+                (before - plain * 1.5).abs() < 1e-6,
+                "{size}: {before} {plain}"
+            );
+            let after = gap(size, None, Some(131.0));
+            assert!(
+                (after - plain * 2.31).abs() < 1e-6,
+                "{size}: {after} {plain}"
+            );
+        }
     }
 
     fn wrap_square(
@@ -7107,6 +10036,47 @@ mod tests {
         );
     }
 
+    /// A character moved sideways on text fitted to a path goes that far
+    /// along the path, turned with it: on a vertical path it goes up, not
+    /// off to the side (#3252).
+    #[test]
+    fn a_character_moved_sideways_on_a_path_moves_along_it() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((0.0, 100.0));
+        let tp = TextOnPath {
+            path: p,
+            ..Default::default()
+        };
+        let para = ParagraphStyle::default();
+        let box_of = |shift: f64| {
+            let mut a = span("I");
+            a.offset_x_pct = shift;
+            f.layout(&TextRequest {
+                spans: &[a],
+                frame: None,
+                align: TextAlign::Left,
+                para: &para,
+                on_path: Some(&tp),
+            })
+            .path
+            .bounding_box()
+        };
+        let still = box_of(0.0);
+        // Half the font size along the path.
+        let moved = box_of(50.0);
+        let size = span("I").size_pt * PT_MM;
+        assert!(
+            (moved.y0 - still.y0 - size / 2.0).abs() < 0.05,
+            "{still:?} {moved:?}"
+        );
+        assert!((moved.x0 - still.x0).abs() < 0.05, "{still:?} {moved:?}");
+    }
+
     fn on_path(f: &FontSystem, text: &str, tp: &TextOnPath, align: TextAlign) -> BezPath {
         let s = span(text);
         f.layout(&TextRequest {
@@ -7258,6 +10228,42 @@ mod tests {
     }
 
     #[test]
+    fn radial_letters_line_up_with_the_middle_of_the_path() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        // An L: along the bottom, then up the right side. Near its start
+        // the middle of the box is up and to the right, on the side the
+        // letters stand on, so a radial letter leans its top towards it;
+        // a turned one stands straight on the flat bottom.
+        let mut l = BezPath::new();
+        l.move_to((0.0, 0.0));
+        l.line_to((100.0, 0.0));
+        l.line_to((100.0, 100.0));
+        let mut tp = TextOnPath {
+            path: l,
+            ..Default::default()
+        };
+        let straight = f.outline(&[span("I")]).path.bounding_box();
+        let turned = on_path(f, "I", &tp, TextAlign::Left).bounding_box();
+        assert!((turned.width() - straight.width()).abs() < 1e-6);
+        tp.orientation = PathTextOrientation::Radial;
+        let radial = on_path(f, "I", &tp, TextAlign::Left);
+        let b = radial.bounding_box();
+        assert!(b.width() > straight.width() + 1.0, "{b:?}");
+        // The highest point is right of the lowest one.
+        let pts: Vec<Point> = radial
+            .elements()
+            .iter()
+            .filter_map(|e| e.end_point())
+            .collect();
+        let top = pts.iter().copied().fold(pts[0], |a, p| if p.y > a.y { p } else { a });
+        let bottom = pts.iter().copied().fold(pts[0], |a, p| if p.y < a.y { p } else { a });
+        assert!(top.x > bottom.x, "{top:?} {bottom:?}");
+    }
+
+    #[test]
     fn a_text_refitted_to_another_path_of_the_same_kind_is_laid_out_again() {
         if !has_fonts() {
             return;
@@ -7363,12 +10369,42 @@ mod tests {
     /// Selawik lacks ("Ĉ") and without one it has (U+0336).
     const QUICKSAND: &[u8] = include_bytes!("../testdata/Quicksand-VF.ttf");
 
-    fn system_with(files: &[&[u8]]) -> FontSystem {
+    pub(crate) fn system_with(files: &[&[u8]]) -> FontSystem {
         let mut db = fontdb::Database::new();
         for f in files {
             db.load_font_data(f.to_vec());
         }
         FontSystem::from_db(db)
+    }
+
+    /// #4192: a drawing of thousands of labels keeps every label's
+    /// outline, and the count of points kept follows what is held.
+    #[test]
+    fn thousands_of_labels_stay_shaped() {
+        let f = system_with(&[SELAWIK]);
+        let family = f.families().first().cloned().expect("family");
+        let labels: Vec<[TextSpan; 1]> = (0..3000)
+            .map(|k| [TextSpan::new(&format!("R{k}"), &family, 8.0)])
+            .collect();
+        static PARA: std::sync::LazyLock<ParagraphStyle> =
+            std::sync::LazyLock::new(ParagraphStyle::default);
+        fn req(spans: &[TextSpan; 1]) -> TextRequest<'_> {
+            TextRequest {
+                spans: spans.as_slice(),
+                frame: None,
+                align: TextAlign::Left,
+                para: &PARA,
+                on_path: None,
+            }
+        }
+        let mut points = 0;
+        for l in &labels {
+            points += f.outline_cached(&req(l)).elements().len().max(1);
+        }
+        let c = f.cache.lock().expect("cache");
+        assert_eq!(c.len(), labels.len());
+        assert!(c.contains_key(&FontSystem::cache_key(&req(&labels[0]))));
+        assert_eq!(f.cached_points.load(Ordering::Relaxed), points);
     }
 
     /// The bounding box of each subpath of `path`, in order.
@@ -7649,6 +10685,42 @@ mod tests {
         out
     }
 
+    /// Text set in a colour font made only of pictures (as Noto Color
+    /// Emoji: CBDT, no glyf table) was drawn as nothing on screen, in
+    /// print and in PDF files: its letters come from a font that draws
+    /// them now.
+    #[test]
+    fn text_in_a_picture_only_font_is_drawn_from_another_font() {
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        // Its outlines' table renamed to the colour bitmaps' one (the
+        // tables sorted again by the new name table).
+        let mut font = SELAWIK.to_vec();
+        let n = usize::from(u16::from_be_bytes([font[4], font[5]]));
+        for (from, to) in [(b"glyf", b"CBDT"), (b"loca", b"CBLC"), (b"gvar", b"zvar")] {
+            if let Some(at) = (0..n)
+                .map(|i| 12 + 16 * i)
+                .find(|at| &font[*at..*at + 4] == from)
+            {
+                font[at..at + 4].copy_from_slice(to);
+            }
+        }
+        let pictures = with_names(
+            &font,
+            &[
+                (3, 1, 0x409, 1, utf16("Picture Emoji")),
+                (3, 1, 0x409, 2, utf16("Regular")),
+                (3, 1, 0x409, 4, utf16("Picture Emoji")),
+                (3, 1, 0x409, 6, utf16("PictureEmoji")),
+            ],
+        );
+        let f = system_with(&[&pictures, QUICKSAND]);
+        assert!(f.has_family("Picture Emoji"), "{:?}", f.families());
+        let layout = f.outline(&[TextSpan::new("Hello", "Picture Emoji", 24.0)]);
+        let b = layout.path.bounding_box();
+        assert!(layout.path.elements().len() > 10, "nothing drawn");
+        assert!(b.width() > 10.0, "{b:?}");
+    }
+
     /// A font that names its family in Chinese only in the GBK code page
     /// (Windows encoding 3), as older Chinese fonts do, is found by that
     /// name as well as its English one, and not reported missing (#860,
@@ -7695,6 +10767,76 @@ mod tests {
             f.face_for("FZHei-B01", false, false)
         );
         assert!(f.family_info("方正黑体_GBK").is_some());
+    }
+
+    /// A font that names itself only in the GBK code page (every record
+    /// Windows encoding 3, no Unicode and no Macintosh English name), as
+    /// the older "_GBK" Chinese fonts do, is not left out: the font
+    /// database drops a face it finds no family name for, so such a font
+    /// was reported missing although installed (#1238). Loaded from a
+    /// file in a folder, from data and through `add_fonts` alike.
+    #[test]
+    fn fonts_named_only_in_a_code_page_are_installed() {
+        let gbk = |s: &str| -> Vec<u8> {
+            // Kept as 16-bit values: one-byte characters get a zero high byte.
+            let mut out = Vec::new();
+            for c in s.chars() {
+                let b = encoding_rs::GBK.encode(&c.to_string()).0.into_owned();
+                if b.len() == 1 {
+                    out.push(0);
+                }
+                out.extend_from_slice(&b);
+            }
+            out
+        };
+        let font = with_names(
+            SELAWIK,
+            &[
+                (3, 3, 0x804, 1, gbk("方正黑体_GBK")),
+                (3, 3, 0x804, 2, gbk("Regular")),
+                (3, 3, 0x804, 4, gbk("方正黑体_GBK")),
+                (3, 3, 0x804, 6, gbk("FZHTK--GBK1-0")),
+            ],
+        );
+        // The font database alone does not take it.
+        let mut plain = fontdb::Database::new();
+        plain.load_font_data(font.clone());
+        assert_eq!(plain.len(), 0);
+
+        let mut db = fontdb::Database::new();
+        let ids = load_source(&mut db, fontdb::Source::Binary(Arc::new(font.clone())));
+        assert_eq!(ids.len(), 1);
+        let face = db.face(ids[0]).expect("face");
+        assert_eq!(face.families[0].0, "方正黑体_GBK");
+        assert_eq!(face.post_script_name, "FZHTK--GBK1-0");
+        assert_eq!(face.weight, fontdb::Weight::NORMAL);
+        let f = FontSystem::from_db(db);
+        assert!(f.has_family("方正黑体_GBK"));
+        assert_eq!(f.substitute("方正黑体_GBK"), None);
+        assert!(f.face_for("方正黑体_GBK", false, false).is_some());
+        assert!(f.family_info("方正黑体_GBK").is_some());
+
+        // In a font folder.
+        let dir = std::env::temp_dir().join(format!("td_gbk_names_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("sub"));
+        std::fs::write(dir.join("sub").join("FZHTK.TTF"), &font).expect("write");
+        std::fs::write(dir.join("Selawik.ttf"), SELAWIK).expect("write");
+        let mut db = fontdb::Database::new();
+        db.load_fonts_dir(&dir);
+        assert_eq!(db.len(), 1, "only the font the database names");
+        load_code_page_named_in(&mut db, std::slice::from_ref(&dir));
+        assert_eq!(db.len(), 2);
+        // Twice adds nothing.
+        load_code_page_named_in(&mut db, std::slice::from_ref(&dir));
+        assert_eq!(db.len(), 2);
+        assert!(FontSystem::from_db(db).has_family("方正黑体_GBK"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Supplied by the application.
+        let f = FontSystem::empty();
+        let added = f.add_fonts(vec![font]);
+        assert_eq!(added, vec!["方正黑体_GBK".to_string()]);
+        assert!(f.has_family("方正黑体_GBK"));
     }
 
     /// `font` named `names` (name id, text; Windows English records)
@@ -7777,6 +10919,10 @@ mod tests {
         assert_eq!(names, ["Regular", "Bold"]);
         assert!(selawik.faces[1].weight >= 600 && !selawik.faces[1].italic);
         assert!(!selawik.embedded && !selawik.symbol);
+        // What the Font Manager's collections remember each face by, and
+        // fonts loaded from memory are none of the system's (#867).
+        assert_eq!(selawik.face_keys, ["Selawik-Bold", "Selawik-Regular"]);
+        assert!(!selawik.system);
         let quicksand = f.family_info("Quicksand").expect("installed");
         assert_eq!(quicksand.kind, FontKind::Variable);
         assert_eq!(quicksand.faces.len(), 1);
@@ -9372,6 +12518,29 @@ mod font_folders {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The system's font folders are left out of the filter's Folders,
+    /// unless one was added to the font libraries (#867).
+    #[test]
+    fn the_filter_folders_leave_out_the_systems() {
+        use std::path::PathBuf;
+        let p = |s: &str| PathBuf::from(s);
+        let found = vec![
+            p("/home/u/My Fonts"),
+            p("/usr/share/fonts"),
+            p("/usr/share/fonts/truetype/dejavu"),
+            p("/usr/local/share/fonts"),
+        ];
+        let system = [p("/usr/share/fonts"), p("/usr/local/share/fonts")];
+        assert_eq!(
+            without_system_folders(found.clone(), &[p("/home/u/My Fonts")], &system),
+            vec![p("/home/u/My Fonts")]
+        );
+        assert_eq!(
+            without_system_folders(found, &[p("/usr/local/share/fonts")], &system),
+            vec![p("/home/u/My Fonts"), p("/usr/local/share/fonts")]
+        );
+    }
+
     /// The system's font folders are read once: the font list asks for
     /// them with every family it looks at, and reading them parses the
     /// whole fontconfig configuration on Linux (1.4 ms on a small one,
@@ -9388,6 +12557,51 @@ mod font_folders {
         }
         let cached = t.elapsed();
         assert!(cached < std::time::Duration::from_millis(100), "{cached:?}");
+    }
+
+    /// #2741: Creative Cloud's Adobe Fonts folders, and its font files
+    /// with no extension load while its other files are left.
+    #[test]
+    fn adobe_fonts_with_no_extension_are_loaded() {
+        use std::path::PathBuf;
+        let env = |name: &str| -> Option<String> {
+            match name {
+                "APPDATA" => Some("C:\\Users\\me\\AppData\\Roaming".into()),
+                _ => None,
+            }
+        };
+        let livetype = PathBuf::from("C:\\Users\\me\\AppData\\Roaming")
+            .join("Adobe")
+            .join("CoreSync")
+            .join("plugins")
+            .join("livetype");
+        assert_eq!(
+            adobe_font_dirs(&env),
+            vec![livetype.join(".r"), livetype.join("r")]
+        );
+        let mac = adobe_font_dirs(&|name| (name == "HOME").then(|| "/Users/me".to_string()));
+        assert!(mac[0].ends_with("Library/Application Support/Adobe/CoreSync/plugins/livetype/.r"));
+        assert!(starts_a_font(b"OTTO...."));
+        assert!(starts_a_font(&[0, 1, 0, 0, 0]));
+        assert!(!starts_a_font(b"<?xml"));
+        assert!(!starts_a_font(b"OT"));
+
+        let dir = std::env::temp_dir().join(format!("tracedraw-adobe-{}", std::process::id()));
+        let r = dir.join(".r");
+        std::fs::create_dir_all(&r).unwrap();
+        let font = include_bytes!("../../../apps/tracedraw/assets/fonts/Selawik-Regular.ttf");
+        std::fs::write(r.join("28419"), font).unwrap();
+        std::fs::write(r.join("manifest"), b"<?xml version=\"1.0\"?>").unwrap();
+        let mut db = fontdb::Database::new();
+        let dirs = vec![r.clone(), dir.join("r")];
+        assert_eq!(load_font_files_in(&mut db, &dirs), 1);
+        assert!(db
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| n.starts_with("Selawik"))));
+        // Already loaded: not added twice.
+        assert_eq!(load_font_files_in(&mut db, &dirs), 0);
+        assert_eq!(db.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The system's folders are the ones the font database reads, so a
@@ -9497,5 +12711,28 @@ mod font_folders {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod family_spelling {
+    use super::*;
+
+    /// A family named without its spaces, as PDF files name fonts
+    /// ("RobotoFlex" for Roboto Flex), draws in that family, not in a
+    /// stand-in with other widths (#2323).
+    #[test]
+    fn a_family_spelt_without_spaces_is_found() {
+        const ROBOTO_FLEX: &[u8] = include_bytes!("../testdata/RobotoFlex-subset.ttf");
+        const QUICKSAND: &[u8] = include_bytes!("../testdata/Quicksand-VF.ttf");
+        let mut db = fontdb::Database::new();
+        db.load_font_data(QUICKSAND.to_vec());
+        db.load_font_data(ROBOTO_FLEX.to_vec());
+        let f = FontSystem::from_db(db);
+        let own = f.face_for("Roboto Flex", false, false);
+        assert!(own.is_some());
+        assert_eq!(f.face_for("RobotoFlex", false, false), own);
+        assert_eq!(f.face_for("roboto-flex", false, false), own);
+        assert_ne!(f.face_for("Quicksand", false, false), own);
     }
 }

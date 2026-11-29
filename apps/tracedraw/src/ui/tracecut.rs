@@ -8,6 +8,7 @@
 //! The preset row and the preview are adapted from the Sign & Cut window
 //! kit of #170 by LaMka21.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::{App, Units};
 use crate::i18n::tr;
 use crate::theme::Tokens;
@@ -38,6 +39,10 @@ const SCORED: Color32 = Color32::from_rgb(
     crate::tracecut_make::GROOVE_COLOR.1,
     crate::tracecut_make::GROOVE_COLOR.2,
 );
+/// Eyelets' guide line and grommets in the preview (#2759).
+const GUIDE: Color32 = Color32::from_rgb(0x33, 0x33, 0xFF);
+const GROMMET_METAL: Color32 = Color32::from_rgb(0xB8, 0xBC, 0xC2);
+const GROMMET_SHINE: Color32 = Color32::from_rgb(0xE6, 0xE9, 0xED);
 /// The status line under the preview.
 const STRIP: Color32 = Color32::from_rgb(0xFF, 0xF4, 0xB0);
 
@@ -117,7 +122,7 @@ fn tool_list(app: &mut App, ui: &mut Ui, st: &mut TraceCutState) {
             if ui
                 .add_sized(
                     [LIST_W - 8.0, 24.0],
-                    egui::Button::selectable(on, tr(t.key())),
+                    crate::ui::btn_icons::Ib::selectable(on, t.key()),
                 )
                 .rich_tip(crate::ui::tips::keyed(t.key()))
                 .clicked()
@@ -127,6 +132,7 @@ fn tool_list(app: &mut App, ui: &mut Ui, st: &mut TraceCutState) {
                 st.worked = None;
                 st.preset_edit = false;
                 st.preset_name.clear();
+                st.load_shown_preset();
                 app.settings.tracecut.tool = t;
             }
         }
@@ -140,6 +146,20 @@ fn tool_pane(app: &mut App, ui: &mut Ui, st: &mut TraceCutState, width: f32) -> 
     ui.add_space(4.0);
     preset_row(ui, st);
     ui.add_space(4.0);
+    if st.tool == ToolId::LaserOutput {
+        // The laser layers of the selection, found again only when the
+        // drawing, the selection or the grouping changes.
+        let of = (
+            app.engine.revision(),
+            st.settings.laser.spec.group_by,
+            app.tracecut_targets(),
+        );
+        if st.laser_keys_of.as_ref() != Some(&of) {
+            let items = app.tracecut_laser_items(of.1);
+            st.laser_keys = tracedraw_tracecut::laser::layer_keys(&items);
+            st.laser_keys_of = Some(of);
+        }
+    }
     let before = st.settings.clone();
     // A long list of settings scrolls; the preview keeps its room.
     let max_h = (ui.available_height() * 0.5).max(120.0);
@@ -164,10 +184,26 @@ fn tool_pane(app: &mut App, ui: &mut Ui, st: &mut TraceCutState, width: f32) -> 
             st.settings.tray.height = b.height();
         }
     }
-    if action == Some(crate::ui::tracecut_cut::Action::TestCut) {
-        let plot = app.tracecut_test_job(&st.settings.plotter);
-        let s = st.settings.plotter.clone();
-        app.tracecut_output(&s, &plot, Some(ui.ctx().clone()));
+    use crate::ui::tracecut_cut::Action;
+    match action {
+        Some(Action::TestCut) => {
+            let plot = app.tracecut_test_job(&st.settings.plotter);
+            let s = st.settings.plotter.clone();
+            app.tracecut_output(&s, &plot, Some(ui.ctx().clone()));
+        }
+        Some(Action::LaserFrame) => {
+            let s = st.settings.laser.clone();
+            app.tracecut_laser_frame(&s, Some(ui.ctx().clone()));
+        }
+        Some(Action::LaserTest) => {
+            let s = st.settings.laser.clone();
+            app.tracecut_laser_test(&s, Some(ui.ctx().clone()));
+        }
+        Some(Action::LaserDxf) => {
+            let s = st.settings.laser.clone();
+            app.tracecut_laser_dxf(&s);
+        }
+        None => {}
     }
     if st.settings != before {
         // A setting changed: the result shown is not this one's.
@@ -294,20 +330,20 @@ fn preset_row(ui: &mut Ui, st: &mut TraceCutState) {
         );
         let named = !st.preset_name.trim().is_empty();
         if ui
-            .add_enabled(named, egui::Button::new(tr("tracecut.preset_save")))
+            .add_enabled(named, crate::ui::btn_icons::Ib::new("tracecut.preset_save"))
             .clicked()
         {
             let name = st.preset_name.clone();
             st.presets.save_preset(tool, &name, &st.settings);
         }
         if ui
-            .add_enabled(named, egui::Button::new(tr("tracecut.preset_delete")))
+            .add_enabled(named, crate::ui::btn_icons::Ib::new("tracecut.preset_delete"))
             .clicked()
         {
             let name = st.preset_name.clone();
             st.presets.delete_preset(tool, &name);
         }
-        if ui.button(tr("tracecut.preset_reset")).clicked() {
+        if ui.ibutton("tracecut.preset_reset").clicked() {
             st.settings.reset(tool);
             st.worked = None;
         }
@@ -514,6 +550,11 @@ fn full_extent(scene: &Scene) -> Option<tracedraw_core::geometry::Rect> {
     for (a, b) in &scene.moves {
         add(*a);
         add(*b);
+    }
+    for (q, d) in &scene.rings {
+        let r = d * 0.9;
+        add(Point::new(q.x - r, q.y - r));
+        add(Point::new(q.x + r, q.y + r));
     }
     e
 }
@@ -842,6 +883,52 @@ fn preview(
         draw(path, Stroke::new(2.5, MARKED));
     }
     let shown = rect.expand(8.0);
+    // Where the eyelets go, dashed (#2759).
+    for path in &scene.guides {
+        if zoomed && !visible(path.bounding_box()) {
+            continue;
+        }
+        let mut pts: Vec<Pos2> = Vec::new();
+        tracedraw_core::geometry::flatten(path, tol, &mut |el| match el {
+            PathEl::MoveTo(q) => {
+                if pts.len() > 1 {
+                    p.extend(egui::Shape::dashed_line(
+                        &pts,
+                        Stroke::new(1.0, GUIDE),
+                        5.0,
+                        4.0,
+                    ));
+                }
+                pts.clear();
+                pts.push(to(q));
+            }
+            PathEl::LineTo(q) => pts.push(to(q)),
+            PathEl::ClosePath => {
+                if let Some(a) = pts.first().copied() {
+                    pts.push(a);
+                }
+            }
+            _ => {}
+        });
+        if pts.len() > 1 {
+            p.extend(egui::Shape::dashed_line(
+                &pts,
+                Stroke::new(1.0, GUIDE),
+                5.0,
+                4.0,
+            ));
+        }
+    }
+    // Eyelets as grommets: a metal flange round the hole, at their size.
+    for (q, d) in &scene.rings {
+        let a = to(*q);
+        let hole = (d / 2.0 * s) as f32;
+        let flange = (hole * 1.8).max(hole + 2.0).max(4.0);
+        if !shown.expand(flange).contains(a) {
+            continue;
+        }
+        draw_grommet(&p, a, hole.max(1.5), flange);
+    }
     for q in &scene.points {
         let a = to(*q);
         if shown.contains(a) {
@@ -873,6 +960,25 @@ fn preview(
         );
     }
     view
+}
+
+/// One grommet at `at`: a metal ring of radius `flange` with a shine on
+/// its upper left, and the hole of radius `hole` showing the white box.
+fn draw_grommet(p: &egui::Painter, at: Pos2, hole: f32, flange: f32) {
+    let rim = Stroke::new(1.0, Color32::from_gray(80));
+    p.circle(at, flange, GROMMET_METAL, rim);
+    let band = (flange - hole).max(1.0);
+    if band >= 3.0 {
+        // The rolled edge: a lighter ring half way across the flange.
+        let mid = hole + band * 0.5;
+        p.circle_stroke(at, mid, Stroke::new((band * 0.35).max(1.0), GROMMET_SHINE));
+        p.circle_stroke(
+            at + Vec2::new(band * 0.08, band * 0.08),
+            mid,
+            Stroke::new(0.8, Color32::from_gray(140)),
+        );
+    }
+    p.circle(at, hole, Color32::WHITE, rim);
 }
 
 /// A calculation's result, to read beside the preview.
@@ -1152,6 +1258,26 @@ mod tests {
         assert_eq!(app.engine.history_labels().0.len(), before + 1);
         app.open_tracecut();
         assert!(matches!(&app.dialog, Dialog::TraceCut(st) if st.settings.tray == kept));
+    }
+
+    /// d#3234: the preset list shows the preset chosen last, and its
+    /// settings are the ones loaded, when the window opens on a tool and
+    /// when another tool is picked. They stayed the defaults.
+    #[test]
+    fn the_preset_shown_is_the_one_loaded() {
+        let mut st = TraceCutState::new(ToolId::FindDuplicates);
+        let mut s = crate::tracecut::ToolSettings::default();
+        s.tray.width = 1234.0;
+        assert!(st.presets.save_preset(ToolId::FoldedTray, "Shop", &s));
+        st.tool = ToolId::FoldedTray;
+        assert_ne!(st.settings.tray.width, 1234.0);
+        st.load_shown_preset();
+        assert_eq!(st.settings.tray.width, 1234.0);
+        // A tool with no preset chosen keeps its settings.
+        let before = st.settings.clone();
+        st.tool = ToolId::FindDuplicates;
+        st.load_shown_preset();
+        assert_eq!(st.settings, before);
     }
 
     #[test]

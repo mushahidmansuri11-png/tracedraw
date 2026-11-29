@@ -97,6 +97,9 @@ pub struct SystemPrefs {
     pub text_scale_known: bool,
     /// The system's contrast setting could be read.
     pub contrast_known: bool,
+    /// The desktop asks programs for dark windows (#2748): the theme
+    /// is then a dark one until another is picked.
+    pub dark: bool,
 }
 
 impl Default for SystemPrefs {
@@ -106,6 +109,7 @@ impl Default for SystemPrefs {
             high_contrast: None,
             text_scale_known: false,
             contrast_known: false,
+            dark: false,
         }
     }
 }
@@ -167,13 +171,14 @@ fn update(p: SystemPrefs) {
     READ.notify_all();
     if changed {
         log::info!(
-            "system text size {:.0} %, high contrast {}",
+            "system text size {:.0} %, high contrast {}, dark mode {}",
             p.text_scale * 100.0,
             if p.high_contrast.is_some() {
                 "on"
             } else {
                 "off"
-            }
+            },
+            if p.dark { "on" } else { "off" }
         );
         if let Some(ctx) = CONTEXT.get() {
             ctx.request_repaint();
@@ -281,19 +286,105 @@ pub fn colors_from(output: &str) -> ContrastColors {
     }
 }
 
+/// A value of a registry key, as [`reg_listing`] prints it.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegValue {
+    Dword(u32),
+    Text(String),
+}
+
+/// The values of a key in the layout `reg query` prints ("    Name
+/// REG_DWORD    0x96", "    Name    REG_SZ    text"), which the readers
+/// above take. Other kinds of value are left out.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn reg_listing(values: &[(String, RegValue)]) -> String {
+    let mut out = String::new();
+    for (name, value) in values {
+        match value {
+            RegValue::Dword(v) => out.push_str(&format!("    {name}    REG_DWORD    0x{v:x}\n")),
+            RegValue::Text(t) => out.push_str(&format!("    {name}    REG_SZ    {t}\n")),
+        }
+    }
+    out
+}
+
+/// The values of `key` under HKEY_CURRENT_USER (as `reg query` prints
+/// them), read with the registry functions; `None` when the key is not
+/// there. Reading them takes microseconds: this used to start
+/// `reg.exe` (and the console host Windows gives it) three times every
+/// [`EVERY_SECS`] seconds, for as long as TraceDraw ran, which slowed
+/// the whole computer on some (d#2961, d#2670, d#2729).
 #[cfg(windows)]
 fn reg_query(key: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    // No console window flashes up.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("reg")
-        .args(["query", key])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_EXPAND_SZ, REG_SZ,
+    };
+    let path = key.strip_prefix(r"HKCU\").unwrap_or(key);
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey: HKEY = 0;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string and `hkey` is
+    // written by the call; the key is closed below.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide.as_ptr(), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+    {
+        return None;
+    }
+    let mut values = Vec::new();
+    let mut name = vec![0u16; 256];
+    let mut data = vec![0u8; 1024];
+    let mut index = 0;
+    loop {
+        let mut name_len = name.len() as u32;
+        let mut data_len = data.len() as u32;
+        let mut kind = 0u32;
+        // SAFETY: the buffers are as long as the lengths passed say.
+        let r = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                name.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                &mut kind,
+                data.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        if r == ERROR_MORE_DATA {
+            // A longer name or value: the buffers grow and it is read
+            // again (a name is at most 16383 characters).
+            name.resize(16384, 0);
+            data.resize((data_len as usize).max(data.len() * 2), 0);
+            continue;
+        }
+        if r != ERROR_SUCCESS {
+            break;
+        }
+        index += 1;
+        let n = String::from_utf16_lossy(&name[..name_len as usize]);
+        let bytes = &data[..(data_len as usize).min(data.len())];
+        match kind {
+            REG_DWORD if bytes.len() >= 4 => values.push((
+                n,
+                RegValue::Dword(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+            )),
+            REG_SZ | REG_EXPAND_SZ => {
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|u| *u != 0)
+                    .collect();
+                values.push((n, RegValue::Text(String::from_utf16_lossy(&units))));
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: `hkey` was opened above.
+    unsafe { RegCloseKey(hkey) };
+    Some(reg_listing(&values))
 }
 
 #[cfg(windows)]
@@ -309,13 +400,30 @@ fn read_now() -> SystemPrefs {
                 .map(|o| colors_from(&o))
                 .unwrap_or(ContrastColors::BLACK)
         });
+    let dark = reg_query(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .is_some_and(|o| windows_apps_dark(&o));
     SystemPrefs {
         text_scale,
         high_contrast,
         // The value is missing while the text size was never changed.
         text_scale_known: true,
         contrast_known: contrast.is_some(),
+        dark,
     }
+}
+
+/// Whether the Personalize key `reg query` printed asks for dark apps:
+/// `AppsUseLightTheme` is 0 (#2748). Missing means light.
+pub fn windows_apps_dark(output: &str) -> bool {
+    output.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("AppsUseLightTheme")
+            && words.next() == Some("REG_DWORD")
+            && words
+                .next()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                == Some(0)
+    })
 }
 
 /// The output of `program` with `args`, when it ran and succeeded.
@@ -371,6 +479,7 @@ fn read_now() -> SystemPrefs {
         // macOS has no system text size for programs of this kind.
         text_scale_known: false,
         contrast_known: read.is_some(),
+        dark: read.is_some_and(|(_, dark)| dark),
     }
 }
 
@@ -447,6 +556,31 @@ pub fn kde_contrast_scheme(kdeglobals: &str) -> bool {
     })
 }
 
+/// Whether a free desktop asks for dark windows (#2748), from the most
+/// to the least direct reading: the desktop portal's colour scheme (1
+/// prefers dark, 2 prefers light, 0 no preference), GNOME's
+/// `color-scheme` ('prefer-dark'), then the name of the GTK theme or of
+/// KDE's colour scheme ("Adwaita-dark", "BreezeDark").
+pub fn linux_dark(
+    portal: Option<u32>,
+    color_scheme: Option<&str>,
+    gtk_theme: Option<&str>,
+    kde_scheme: Option<&str>,
+) -> bool {
+    match portal {
+        Some(1) => return true,
+        Some(2) => return false,
+        _ => {}
+    }
+    let named_dark = |name: &str| name.to_ascii_lowercase().contains("dark");
+    match color_scheme.map(gsettings_value) {
+        Some("prefer-dark") => return true,
+        Some("prefer-light") => return false,
+        _ => {}
+    }
+    gtk_theme.map(gsettings_value).is_some_and(named_dark) || kde_scheme.is_some_and(named_dark)
+}
+
 /// The desktop's settings on Linux and the other free systems.
 #[cfg(not(any(
     windows,
@@ -516,13 +650,26 @@ fn read_now() -> SystemPrefs {
         (None, None) => None,
         (p, o) => Some(p == Some(1) || o == Some(true)),
     };
-    // The portal's colour scheme: 1 prefers dark.
-    let dark = portal("color-scheme") == Some(1);
+    let portal_scheme = portal("color-scheme");
+    // The desktop's own settings only when the portal has no answer, as
+    // each one runs a program.
+    let dark = if matches!(portal_scheme, Some(1) | Some(2)) {
+        portal_scheme == Some(1)
+    } else if kde {
+        linux_dark(None, None, None, kde_general(&kdeglobals, "ColorScheme"))
+    } else {
+        let scheme = gsettings("org.gnome.desktop.interface", "color-scheme");
+        let theme = gsettings("org.gnome.desktop.interface", "gtk-theme");
+        linux_dark(None, scheme.as_deref(), theme.as_deref(), None)
+    };
+    // High contrast follows the portal's scheme alone, as before.
+    let contrast_dark = portal_scheme == Some(1);
     SystemPrefs {
         text_scale: text.unwrap_or(1.0),
-        high_contrast: (contrast == Some(true)).then(|| ContrastColors::for_dark(dark)),
+        high_contrast: (contrast == Some(true)).then(|| ContrastColors::for_dark(contrast_dark)),
         text_scale_known: text.is_some(),
         contrast_known: contrast.is_some(),
+        dark,
     }
 }
 
@@ -542,6 +689,7 @@ pub fn parse_android(answer: &str) -> Option<SystemPrefs> {
         high_contrast: contrast.then(|| ContrastColors::for_dark(dark)),
         text_scale_known: true,
         contrast_known: true,
+        dark,
     })
 }
 
@@ -562,6 +710,7 @@ fn read_now() -> SystemPrefs {
         high_contrast: a.contrast.then(|| ContrastColors::for_dark(a.dark)),
         text_scale_known: a.font_px.is_some(),
         contrast_known: true,
+        dark: a.dark,
     }
 }
 
@@ -612,6 +761,82 @@ mod tests {
         assert_eq!(ContrastColors::for_dark(true), ContrastColors::BLACK);
         assert_eq!(ContrastColors::for_dark(false), ContrastColors::WHITE);
         assert!(!ContrastColors::WHITE.is_dark());
+    }
+
+    /// d#2961: the values read from the registry itself come out as
+    /// `reg query` printed them, so text size, high contrast, its colours
+    /// and dark mode read as before, without starting a program.
+    #[test]
+    fn registry_values_read_as_reg_printed_them() {
+        let v = |n: &str, x: RegValue| (n.to_string(), x);
+        let acc = reg_listing(&[v("TextScaleFactor", RegValue::Dword(150))]);
+        assert_eq!(text_scale_from(&acc), 1.5);
+        let contrast = reg_listing(&[
+            v("Flags", RegValue::Text("127".into())),
+            v(
+                "High Contrast Scheme",
+                RegValue::Text("High Contrast #1".into()),
+            ),
+        ]);
+        assert!(high_contrast_on(&contrast));
+        assert!(!high_contrast_on(&reg_listing(&[v(
+            "Flags",
+            RegValue::Text("126".into())
+        )])));
+        let colors = colors_from(&reg_listing(&[
+            v("Hilight", RegValue::Text("26 235 255".into())),
+            v("HilightText", RegValue::Text("0 0 0".into())),
+            v("Window", RegValue::Text("0 0 0".into())),
+        ]));
+        assert_eq!(colors.highlight, [26, 235, 255]);
+        assert_eq!(colors.highlight_text, [0, 0, 0]);
+        assert_eq!(colors.window_text, ContrastColors::BLACK.window_text);
+        assert!(windows_apps_dark(&reg_listing(&[
+            v("SystemUsesLightTheme", RegValue::Dword(1)),
+            v("AppsUseLightTheme", RegValue::Dword(0)),
+        ])));
+        assert!(!windows_apps_dark(&reg_listing(&[v(
+            "AppsUseLightTheme",
+            RegValue::Dword(1)
+        )])));
+        assert_eq!(reg_listing(&[]), "");
+    }
+
+    /// #2748: the desktop's dark mode on Windows and the free desktops.
+    #[test]
+    fn the_desktop_dark_mode_is_read() {
+        let key = "\r\nHKEY_CURRENT_USER\\...\\Personalize\r\n    AppsUseLightTheme    REG_DWORD    0x0\r\n    SystemUsesLightTheme    REG_DWORD    0x1\r\n";
+        assert!(windows_apps_dark(key));
+        assert!(!windows_apps_dark(
+            "    AppsUseLightTheme    REG_DWORD    0x1"
+        ));
+        assert!(!windows_apps_dark(
+            "    SystemUsesLightTheme    REG_DWORD    0x0"
+        ));
+        assert!(!windows_apps_dark(""));
+        assert!(linux_dark(Some(1), None, None, None));
+        assert!(!linux_dark(Some(2), Some("'prefer-dark'"), None, None));
+        assert!(linux_dark(Some(0), Some("'prefer-dark'"), None, None));
+        assert!(!linux_dark(
+            None,
+            Some("'prefer-light'"),
+            Some("'Adwaita-dark'"),
+            None
+        ));
+        assert!(linux_dark(
+            None,
+            Some("'default'"),
+            Some("'Adwaita-dark'"),
+            None
+        ));
+        assert!(linux_dark(None, None, None, Some("BreezeDark")));
+        assert!(!linux_dark(
+            None,
+            Some("'default'"),
+            Some("'Adwaita'"),
+            Some("BreezeLight")
+        ));
+        assert!(!linux_dark(None, None, None, None));
     }
 
     /// Linux (#1412): GNOME's text scaling factor and high contrast

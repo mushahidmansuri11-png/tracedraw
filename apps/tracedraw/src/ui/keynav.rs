@@ -50,6 +50,10 @@ fn combos_id() -> Id {
     Id::new("keynav_combos")
 }
 
+fn illustrated_rows_id() -> Id {
+    Id::new("keynav_illustrated_rows")
+}
+
 /// What the navigation keeps between frames.
 #[derive(Clone, Default, Debug)]
 struct State {
@@ -157,6 +161,23 @@ pub fn note_menu_row(ctx: &Context, id: Id, submenu: bool) {
     ctx.data_mut(|d| {
         d.get_temp_mut_or_default::<Noted<(Id, bool)>>(rows_id())
             .add(pass, (id, submenu))
+    });
+}
+
+/// Name an illustrated list row for both accessibility and typing ahead.
+pub fn name_illustrated_row(response: &egui::Response, label: String, selected: bool) {
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            response.enabled(),
+            selected,
+            &label,
+        )
+    });
+    let pass = response.ctx.cumulative_pass_nr();
+    response.ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Noted<(Id, String)>>(illustrated_rows_id())
+            .add(pass, (response.id, label))
     });
 }
 
@@ -589,6 +610,11 @@ fn alt_alone(ctx: &Context, st: &mut State) -> bool {
                 }
                 st.alt_down = m.alt;
             }
+            // Alt itself arrives as a key press too (after the change of
+            // the modifiers on Windows): it is not another key.
+            Event::Key {
+                key, pressed: true, ..
+            } if crate::shortcuts::is_modifier(*key) => {}
             Event::Key { pressed: true, .. }
             | Event::PointerButton { pressed: true, .. }
             | Event::MouseWheel { .. }
@@ -643,11 +669,13 @@ fn bar_keys(ctx: &Context, st: &mut State, titles: &Titles, at: usize) {
             }
             open(st, i);
         } else if ctx.input(|i| {
-            i.events
-                .iter()
-                .any(|e| matches!(e, Event::Key { pressed: true, .. }))
+            i.events.iter().any(|e| {
+                matches!(e, Event::Key { key, pressed: true, .. }
+                    if !crate::shortcuts::is_modifier(*key))
+            })
         }) {
-            // Any other key (a shortcut) leaves the bar and does its work.
+            // Any other key (a shortcut) leaves the bar and does its work;
+            // Shift, Ctrl or Alt alone do not.
             st.bar = None;
         }
     }
@@ -1001,7 +1029,7 @@ pub fn highlighted(ctx: &Context) -> Option<String> {
         .map(|(_, name, _)| name)
 }
 
-/// The text drawn in each row of the pop-up `popup` this frame, and
+/// The name of each row of the pop-up `popup` this frame, and
 /// which row shows as chosen: the one named like the combo box's
 /// `shown` value, else the one filled with the selection colour.
 fn row_labels(
@@ -1040,9 +1068,19 @@ fn row_labels(
             }
         }
     });
+    let pass = ctx.cumulative_pass_nr();
+    let illustrated = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Noted<(Id, String)>>(illustrated_rows_id())
+            .seen(pass)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
     let mut out: Vec<(Id, String, bool)> = rows
         .iter()
         .map(|(id, r)| {
+            if let Some((_, label)) = illustrated.iter().rfind(|(row, _)| row == id) {
+                return (*id, label.clone(), false);
+            }
             let mut parts: Vec<&(egui::Pos2, String)> =
                 texts.iter().filter(|(p, _)| r.contains(*p)).collect();
             parts.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
@@ -1084,14 +1122,14 @@ pub struct ComboBox {
 impl ComboBox {
     pub fn from_label(label: impl Into<egui::WidgetText>) -> Self {
         Self {
-            inner: egui::ComboBox::from_label(label),
+            inner: egui::ComboBox::from_label(label).popup_style(list_style()),
             shown: String::new(),
         }
     }
 
     pub fn from_id_salt(id_salt: impl egui::AsIdSalt) -> Self {
         Self {
-            inner: egui::ComboBox::from_id_salt(id_salt),
+            inner: egui::ComboBox::from_id_salt(id_salt).popup_style(list_style()),
             shown: String::new(),
         }
     }
@@ -1124,6 +1162,97 @@ impl ComboBox {
         self
     }
 
+    /// Display a drawing in place of the selected text, while keeping the
+    /// selected name for accessibility and the list's keyboard highlight.
+    pub fn show_preview<R>(
+        mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        paint: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>> {
+        // Reserve the height of an illustrated toolbar control. The arrow
+        // and the sample share the combo box's single click and focus target.
+        self.inner = self
+            .inner
+            .selected_text(egui::RichText::new(" ").size(17.0))
+            .icon(|_, _, _, _| {});
+        let shown = self.shown.clone();
+        let ir = self.show_ui(ui, add);
+        let response = &ir.response;
+        response.widget_info(|| {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), label);
+            info.current_text_value = Some(shown.clone());
+            info
+        });
+        if ui.is_rect_visible(response.rect) {
+            use crate::theme::{theme, Theme, Tokens};
+
+            let group = &ui.visuals().widgets;
+            let open = egui::Popup::is_id_open(ui.ctx(), response.id.with("popup"));
+            let state = if open {
+                &group.open
+            } else {
+                ui.style().interact(response)
+            };
+            // Cover the standard combo frame, including its hover expansion.
+            let frame = response.rect.expand(state.expansion);
+            let sample = egui::Rect::from_min_max(
+                frame.min + egui::vec2(2.0, 2.0),
+                frame.max - egui::vec2(20.0, 2.0),
+            );
+            let arrow =
+                egui::Rect::from_min_max(egui::pos2(sample.right(), frame.top()), frame.max);
+            let ink = Tokens::icon();
+            let high_contrast = theme() == Theme::HighContrast;
+            let active = open || response.is_pointer_button_down_on();
+            let outer_fill = if high_contrast {
+                state.weak_bg_fill
+            } else if active {
+                Tokens::button().lerp_to_gamma(ink, 0.18)
+            } else if response.hovered() {
+                Tokens::button().lerp_to_gamma(ink, 0.10)
+            } else {
+                Tokens::button()
+            };
+            let preview_fill = if high_contrast {
+                outer_fill
+            } else {
+                Tokens::control_fill()
+            };
+            let ink = if high_contrast {
+                state.text_color()
+            } else {
+                ink
+            };
+            let painter = ui.painter();
+            painter.rect_filled(frame, state.corner_radius, outer_fill);
+            painter.rect_filled(sample, 2, preview_fill);
+            if high_contrast || response.has_focus() && !response.hovered() && !open {
+                let stroke = if high_contrast {
+                    state.bg_stroke
+                } else {
+                    egui::Stroke::new(1.0, Tokens::text_dim())
+                };
+                painter.rect_stroke(frame, state.corner_radius, stroke, egui::StrokeKind::Inside);
+            }
+
+            let center = arrow.center();
+            let chevron = [
+                egui::vec2(-2.75, -1.25),
+                egui::vec2(0.0, 1.25),
+                egui::vec2(2.75, -1.25),
+            ];
+            painter.add(egui::Shape::line(
+                chevron.into_iter().map(|p| center + p).collect(),
+                egui::Stroke::new(1.0, ink),
+            ));
+            paint(painter, sample.shrink2(egui::vec2(2.0, 0.0)), ink);
+        }
+        ir
+    }
+
     pub fn show_ui<R>(
         self,
         ui: &mut egui::Ui,
@@ -1137,6 +1266,29 @@ impl ComboBox {
         });
         combo_keys(ui.ctx(), &ir.response, shown);
         ir
+    }
+}
+
+/// The style of a combo box's list (#3491): the rows' resting frame has
+/// no edge, so a row's name stands where it stands lit or chosen. egui
+/// leaves a frameless row's padding short by the edge's width, so with
+/// an edge of 1 point every name moved a point as the pointer went over
+/// it. The chosen row keeps its fill and the lit one its accent edge.
+pub fn list_style() -> egui::style::StyleModifier {
+    egui::style::StyleModifier::new(|s: &mut egui::Style| {
+        s.visuals.widgets.inactive.bg_stroke.width = 0.0;
+    })
+}
+
+/// How tall a combo box's list may be before it scrolls, in points, for
+/// a window `screen` points tall (#3492): seven tenths of it, at least
+/// egui's 200, so a list that fits the window shows whole, with no
+/// scroll bar.
+pub fn list_height(screen: f32) -> f32 {
+    if screen.is_finite() {
+        (screen * 0.7).max(200.0).round()
+    } else {
+        200.0
     }
 }
 
@@ -1389,6 +1541,32 @@ mod tests {
         assert!(!egui::Popup::is_any_open(&ctx));
     }
 
+    /// Alt arrives as a key press of its own too, after the change of the
+    /// modifiers (Windows): pressed and let go alone it still lights the
+    /// menu bar, and Shift alone does not let the bar go (#3198).
+    #[test]
+    fn alt_as_a_key_press_still_lights_the_menu_bar() {
+        let ctx = crate::theme::ui_context();
+        let mut app = app_with_shapes();
+        keys(&ctx, &mut app, Vec::new());
+        window(
+            &ctx,
+            &mut app,
+            vec![press(Key::AltLeft, Modifiers::ALT)],
+            Modifiers::ALT,
+        );
+        window(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+        assert_eq!(bar_focus(&ctx), Some(0));
+        window(
+            &ctx,
+            &mut app,
+            vec![press(Key::ShiftLeft, Modifiers::SHIFT)],
+            Modifiers::SHIFT,
+        );
+        window(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+        assert_eq!(bar_focus(&ctx), Some(0), "Shift alone keeps the bar lit");
+    }
+
     /// On a window too narrow for the whole menu bar, Alt and the access
     /// key of a menu under » open » with that menu open in it, its first
     /// row lit, as on a wide bar.
@@ -1522,6 +1700,34 @@ mod tests {
         assert_ne!(app.selection_bounds(), before);
     }
 
+    /// Alt+E opens the Edit menu like the other titles' letters (Alt+E,
+    /// N clones); it edits a symmetry only while an object with one is
+    /// selected (#2881).
+    #[test]
+    fn alt_e_opens_the_edit_menu() {
+        let ctx = crate::theme::ui_context();
+        let mut app = app_with_shapes();
+        keys(&ctx, &mut app, Vec::new());
+        let e = titles(&ctx).keys[1];
+        assert_eq!(e, 'e', "Edit's access key");
+        keys(&ctx, &mut app, vec![press(Key::E, Modifiers::ALT)]);
+        assert_eq!(open_menu(&ctx), Some(1), "Edit");
+        assert!(app.symmetry_edit.is_none());
+        key(&ctx, &mut app, Key::Escape);
+        key(&ctx, &mut app, Key::Escape);
+        assert_eq!(open_menu(&ctx), None);
+        // With a symmetry selected Alt+E edits it and opens no menu.
+        app.create_symmetry();
+        app.finish_symmetry_edit();
+        assert!(app.selected_symmetry().is_some());
+        assert!(app.symmetry_edit.is_none());
+        keys(&ctx, &mut app, Vec::new());
+        assert_eq!(open_menu(&ctx), None, "before");
+        keys(&ctx, &mut app, vec![press(Key::E, Modifiers::ALT)]);
+        assert_eq!(open_menu(&ctx), None);
+        assert!(app.symmetry_edit.is_some());
+    }
+
     /// The arrows never nudge the selection while a menu of the bar is
     /// open.
     #[test]
@@ -1596,6 +1802,11 @@ mod tests {
             seen.iter().any(|s| s.starts_with(&tr("menu.edit.paste"))),
             "{seen:?}"
         );
+        // Paste in View is lit with nothing copied here: what another
+        // program copied pastes too.
+        assert!(app.clipboard.is_none());
+        let in_view = format!("{} Ctrl+Shift+V", tr("menu.edit.paste_in_view"));
+        assert!(seen.iter().any(|s| s.ends_with(&in_view)), "{seen:?}");
         // Up from the first lit row goes round to the last one.
         key(&ctx, &mut app, Key::ArrowUp);
         assert_eq!(lit(&ctx), *seen.last().expect("rows"));
@@ -1700,6 +1911,98 @@ mod tests {
         let focus = ctx.memory(|m| m.focused()).expect("a row lit");
         assert_eq!(in_view(focus), Some(true), "and back to the first");
         key(&ctx, &mut app, Key::Escape);
+    }
+
+    /// A combo box's list (#3491, #3492): a row's name does not move as
+    /// the pointer goes over it or off it, and a list of 16 rows in a
+    /// window 600 points tall shows whole, no row scrolled out of it.
+    #[test]
+    fn a_combo_list_keeps_its_names_still_and_shows_whole() {
+        let ctx = crate::theme::ui_context();
+        ctx.set_visuals(crate::theme::visuals());
+        ctx.all_styles_mut(|s| s.spacing.combo_height = list_height(600.0));
+        let names: Vec<String> = (1..=16).map(|i| format!("Row {i}")).collect();
+        let mut value = 2usize;
+        let run = |value: &mut usize, events: Vec<Event>, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                frame(ui.ctx(), false);
+                egui::Area::new(Id::new("rows_bar"))
+                    .fixed_pos(egui::pos2(50.0, 20.0))
+                    .show(ui.ctx(), |ui| {
+                        ComboBox::from_id_salt("rows")
+                            .selected_text(names[*value].clone())
+                            .show_ui(ui, |ui| {
+                                for (i, n) in names.iter().enumerate() {
+                                    ui.selectable_value(value, i, n);
+                                }
+                            });
+                    });
+                end_frame(ui.ctx());
+            });
+            out.textures_delta.clear();
+            // Where each name is painted.
+            let mut at = std::collections::HashMap::new();
+            for c in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &c.shape {
+                    at.insert(t.galley.text().to_string(), t.pos + t.galley.rect.min.to_vec2());
+                }
+            }
+            at
+        };
+        let mut t = 0.0;
+        let mut step = |value: &mut usize, events: Vec<Event>| {
+            t += 0.1;
+            run(value, events, t)
+        };
+        step(&mut value, Vec::new());
+        let combo = {
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|d| {
+                d.get_temp_mut_or_default::<Noted<Combo>>(combos_id())
+                    .seen(pass)
+                    .next()
+                    .cloned()
+            })
+            .expect("combo noted")
+        };
+        egui::Popup::open_id(&ctx, combo.popup);
+        let mut rest = step(&mut value, Vec::new());
+        for _ in 0..3 {
+            rest = step(&mut value, Vec::new());
+        }
+        assert!(egui::Popup::is_id_open(&ctx, combo.popup));
+        // Every row whole inside the list.
+        let rows = rows_of(&ctx, combo.popup);
+        assert_eq!(rows.len(), 16, "{rows:?}");
+        let area = ctx.memory(|m| m.area_rect(combo.popup)).expect("list");
+        for (_, r) in &rows {
+            assert!(area.top() <= r.top() + 1.0 && r.bottom() - 1.0 <= area.bottom(), "{r:?} {area:?}");
+        }
+        // The pointer over a row, then over the chosen one: no name moves.
+        let row5 = rows[5].1.center();
+        let mut lit = rest.clone();
+        for _ in 0..3 {
+            lit = step(&mut value, vec![Event::PointerMoved(row5)]);
+        }
+        for n in ["Row 6", "Row 3", "Row 10"] {
+            let (a, b) = (rest.get(n).copied(), lit.get(n).copied());
+            assert!(a.is_some() && a == b, "{n}: {a:?} then {b:?}");
+        }
+        let row2 = rows[2].1.center();
+        for _ in 0..3 {
+            lit = step(&mut value, vec![Event::PointerMoved(row2)]);
+        }
+        assert_eq!(rest.get("Row 3"), lit.get("Row 3"));
+        assert_eq!(rest.get("Row 6"), lit.get("Row 6"));
     }
 
     const FRUIT: [&str; 6] = ["Apple", "Banana", "Blueberry", "Cherry", "Date", "Elder"];

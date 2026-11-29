@@ -28,10 +28,10 @@ its result are one undo step. Checked by
 | Weld | 2 | one object covering all of them | nothing |
 | Trim | 2 | the target without what the sources cover | the sources |
 | Intersect | 2 | the area all of them share | the sources and the target |
-| Simplify | 1 | each object without what objects above it cover | the objects, changed in place |
+| Simplify | 1 | each object without what objects above it cover; a group's objects each by itself (the objects in front of it in the group cut it too), the group kept with their own fills; each object read by the area it fills, so a curve filled with the nonzero rule, or text, gets no holes where its contours overlap | the objects, changed in place |
 | Front Minus Back | 2 | the front object without the ones behind (its attributes) | nothing |
 | Back Minus Front | 2 | the back object without the ones in front (its attributes) | nothing |
-| Boundary | 1 | an outline around the selection (the target's attributes) | every object |
+| Boundary | 1 | an outline around the selection, with no fill and the target's outline (a hairline if it has none) (#2640) | every object |
 
 The result goes on top of the active layer and becomes the selection; an
 empty result changes nothing and the status bar says so. Each operation
@@ -75,6 +75,9 @@ Combine of open curves gives one open curve with a subpath for each;
 a closed object combined with them keeps its subpaths closed, so they
 still fill and Break Apart gives them back as closed curves
 (`command::tests::combining_open_curves_keeps_them_open`).
+The combined object is selected afterwards, in whatever order the parts
+were picked; picked from the top down, nothing was left selected
+(`ops::curves_and_target_tests::combine_selects_the_result_whatever_the_picking_order`).
 
 When the object whose attributes the result takes is a group: Trim, Front
 Minus Back and Back Minus Front cut each object of the group on its own,
@@ -84,31 +87,16 @@ of the group's first object with a fill. The result took the group's own
 attributes, none, and showed only in Wireframe (#539,
 `back_minus_front_with_a_group_keeps_each_objects_colours`).
 
-## Shape Builder
-
-Object > Shaping > Shape Builder (two or more closed objects selected;
-open curves take no part) cuts the objects into every separate region
-they make together, as Divide does, and waits for the hand
-(`shape_builder.rs`). A bar over the top of the drawing has **Join**,
-**Delete**, **Done** and **Cancel** (Esc).
-
-- Join: a drag (finger, pen or mouse) over regions joins every region its
-  path passes over into one; the path is followed in steps of 3 pixels
-  so a quick drag skips none. Swept regions are hatched in the accent
-  colour while the drag lasts.
-- Delete (the button, or Alt held, also the Alt button of the touch
-  keys): the regions a drag crosses are removed when it ends, and a tap
-  on a region removes it.
-- Each gesture changes the regions shown; nothing in the drawing changes
-  until **Done**, which replaces the objects by the regions that are left
-  in one undo step, "Shape Builder". A region takes the fill, outline and
-  opacity of the frontmost object that covers it, a joined one those of
-  the region the drag began on. **Done** with nothing joined or removed,
-  **Cancel** and Esc leave the drawing as it was.
-- One closed object, or only open curves, gives the status line "Open
-  curves take no part here..." and no builder.
-
-Tests: `shape_builder::tests`.
+Objects of one group, selected inside it (Ctrl+click or in the Objects
+docker): Weld, Trim, Intersect, Front Minus Back, Back Minus Front and
+Boundary leave what they make in that group, where the object that
+keeps its attributes was (above it when it stays, as Boundary's
+objects do), with the group's other objects kept and the group where it
+was in the stacking order; Combine likewise makes its curve in the
+group, where the bottom object was. One undo step. The result went on
+top of the layer, out of the group, and Combine did nothing (#2640,
+`shaping_tests::shaping_objects_of_a_group_leaves_the_result_in_the_group`,
+`shaping_tests::combine_inside_a_group_keeps_the_result_in_the_group`).
 
 ## Curves
 

@@ -50,11 +50,14 @@
   Clear Crop Area.
 - Bitmaps > Crop to Frame (with a clip frame holding one picture alone
   selected, as the Crop tool and Crop Bitmap make): the picture's pixels
-  outside the frame's box are cut away. A frame that is a rectangle
-  along the picture's sides then lets the picture go: a free picture in
-  the clip frame's place, where it showed, with the transparency and
-  opacity the picture inside kept; any other frame stays, holding the
-  smaller picture. One undo step (#1913,
+  outside the frame's box are cut away and the frame lets the picture
+  go: a free picture in the clip frame's place, where it showed, with
+  the transparency and opacity the picture inside kept. A frame that is
+  not a rectangle along the picture's sides (a piece of a Knife cut, an
+  oval, a turned frame) makes the pixels outside its outline
+  see-through first, a pixel partly inside keeping that share of its
+  opacity (`tracedraw_io::picture_crop::mask_picture`). The frame's own
+  fill and outline go with the frame. One undo step (#1913,
   `crop_tool::tests::crop_to_frame_frees_the_picture`).
 - Not done: turning the crop area.
 
@@ -181,6 +184,21 @@
   object under the start point when nothing is selected. Objects become
   curves; an object that vanishes completely is deleted. Objects whose
   bounds the band does not touch are left alone.
+- The band is smoothed (#2831): the pointer's points are taken as a
+  hand drew them, shaking by up to two screen pixels, so the line
+  through them is first thinned (points within the tolerance of the
+  line through their neighbours are left out, Ramer-Douglas-Peucker)
+  and fitted with few curves, within two pixels or a twentieth of the
+  nib's width when that is more. The round nib's band is that line's
+  stroke as curves (round caps and joins, its own overlaps merged), so
+  the edge it leaves in an object keeps the band's arcs: smooth, with
+  few nodes, the object's own curves outside the band untouched. The
+  band of the raw points was a polygon that followed every shake and
+  left an edge of many short sides. The square nib follows the fitted
+  line too. Dragged with a pen and the round nib, the band still
+  follows the pressure (`shaping::eraser_band`,
+  `shaping::tests::the_eraser_band_is_smooth_and_leaves_few_nodes`,
+  `shape_tool::eraser_tests::a_shaky_eraser_drag_leaves_a_smooth_edge_with_few_nodes`).
 - Click: erases a dot of the nib's size.
 - Double-click an object: deletes it whole.
 - A clip frame is erased through its frame (#1672), as Crop and the
@@ -195,8 +213,17 @@
   objects erased
   (`shape_tool::eraser_tests::a_clip_frame_is_erased_through_its_frame`,
   `shape_tool::eraser_tests::a_clip_frame_under_the_pointer_is_erased_and_one_erased_away_goes`).
-- Bitmaps and groups are not erased (erasing bitmaps by masking is not
-  implemented).
+- A picture (#3043) loses its pixels along the nib's line, its colours
+  kept: each pixel's alpha goes down by the nib's amount at the
+  distance of its middle from the line (`shape_tool::SoftNib`): fully
+  within Hardness of the radius (property bar, 0 to 100 %, 50 % at
+  first), then fading to nothing at the edge (a smoothstep), times
+  Strength (0 to 100 %, 100 % at first, the most taken of a pixel). The
+  nib is round on pictures. The picture keeps its size, place, pixel
+  count and bitmap effects; erased again, the alpha goes down again.
+  Both values are kept with the tool's other choices
+  (`shape_tool::soft_eraser_tests::the_eraser_fades_a_picture_out_along_the_nib`).
+- Groups are not erased.
 
 ## Checks
 

@@ -111,6 +111,9 @@ pub struct ShownFrame {
     pub editing: bool,
     /// The text does not fit (drawn red, with a tab below).
     pub overflow: bool,
+    /// The frame holds no text, none flows into it and it is not being
+    /// edited: the screen shows a hint in it (#2524).
+    pub empty_hint: bool,
 }
 
 /// The factors of an axis-aligned scale by positive amounts (with any
@@ -165,11 +168,199 @@ fn resized_kind(s: &Shape, t: Affine) -> Option<ShapeKind> {
     })
 }
 
+/// The table kind of `s` (a table whose transform is an axis-aligned
+/// scale) resized to the image of its page-space box under `t`: the rows
+/// and columns grow or shrink in proportion, and the cells' text keeps its
+/// size, spacing and margins, as paragraph text does (#2433).
+fn resized_table(s: &Shape, t: Affine) -> Option<ShapeKind> {
+    axis_scale(s.transform)?;
+    let ShapeKind::Table(table) = &s.kind else {
+        return None;
+    };
+    let w: f64 = table.col_widths.iter().sum();
+    let h: f64 = table.row_heights.iter().sum();
+    if !(w > 1e-9 && h > 1e-9) {
+        return None;
+    }
+    // The grid, local space: from the left edge, down from the top edge.
+    let grid = Rect::new(
+        table.rect.x0,
+        table.rect.y1 - h,
+        table.rect.x0 + w,
+        table.rect.y1,
+    );
+    let to_new = t * s.transform;
+    let page = Rect::from_points(
+        to_new * Point::new(grid.x0, grid.y0),
+        to_new * Point::new(grid.x1, grid.y1),
+    );
+    let back = s.transform.inverse();
+    let new = Rect::from_points(
+        back * Point::new(page.x0, page.y0),
+        back * Point::new(page.x1, page.y1),
+    );
+    let (kx, ky) = (new.width() / w, new.height() / h);
+    if !(kx.is_finite() && ky.is_finite() && kx > 0.0 && ky > 0.0) {
+        return None;
+    }
+    let mut table = table.clone();
+    for c in &mut table.col_widths {
+        *c = (*c * kx).max(0.1);
+    }
+    for r in &mut table.row_heights {
+        *r = (*r * ky).max(0.1);
+    }
+    let w: f64 = table.col_widths.iter().sum();
+    let h: f64 = table.row_heights.iter().sum();
+    table.rect = Rect::new(new.x0, new.y1 - h, new.x0 + w, new.y1);
+    Some(ShapeKind::Table(table))
+}
+
+/// The kind of `s` (a text fitted to a path) with its letters scaled by
+/// the scale `t` instead of the text and its path (#2962): the path stays
+/// where it is, so the text stays on the curve it was fitted to, bigger or
+/// smaller, as far from it in proportion. A side handle's scale is the
+/// letters' scale; a corner's (or any scale on both axes) gives the
+/// geometric mean of the two.
+fn resized_fitted_text(s: &Shape, t: Affine) -> Option<ShapeKind> {
+    let (sx, sy) = axis_scale(t)?;
+    let ShapeKind::Text {
+        spans,
+        origin,
+        frame,
+        align,
+        para,
+        on_path: Some(on_path),
+    } = &s.kind
+    else {
+        return None;
+    };
+    let k = if (sx - 1.0).abs() < 1e-9 {
+        sy
+    } else if (sy - 1.0).abs() < 1e-9 {
+        sx
+    } else {
+        (sx * sy).sqrt()
+    };
+    if !(k.is_finite() && k > 1e-6) || (k - 1.0).abs() < 1e-9 {
+        return None;
+    }
+    let mut on_path = on_path.clone();
+    on_path.distance *= k;
+    Some(ShapeKind::Text {
+        spans: scale_letters(spans, k, k),
+        origin: *origin,
+        frame: *frame,
+        align: *align,
+        para: para.clone(),
+        on_path: Some(on_path),
+    })
+}
+
+/// The kind `t` gives `s` in place of a scale: a paragraph text's new
+/// frame, a table's new rows and columns, or a fitted text's letters.
+fn resized_any(s: &Shape, t: Affine) -> Option<ShapeKind> {
+    resized_kind(s, t)
+        .or_else(|| resized_table(s, t))
+        .or_else(|| resized_fitted_text(s, t))
+}
+
+/// A drag of a side handle with Alt held: paragraph texts and tables
+/// take the scale in their letters as well as in their frames, so their
+/// lines stay as they are, stretched (#1553).
+pub fn glyph_scale_drag(d: &crate::app::Drag) -> bool {
+    matches!(d, crate::app::Drag::Scale { handle, mods, .. } if mods.free && !handle.is_corner())
+}
+
+/// `spans` with their letters scaled by `sx` across and `sy` up (#1553):
+/// the size and baseline shift by `sy`, the character width by the rest
+/// of `sx`.
+fn scale_letters(spans: &[TextSpan], sx: f64, sy: f64) -> Vec<TextSpan> {
+    spans
+        .iter()
+        .map(|sp| {
+            let mut sp = sp.clone();
+            sp.size_pt *= sy;
+            sp.baseline_shift_pt *= sy;
+            let w = sp.width_pct * sx / sy;
+            sp.width_pct = if w.is_finite() {
+                w.clamp(1.0, 1000.0)
+            } else {
+                sp.width_pct
+            };
+            sp
+        })
+        .collect()
+}
+
+/// `kind` (a paragraph text or table just resized by `t`) with its
+/// letters scaled by `t` too; line spacing set in points follows.
+fn with_scaled_letters(kind: ShapeKind, t: Affine) -> ShapeKind {
+    let Some((sx, sy)) = axis_scale(t) else {
+        return kind;
+    };
+    match kind {
+        ShapeKind::Text {
+            spans,
+            origin,
+            frame,
+            align,
+            mut para,
+            on_path,
+        } => {
+            if para.leading_unit == tracedraw_core::LeadingUnit::Points {
+                para.leading_pct *= sy;
+            }
+            ShapeKind::Text {
+                spans: scale_letters(&spans, sx, sy),
+                origin,
+                frame,
+                align,
+                para,
+                on_path,
+            }
+        }
+        ShapeKind::Table(mut table) => {
+            for c in &mut table.cells {
+                c.text = scale_letters(&c.text, sx, sy);
+            }
+            ShapeKind::Table(table)
+        }
+        other => other,
+    }
+}
+
 impl App {
+    /// `t` (page space) resizes table `id` instead of scaling it (see
+    /// [`resized_table`]): `t` an axis-aligned scale by positive amounts
+    /// that is not just a move.
+    pub fn resizes_table(&self, id: ShapeId, t: Affine) -> bool {
+        // While a side handle is dragged with Alt the letters stretch
+        // with the frame: it shows as a plain scale (#1553).
+        if glyph_scale_drag(&self.drag) {
+            return false;
+        }
+        let Some((sx, sy)) = axis_scale(t) else {
+            return false;
+        };
+        if (sx - 1.0).abs() < 1e-9 && (sy - 1.0).abs() < 1e-9 {
+            return false;
+        }
+        self.doc()
+            .shape(id)
+            .ok()
+            .is_some_and(|(_, s)| resized_table(s, t).is_some())
+    }
+
     /// `t` (page space) resizes the frame of `id` instead of scaling it: a
     /// paragraph text lying on a layer, neither turned nor slanted, and `t`
     /// an axis-aligned scale by positive amounts that is not just a move.
     pub fn resizes_text_frame(&self, id: ShapeId, t: Affine) -> bool {
+        // While a side handle is dragged with Alt the letters stretch
+        // with the frame: it shows as a plain scale (#1553).
+        if glyph_scale_drag(&self.drag) {
+            return false;
+        }
         let Some((sx, sy)) = axis_scale(t) else {
             return false;
         };
@@ -182,15 +373,45 @@ impl App {
             .is_some_and(|(_, s)| resized_kind(s, t).is_some())
     }
 
+    /// `t` (page space) scales the letters of text `id`, fitted to a path,
+    /// instead of the text and its path (#2962): `t` an axis-aligned
+    /// scale by positive amounts, and no other kind of object among
+    /// `shapes` (a curve scaled along with its text takes the text with
+    /// it, as before).
+    pub fn resizes_fitted_text(&self, id: ShapeId, t: Affine, shapes: &[ShapeId]) -> bool {
+        let fitted = |id: &ShapeId| {
+            self.doc().shape(*id).ok().is_some_and(|(_, s)| {
+                matches!(
+                    s.kind,
+                    ShapeKind::Text {
+                        on_path: Some(_),
+                        ..
+                    }
+                )
+            })
+        };
+        fitted(&id)
+            && shapes.iter().all(fitted)
+            && self
+                .doc()
+                .shape(id)
+                .ok()
+                .is_some_and(|(_, s)| resized_fitted_text(s, t).is_some())
+    }
+
     /// Apply `t` to the selection as one undo step: paragraph texts that
-    /// take it as a new frame get it so, the rest are transformed.
-    /// Returns false when no paragraph frame was involved (the caller
-    /// transforms as usual).
+    /// take it as a new frame get it so, texts fitted to a path take it in
+    /// their letters, the rest are transformed. Returns false when none of
+    /// these was involved (the caller transforms as usual).
     pub(crate) fn transform_with_frames(&mut self, shapes: &[ShapeId], t: Affine) -> bool {
         let frames: Vec<ShapeId> = shapes
             .iter()
             .copied()
-            .filter(|id| self.resizes_text_frame(*id, t))
+            .filter(|id| {
+                self.resizes_text_frame(*id, t)
+                    || self.resizes_table(*id, t)
+                    || self.resizes_fitted_text(*id, t, shapes)
+            })
             .collect();
         if frames.is_empty() {
             return false;
@@ -211,7 +432,19 @@ impl App {
             let Ok((_, s)) = self.doc().shape(*id) else {
                 continue;
             };
-            if let Some(kind) = resized_kind(s, t) {
+            let fitted = matches!(
+                s.kind,
+                ShapeKind::Text {
+                    on_path: Some(_),
+                    ..
+                }
+            );
+            if let Some(kind) = resized_any(s, t) {
+                let kind = if self.glyph_scale && !fitted {
+                    with_scaled_letters(kind, t)
+                } else {
+                    kind
+                };
                 cmds.push(Command::SetShapeKind { shape: *id, kind });
             }
             // A frame's symmetry goes with it, as an object's does in a
@@ -356,13 +589,20 @@ impl App {
     /// Paragraph text `s` does not fit its frame (the last frame of a
     /// linked chain included); cached per document revision.
     pub fn text_overflows(&self, s: &Shape) -> bool {
-        let rev = self.engine.revision();
+        // Keyed by the text's own content (spans, frame, align, paragraph
+        // incl. its flow, on-path), not by the document revision: a
+        // revision bump used to clear the whole cache and re-lay out every
+        // shown frame on each keystroke. Unchanged frames keep their hit;
+        // a wrap change reaches the flow and thus the key.
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", s.kind).hash(&mut h);
+        let key = h.finish();
         let mut cache = self.overflow_cache.borrow_mut();
-        if cache.0 != rev {
-            *cache = (rev, Default::default());
-        }
-        if let Some(v) = cache.1.get(&s.id) {
-            return *v;
+        if let Some((k, v)) = cache.get(&s.id) {
+            if *k == key {
+                return *v;
+            }
         }
         let v = match &s.kind {
             ShapeKind::Text {
@@ -384,7 +624,10 @@ impl App {
             }
             _ => false,
         };
-        cache.1.insert(s.id, v);
+        if cache.len() > 4000 {
+            cache.clear();
+        }
+        cache.insert(s.id, (key, v));
         v
     }
 
@@ -408,6 +651,9 @@ impl App {
             .flat_map(|l| &l.shapes)
             .filter(|s| s.visible)
         {
+            if self.symbol_edit_index().is_some() && self.outside_clip_edit(s.id) {
+                continue;
+            }
             // Only text frames: asking every object whether it is selected
             // cost a search of the selection each (#367).
             let Some(mut c) = s.text_frame_corners() else {
@@ -431,10 +677,14 @@ impl App {
             } else if let Some(t) = preview.filter(|_| selected) {
                 c = c.map(|p| t * p);
             }
+            let receives = self.prev_frame(s.id).is_some();
+            let empty = matches!(&s.kind, ShapeKind::Text { spans, .. }
+                if spans.iter().all(|sp| sp.text.is_empty()));
             out.push(ShownFrame {
                 id: s.id,
                 linked: self.next_frame(s.id).is_some(),
-                receives: self.prev_frame(s.id).is_some(),
+                receives,
+                empty_hint: empty && !receives && editing != Some(s.id),
                 corners: c,
                 chosen,
                 editing: editing == Some(s.id),
@@ -462,6 +712,43 @@ mod tests {
         id
     }
 
+    /// An empty paragraph text frame shows a hint on screen, until it
+    /// holds text or is being edited; a frame with text shows none
+    /// (#2524).
+    #[test]
+    fn an_empty_frame_shows_a_hint_until_it_has_text() {
+        let mut app = App::headless();
+        let shape = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(10.0, 10.0, 90.0, 50.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("shape");
+        app.select(vec![shape]);
+        app.object_to_text_frame();
+        let empty = app.selection[0];
+        let hint = |app: &App, id: ShapeId| {
+            app.shown_text_frames(None)
+                .into_iter()
+                .find(|f| f.id == id)
+                .expect("frame shown")
+                .empty_hint
+        };
+        assert!(hint(&app, empty), "an empty frame");
+        // Not picked either: Show Text Frames is on at first.
+        app.select(Vec::new());
+        assert!(hint(&app, empty), "an empty frame not selected");
+        let full = paragraph(&mut app);
+        assert!(!hint(&app, full), "a frame with text");
+        assert!(hint(&app, empty));
+        // The hint has words in every language.
+        assert_ne!(
+            crate::i18n::tr("canvas.empty_text_frame_hint"),
+            "canvas.empty_text_frame_hint"
+        );
+    }
+
     fn frame_of(app: &App, id: ShapeId) -> (Point, Size) {
         match app.doc().shape(id).map(|(_, s)| s.kind.clone()) {
             Ok(ShapeKind::Text {
@@ -471,6 +758,44 @@ mod tests {
             }) => (origin, f),
             other => panic!("not paragraph text: {other:?}"),
         }
+    }
+
+    /// A table scaled with the Pick tool (handles, or the property bar's
+    /// size) gets wider and taller rows and columns; its transform stays
+    /// as it was, so the cells' text keeps its size, spacing and margins
+    /// (#2433).
+    #[test]
+    fn scaling_a_table_resizes_its_cells_and_keeps_the_text() {
+        let mut app = App::headless();
+        let mut t = tracedraw_core::Table::new(Rect::new(10.0, 10.0, 130.0, 40.0), 3, 4, None);
+        t.col_widths = vec![20.0, 40.0, 30.0, 30.0];
+        t.cells[0].text = vec![TextSpan::new("Cell", "Arial", 10.0)];
+        let id = app.new_shape(ShapeKind::Table(t.clone())).expect("table");
+        app.select(vec![id]);
+        // Twice as wide and half as tall again, from the lower left.
+        let t2 = Affine::translate((10.0, 10.0))
+            * Affine::scale_non_uniform(2.0, 1.5)
+            * Affine::translate((-10.0, -10.0));
+        app.transform_selection(t2);
+        let s = app.doc().shape(id).expect("shape").1.clone();
+        assert_eq!(s.transform, Affine::IDENTITY);
+        let ShapeKind::Table(n) = &s.kind else {
+            panic!("table");
+        };
+        assert_eq!(n.col_widths, vec![40.0, 80.0, 60.0, 60.0]);
+        assert_eq!(n.row_heights, vec![15.0, 15.0, 15.0]);
+        assert_eq!(n.rect, Rect::new(10.0, 10.0, 250.0, 55.0));
+        assert_eq!(n.cells[0].text[0].size_pt, 10.0);
+        assert_eq!(n.cell_margins(), t.cell_margins());
+        // One undo step back to the table as it was.
+        app.undo();
+        let s = app.doc().shape(id).expect("shape").1.clone();
+        assert_eq!(s.kind, ShapeKind::Table(t));
+        // A turn still turns the whole table.
+        let turn = Affine::rotate(0.5);
+        app.transform_selection(turn);
+        let s = app.doc().shape(id).expect("shape").1.clone();
+        assert_eq!(s.transform, turn);
     }
 
     #[test]
@@ -513,6 +838,113 @@ mod tests {
         assert_eq!(s.transform, turn);
         // Once turned, a scale scales the text as a whole.
         assert!(!app.resizes_text_frame(id, Affine::scale(2.0)));
+    }
+
+    /// A side handle dragged with Alt stretches a paragraph text's
+    /// letters with its frame (#1553): across, the character width takes
+    /// the scale; up and down, the size does, the width giving it back so
+    /// the letters keep their width. The lines stay as they were. A table
+    /// does the same to its cells' text. While dragging, the frame shows
+    /// as a plain scale.
+    #[test]
+    fn alt_on_a_side_handle_stretches_the_letters_with_the_frame() {
+        let mut app = App::headless();
+        let id = paragraph(&mut app);
+        let spans = |app: &App| match app.doc().shape(id).map(|(_, s)| s.kind.clone()) {
+            Ok(ShapeKind::Text { spans, .. }) => spans,
+            _ => panic!("text"),
+        };
+        let size = spans(&app)[0].size_pt;
+        let lines = |app: &App| match app.doc().find_shape(id).map(|s| &s.kind) {
+            Some(ShapeKind::Text {
+                spans,
+                frame: Some(f),
+                align,
+                para,
+                ..
+            }) => tracedraw_text::fonts()
+                .layout(&TextRequest {
+                    spans,
+                    frame: Some(*f),
+                    align: *align,
+                    para,
+                    on_path: None,
+                })
+                .lines
+                .len(),
+            _ => panic!("paragraph text"),
+        };
+        let lines_before = lines(&app);
+        let b = app.selection_bounds().expect("bounds");
+        // The drag, Alt held on the right side: shown as a scale.
+        let drag = crate::app::Drag::Scale {
+            handle: crate::app::Handle::E,
+            anchor: Point::new(b.x0, b.center().y),
+            start_bounds: b,
+            current: Point::new(b.x0 + 2.0 * b.width(), b.center().y),
+            grab: tracedraw_core::geometry::Vec2::ZERO,
+            mods: crate::app::HandleMods {
+                from_center: false,
+                steps: false,
+                free: true,
+                even: false,
+            },
+            snapped: (false, false),
+            flat: (false, false),
+            start_geometry: None,
+        };
+        assert!(glyph_scale_drag(&drag));
+        let t = app.preview_transform_of(&drag).expect("a scale");
+        app.drag = drag;
+        assert!(!app.resizes_text_frame(id, t));
+        app.drag = crate::app::Drag::None;
+        assert!(app.resizes_text_frame(id, t));
+        // Released: the frame and the letters twice as wide.
+        app.glyph_scale = true;
+        app.transform_selection(t);
+        app.glyph_scale = false;
+        let (_, f) = frame_of(&app, id);
+        assert!((f.width - 120.0).abs() < 1e-6, "{f:?}");
+        let sp = spans(&app);
+        assert!(sp.iter().all(|s| (s.width_pct - 200.0).abs() < 1e-9));
+        assert!(sp.iter().all(|s| s.size_pt == size));
+        assert_eq!(lines(&app), lines_before);
+        // Half as tall from the top: the size halves, the width doubles
+        // back up so the letters keep their width.
+        app.select(vec![id]);
+        let b = app.selection_bounds().expect("bounds");
+        let t = Affine::translate((0.0, b.y0))
+            * Affine::scale_non_uniform(1.0, 0.5)
+            * Affine::translate((0.0, -b.y0));
+        app.glyph_scale = true;
+        app.transform_selection(t);
+        app.glyph_scale = false;
+        let sp = spans(&app);
+        assert!(sp.iter().all(|s| (s.size_pt - size / 2.0).abs() < 1e-9));
+        assert!(sp.iter().all(|s| (s.width_pct - 400.0).abs() < 1e-9));
+        assert!((frame_of(&app, id).1.height - 15.0).abs() < 1e-6);
+        // A table's cells.
+        let mut table = tracedraw_core::Table::new(Rect::new(10.0, 10.0, 130.0, 40.0), 2, 2, None);
+        table.cells[0].text = vec![TextSpan::new("Cell", "Arial", 10.0)];
+        let tid = app.new_shape(ShapeKind::Table(table)).expect("table");
+        app.select(vec![tid]);
+        let t = Affine::translate((10.0, 0.0))
+            * Affine::scale_non_uniform(0.5, 1.0)
+            * Affine::translate((-10.0, 0.0));
+        app.glyph_scale = true;
+        app.transform_selection(t);
+        app.glyph_scale = false;
+        let Ok(ShapeKind::Table(n)) = app.doc().shape(tid).map(|(_, s)| s.kind.clone()) else {
+            panic!("table");
+        };
+        assert!((n.cells[0].text[0].width_pct - 50.0).abs() < 1e-9);
+        assert_eq!(n.cells[0].text[0].size_pt, 10.0);
+        // Without Alt the letters stay as they were.
+        app.transform_selection(t);
+        let Ok(ShapeKind::Table(n)) = app.doc().shape(tid).map(|(_, s)| s.kind.clone()) else {
+            panic!("table");
+        };
+        assert!((n.cells[0].text[0].width_pct - 50.0).abs() < 1e-9);
     }
 
     /// A frame being resized lays its text out once per frame size (the

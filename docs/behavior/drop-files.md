@@ -45,6 +45,21 @@ each. Imports go in the middle of the view, not under the pointer;
 File > Import's placement option (Options > Global > File Formats) is
 not used for drops.
 
+## Pictures dragged out of other programs (#2349)
+
+A picture dragged out of another program's canvas or page (a paint
+program, a browser) comes as the picture itself, not as a file. The
+windowing layer takes it as PNG, else as a bitmap (Windows: the
+registered `PNG` or `image/png` formats, then `CF_DIBV5` or `CF_DIB`;
+X11 and Wayland: `image/png`, `image/bmp`, `image/jpeg`), writes it to a
+file of its own in the system's temporary folder (`tracedraw-dropped-pictures`)
+as the drag enters, and hands that file on like a dropped picture file:
+over the drawing it goes into it, elsewhere it gets a new drawing. The
+picture comes in without a name and without a link to that file
+(`vendor/winit/src/picture_drop.rs`; checks
+`winit_picture_drop::tests`,
+`clipboard::linked_watch_tests::a_picture_dragged_in_from_another_program_has_no_link`).
+
 ## While files are dragged over
 
 A 3 px accent frame over a light accent tint goes round where the files
@@ -56,7 +71,33 @@ whole window; in the browser, which names no files while they are dragged,
 the place alone decides
 (`drop_files::tests::the_hint_says_what_a_drop_there_does`). A `.tdraw`
 over the drawing window is imported like a `.cdr`
-(`a_tdraw_dropped_on_a_drawing_is_imported_into_it`, #1142).
+(`a_tdraw_dropped_on_a_drawing_is_imported_into_it`, #1142). On Windows
+the frame shows only while a mouse button is held: a drag taken away
+without a drop could leave the files listed as hovered, and the frame
+then stayed over the window until TraceDraw was closed
+(`drop_files::drag_held`, #2350). The drop itself, or the drag leaving,
+can also fail to reach the program on Windows: the files stayed listed,
+nothing was imported, and the frame came back at every later click or
+drag, as if TraceDraw were still waiting for the drop (#2686). Once every
+button has been up for half a second with the same files still listed,
+the drag is over: the files count as let go where the cursor is (inside
+the window, as any drop there; outside it nothing happens), and the frame
+stays away until the next drag. Should the drop come in after all, it is
+not taken twice (`drop_files::FileDrag`,
+`a_file_drag_whose_drop_is_lost_ends_once_the_buttons_are_up`).
+The files of such a lost drop stay listed, ahead of the next drag's own,
+until a drop or a leave does reach the program; they belong to a drag
+that is over and are not let go again, nor do they count for the hint.
+Before, a file dropped and then deleted came back with every later drop
+until TraceDraw was restarted (#2940, `FileDrag::fresh`,
+`a_lost_drops_files_still_listed_do_not_come_back_with_the_next`).
+Minimizing the window and bringing it back does not let them go again
+either. The input kept while the window was minimized appended the list
+of hovered files to itself at every frame, so on restore each file was
+listed many times, the copies counted as a new drag, and a file dropped
+once was imported again at every restore until TraceDraw was restarted.
+The kept input now takes the latest list whole (#3058, patched eframe,
+`eframe_pending_input::tests`).
 
 ## Browser build
 

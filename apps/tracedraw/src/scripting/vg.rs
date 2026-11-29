@@ -34,6 +34,9 @@ pub(super) struct AppView {
     pub palettes: Vec<(String, Vec<(String, Color)>)>,
     /// View > Simulate Overprints is on.
     pub simulate_overprints: bool,
+    /// The page sizes the user saved, which name a page's paper before
+    /// the built-in ones (`Page.Paper`).
+    pub page_sizes: Vec<crate::settings::PageSizePreset>,
 }
 
 impl AppView {
@@ -60,6 +63,7 @@ impl AppView {
                 .map(|p| (p.display_name(), p.colors.clone()))
                 .collect(),
             simulate_overprints: app.simulate_overprints,
+            page_sizes: app.settings.page_sizes.clone(),
         }
     }
 }
@@ -301,10 +305,34 @@ impl HostInner {
         }))
     }
 
-    fn bounds_of(&self, list: &[ShapeId]) -> Option<tracedraw_core::geometry::Rect> {
+    /// The box of the objects; with `outline`, widened by half of each
+    /// object's outline, as CorelDRAW's `GetBoundingBox(..., True)`
+    /// gives it (#2165: crop marks are placed from it).
+    fn bounds_with(
+        &self,
+        list: &[ShapeId],
+        outline: bool,
+    ) -> Option<tracedraw_core::geometry::Rect> {
+        fn half_outline(s: &Shape) -> f64 {
+            let own = s.stroke.as_ref().map_or(0.0, |k| k.width.max(0.0) / 2.0);
+            match &s.kind {
+                ShapeKind::Group { children } => {
+                    children.iter().map(half_outline).fold(own, f64::max)
+                }
+                _ => own,
+            }
+        }
         list.iter()
             .filter_map(|id| self.doc.shape_on_page(*id))
-            .map(|s| s.bounds())
+            .map(|s| {
+                let b = s.bounds();
+                if outline {
+                    let h = half_outline(&s);
+                    b.inflate(h, h)
+                } else {
+                    b
+                }
+            })
             .reduce(|a, b| a.union(b))
     }
 
@@ -333,7 +361,8 @@ impl HostInner {
             "vg_exists" => json!({"yes": self.doc.find_shape(ShapeId(id_arg(a, "id")?)).is_some()}),
             "vg_bounds" => {
                 let list = ids(a, "ids");
-                match self.bounds_of(&list) {
+                let outline = a.get("outline").and_then(|v| v.as_bool()).unwrap_or(false);
+                match self.bounds_with(&list, outline) {
                     Some(b) => json!({"x0": b.x0, "y0": b.y0, "x1": b.x1, "y1": b.y1}),
                     None => json!({"x0": 0.0, "y0": 0.0, "x1": 0.0, "y1": 0.0}),
                 }
@@ -643,6 +672,43 @@ impl HostInner {
                 }
                 json!({"ids": out})
             }
+            // Copy, Cut and Paste (#2165: a tiling macro copies its crop
+            // marks and pastes them for the other side).
+            "vg_copy" | "vg_cut" => {
+                let list: Vec<ShapeId> = ids(a, "ids")
+                    .into_iter()
+                    .filter(|id| self.doc.shape_on_page(*id).is_some())
+                    .collect();
+                if list.is_empty() {
+                    return Err("nothing to copy".into());
+                }
+                self.clip = list
+                    .iter()
+                    .filter_map(|id| self.doc.shape_on_page(*id))
+                    .collect();
+                if method == "vg_cut" {
+                    self.run(Command::DeleteShapes {
+                        shapes: list.clone(),
+                    })?;
+                    self.selection.retain(|s| !list.contains(s));
+                }
+                json!({})
+            }
+            "vg_paste" => {
+                if self.clip.is_empty() {
+                    return Err("the clipboard is empty".into());
+                }
+                let layer = self.layer_for(a)?;
+                let mut out = Vec::new();
+                for s in self.clip.clone() {
+                    let copy = self.fresh_ids(s);
+                    out.push(copy.id);
+                    self.run(Command::AddShape { layer, shape: copy })?;
+                }
+                // What is pasted is selected.
+                self.selection = out.clone();
+                json!({"ids": out.iter().map(|i| i.raw()).collect::<Vec<_>>()})
+            }
             "vg_delete" => {
                 let list: Vec<ShapeId> = ids(a, "ids")
                     .into_iter()
@@ -691,11 +757,37 @@ impl HostInner {
                     .enumerate()
                     .find(|(_, p)| p.id == pid)
                     .ok_or("no page")?;
+                // The paper the size is, by name ("A4"), or "" for a
+                // size of its own (#1255).
+                let paper = crate::ui::dialogs::paper_name(p.size, &self.view.page_sizes)
+                    .unwrap_or_default();
                 json!({
                     "name": p.name, "w": p.size.width, "h": p.size.height, "index": i + 1,
+                    "paper": paper,
                     "layers": p.layers.iter().map(|l| l.id.raw()).collect::<Vec<_>>(),
                     "master": self.doc.master.iter().map(|l| l.id.raw()).collect::<Vec<_>>(),
                 })
+            }
+            "vg_paper_size" => {
+                // The size of a paper by name, the user's saved sizes
+                // first, portrait.
+                let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let size = self
+                    .view
+                    .page_sizes
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(name))
+                    .map(|p| (p.width_mm, p.height_mm))
+                    .or_else(|| {
+                        crate::ui::dialogs::paper_presets()
+                            .into_iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                            .map(|(_, s)| (s.width, s.height))
+                    });
+                match size {
+                    Some((w, h)) => json!({"w": w.min(h), "h": w.max(h)}),
+                    None => json!({}),
+                }
             }
             "vg_rename_page" => {
                 let page = PageId(id_arg(a, "page")?);
@@ -788,6 +880,8 @@ impl HostInner {
                 let len: f64 = path.segments().map(|seg| seg.arclen(1e-4)).sum();
                 json!({"length": len})
             }
+            // Application.FontList: the families the font lists offer.
+            "vg_fonts" => json!({"families": tracedraw_text::fonts().families()}),
             "vg_palettes" => json!({
                 "palettes": self
                     .view
@@ -899,7 +993,7 @@ impl HostInner {
                     } else {
                         96.0
                     };
-                    let pm = tracedraw_render::render_page_image(doc, page, dpi)
+                    let pm = tracedraw_render::render_page_export_image(doc, page, dpi)
                         .ok_or("render failed")?;
                     let img =
                         image::RgbaImage::from_raw(pm.width(), pm.height(), pm.data().to_vec())
@@ -932,8 +1026,13 @@ impl HostInner {
                     "svg" => tracedraw_io::svg::page_to_svg(&self.doc, idx).into_bytes(),
                     "pdf" if a.get("current_page").and_then(|v| v.as_bool()) == Some(true) => {
                         // PDFSettings.PublishRange = pdfCurrentPage.
-                        let mut one = self.doc.clone();
-                        one.pages.retain(|pg| pg.id == page);
+                        let one = if self.doc.master.iter().any(|l| l.page_range.is_some()) {
+                            self.doc.with_master_layers_on_pages(&[idx])
+                        } else {
+                            let mut one = self.doc.clone();
+                            one.pages.retain(|pg| pg.id == page);
+                            one
+                        };
                         tracedraw_io::pdf::document_to_pdf(&one)
                     }
                     "pdf" => tracedraw_io::pdf::document_to_pdf(&self.doc),
@@ -1021,9 +1120,13 @@ impl HostInner {
             "vg_guides" => {
                 use tracedraw_core::document::GuideLine;
                 let page = PageId(id_arg(a, "page")?);
-                let p = self.doc.page(page).map_err(|e| e.to_string())?;
-                let list: Vec<Value> = p
-                    .guides
+                // Page 0: the master page's guidelines, on every page (#4315).
+                let guides = if page.0 == 0 {
+                    &self.doc.master_guides
+                } else {
+                    &self.doc.page(page).map_err(|e| e.to_string())?.guides
+                };
+                let list: Vec<Value> = guides
                     .iter()
                     .map(|g| match g.line {
                         GuideLine::Horizontal { y } => json!({"x": 0.0, "y": y, "angle": 0.0}),
@@ -1047,7 +1150,20 @@ impl HostInner {
                 } else {
                     GuideLine::Angled { x, y, angle }
                 };
-                if method == "vg_add_guide" {
+                if page.0 == 0 {
+                    let mut guides = self.doc.master_guides.clone();
+                    let index = if method == "vg_add_guide" {
+                        guides.push(line.into());
+                        guides.len() - 1
+                    } else {
+                        let index = id_arg(a, "index")? as usize;
+                        let g = guides.get_mut(index).ok_or("no such guideline")?;
+                        g.line = line;
+                        index
+                    };
+                    self.run(Command::SetMasterGuides { guides })?;
+                    json!({"index": index})
+                } else if method == "vg_add_guide" {
                     self.run(Command::AddGuide {
                         page,
                         guide: line.into(),
@@ -1066,6 +1182,24 @@ impl HostInner {
                     self.run(Command::MoveGuide { page, index, guide })?;
                     json!({})
                 }
+            }
+            "vg_delete_guide" => {
+                let page = PageId(id_arg(a, "page")?);
+                let index = id_arg(a, "index")? as usize;
+                if page.0 == 0 {
+                    let mut guides = self.doc.master_guides.clone();
+                    if index < guides.len() {
+                        guides.remove(index);
+                        self.run(Command::SetMasterGuides { guides })?;
+                    }
+                } else if self
+                    .doc
+                    .page(page)
+                    .is_ok_and(|p| index < p.guides.len())
+                {
+                    self.run(Command::DeleteGuide { page, index })?;
+                }
+                json!({})
             }
             "vg_unlock_all" => {
                 let page = id_arg(a, "page")?;
@@ -1251,6 +1385,7 @@ impl HostInner {
                             zoom,
                             origin_x: 0.0,
                             origin_y: h as f64,
+                            stretch_y: 1.0,
                         },
                         anti_alias,
                         ..tracedraw_render::RenderOptions::default()
@@ -1390,8 +1525,10 @@ impl HostInner {
                     offset,
                     outside: direction == 2,
                     to_center: direction == 0,
+                    both: false,
                     fill_to,
                     outline_to: None,
+                    fill_end_to: None,
                     color_blend: 0,
                     corners: Some(tracedraw_core::shaping::Join::Miter),
                     accel_objects: 0.0,

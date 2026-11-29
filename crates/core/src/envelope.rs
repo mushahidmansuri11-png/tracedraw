@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 /// The most nodes a frame takes.
 pub const MAX_NODES: usize = 96;
 
+/// The most sharp nodes of an outline tried as a frame's corners (every
+/// four of them are weighed); an outline with more takes the points
+/// nearest the corners of its box.
+const MAX_SHARP_CORNERS: usize = 24;
+
 /// How an object is mapped into its envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -567,10 +572,23 @@ impl Frame {
             Point::new(b.x1, b.y1),
             Point::new(b.x0, b.y1),
         ];
-        let mut points = Vec::new();
-        for q in targets {
-            let i = corner_at(q, &mut segs)?;
-            points.push(segs.get(i)?.p0);
+        // An outline with sharp corners of its own (a rectangle, a
+        // trapezoid, a band of two arcs) keeps them as the frame's: the
+        // four of those nodes, in order round it, nearest the corners of
+        // the box (#2178). The nearest point of the outline can fall in
+        // the middle of a slanted side instead, and the frame then bends
+        // the object there (#2344).
+        let mut points = best_corners(&sharp_nodes(&segs), &targets);
+        let distinct =
+            (0..points.len()).all(|i| (i + 1..points.len()).all(|j| points[i] != points[j]));
+        if !distinct || !in_order(&segs, &points) {
+            points.clear();
+        }
+        if points.is_empty() {
+            for q in targets {
+                let i = corner_at(q, &mut segs)?;
+                points.push(segs.get(i)?.p0);
+            }
         }
         // Start at the bottom-left corner. Two box corners at one point
         // (the apex of a triangle) become two nodes there, joined by a
@@ -620,6 +638,101 @@ impl Frame {
         use crate::geometry::Shape as _;
         self.to_path().bounding_box()
     }
+}
+
+/// The nodes of a closed run of segments where the outline turns
+/// sharply (more than 20 degrees between the segment arriving and the one
+/// leaving), in order.
+fn sharp_nodes(segs: &[CubicBez]) -> Vec<Point> {
+    let dir_out = |c: &CubicBez| {
+        [c.p1, c.p2, c.p3]
+            .into_iter()
+            .map(|p| p - c.p0)
+            .find(|v| v.hypot() > 1e-9)
+    };
+    let dir_in = |c: &CubicBez| {
+        [c.p2, c.p1, c.p0]
+            .into_iter()
+            .map(|p| c.p3 - p)
+            .find(|v| v.hypot() > 1e-9)
+    };
+    let n = segs.len();
+    (0..n)
+        .filter_map(|i| {
+            let prev = segs.get((i + n - 1) % n)?;
+            let cur = segs.get(i)?;
+            let (a, b) = (dir_in(prev)?, dir_out(cur)?);
+            let cos = a.dot(b) / (a.hypot() * b.hypot());
+            (cos < 20f64.to_radians().cos()).then_some(cur.p0)
+        })
+        .collect()
+}
+
+/// Four of an outline's sharp nodes (`sharp`, in order round it) as the
+/// frame's corners for the box corners `targets` (bottom-left,
+/// bottom-right, top-right, top-left, the way the outline runs): the four
+/// met in that order going round whose distances to the box corners add
+/// up (squared) the least. Picking for each box corner its nearest node
+/// alone can take one node twice, as at the ends of a deep arch band,
+/// where the outer end of a side is nearer the bottom corner than its
+/// inner end (#2178). Empty with fewer than four, or too many to try.
+fn best_corners(sharp: &[Point], targets: &[Point; 4]) -> Vec<Point> {
+    let n = sharp.len();
+    if !(4..=MAX_SHARP_CORNERS).contains(&n) {
+        return Vec::new();
+    }
+    let d = |p: Point, q: Point| (p - q).hypot2();
+    let mut best: Option<(f64, [usize; 4])> = None;
+    // Every four in order round the outline; the first of them may go to
+    // any box corner, the rest follow round.
+    for a in 0..n {
+        for b in a + 1..n {
+            for c in b + 1..n {
+                for e in c + 1..n {
+                    let pick = [a, b, c, e];
+                    for r in 0..4 {
+                        let cost: f64 = (0..4)
+                            .map(|k| {
+                                let i = pick[(k + r) % 4];
+                                sharp.get(i).map_or(f64::INFINITY, |p| d(*p, targets[k]))
+                            })
+                            .sum();
+                        if best.is_none_or(|(c0, _)| cost < c0) {
+                            best = Some((cost, [0, 1, 2, 3].map(|k| pick[(k + r) % 4])));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match best {
+        Some((cost, idx)) if cost.is_finite() => {
+            idx.iter().filter_map(|i| sharp.get(*i).copied()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the four points are nodes met in this order going round the
+/// closed run of segments from the first.
+fn in_order(segs: &[CubicBez], points: &[Point]) -> bool {
+    let Some(first) = points.first() else {
+        return false;
+    };
+    let Some(start) = segs.iter().position(|c| c.p0 == *first) else {
+        return false;
+    };
+    let n = segs.len();
+    let mut k = 1;
+    for step in 1..n {
+        if k == points.len() {
+            break;
+        }
+        if segs.get((start + step) % n).map(|c| c.p0) == points.get(k).copied() {
+            k += 1;
+        }
+    }
+    k == points.len()
 }
 
 /// One side of the frame as a curve from 0 to 1, evenly by segment or by
@@ -835,10 +948,33 @@ pub fn apply_in(
     keep_lines: bool,
     mapping: Mapping,
 ) -> BezPath {
-    if b.width() < 1e-9 || b.height() < 1e-9 {
+    let Some(map) = point_map(b, frame, mapping) else {
         return path.clone();
+    };
+    if keep_lines {
+        let mut out = BezPath::new();
+        for el in path.elements() {
+            out.push(match *el {
+                PathEl::MoveTo(p) => PathEl::MoveTo(map(p)),
+                PathEl::LineTo(p) => PathEl::LineTo(map(p)),
+                PathEl::QuadTo(a, p) => PathEl::QuadTo(map(a), map(p)),
+                PathEl::CurveTo(a, c, p) => PathEl::CurveTo(map(a), map(c), map(p)),
+                PathEl::ClosePath => PathEl::ClosePath,
+            });
+        }
+        return out;
     }
-    let unit = |p: Point| {
+    crate::live::warp(path, b, map)
+}
+
+/// Where the envelope takes each point of box `b` (`None` when the box
+/// or the frame has no size): what [`apply_in`] moves the nodes with,
+/// and what a picture is resampled through (#3608).
+pub fn point_map(b: Rect, frame: &Frame, mapping: Mapping) -> Option<Box<dyn Fn(Point) -> Point>> {
+    if b.width() < 1e-9 || b.height() < 1e-9 {
+        return None;
+    }
+    let unit = move |p: Point| {
         (
             ((p.x - b.x0) / b.width()).clamp(0.0, 1.0),
             ((p.y - b.y0) / b.height()).clamp(0.0, 1.0),
@@ -877,9 +1013,7 @@ pub fn apply_in(
             })
         }
         Mapping::Horizontal => {
-            let Some(rows) = Spans::new(frame, true) else {
-                return path.clone();
-            };
+            let rows = Spans::new(frame, true)?;
             Box::new(move |p: Point| {
                 let (u, v) = unit(p);
                 let (y, x0, x1) = rows.at(v);
@@ -887,9 +1021,7 @@ pub fn apply_in(
             })
         }
         Mapping::Vertical => {
-            let Some(cols) = Spans::new(frame, false) else {
-                return path.clone();
-            };
+            let cols = Spans::new(frame, false)?;
             Box::new(move |p: Point| {
                 let (u, v) = unit(p);
                 let (x, y0, y1) = cols.at(u);
@@ -897,20 +1029,93 @@ pub fn apply_in(
             })
         }
     };
-    if keep_lines {
-        let mut out = BezPath::new();
-        for el in path.elements() {
-            out.push(match *el {
-                PathEl::MoveTo(p) => PathEl::MoveTo(map(p)),
-                PathEl::LineTo(p) => PathEl::LineTo(map(p)),
-                PathEl::QuadTo(a, p) => PathEl::QuadTo(map(a), map(p)),
-                PathEl::CurveTo(a, c, p) => PathEl::CurveTo(map(a), map(c), map(p)),
-                PathEl::ClosePath => PathEl::ClosePath,
-            });
+    Some(map)
+}
+
+/// The most columns or rows of a mesh envelope.
+pub const MESH_MAX: u8 = 8;
+
+/// A mesh envelope's grid laid evenly over box `b`: `cols` + 1 points a
+/// row, `rows` + 1 rows, from the bottom-left corner along each row and
+/// row by row upwards (the order [`mesh_point`] reads them in).
+pub fn mesh_grid(b: Rect, cols: u8, rows: u8) -> Vec<Point> {
+    let (cols, rows) = (cols.clamp(1, MESH_MAX), rows.clamp(1, MESH_MAX));
+    let mut out = Vec::with_capacity((cols as usize + 1) * (rows as usize + 1));
+    for r in 0..=rows {
+        for c in 0..=cols {
+            out.push(Point::new(
+                b.x0 + b.width() * c as f64 / cols as f64,
+                b.y0 + b.height() * r as f64 / rows as f64,
+            ));
         }
-        return out;
     }
-    crate::live::warp(path, b, map)
+    out
+}
+
+/// The mesh envelope's grid holds the points it should for its size.
+pub fn mesh_fits(points: &[Point], cols: u8, rows: u8) -> bool {
+    (1..=MESH_MAX).contains(&cols)
+        && (1..=MESH_MAX).contains(&rows)
+        && points.len() == (cols as usize + 1) * (rows as usize + 1)
+        && points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
+}
+
+/// Where point `p` of box `b` goes through a mesh envelope: the box is
+/// split into `cols` x `rows` even cells, and each grid point of that
+/// split is moved to its place in `points` (see [`mesh_grid`]); between
+/// them the map runs smoothly through the grid (a Catmull-Rom spline
+/// each way), so a grid left as laid leaves every point where it was and
+/// one moved point pulls its neighbourhood with it. Outside the box the
+/// edge cells carry on.
+pub fn mesh_point(points: &[Point], cols: u8, rows: u8, b: Rect, p: Point) -> Point {
+    if !mesh_fits(points, cols, rows) || b.width() < 1e-12 || b.height() < 1e-12 {
+        return p;
+    }
+    let (nc, nr) = (cols as i64, rows as i64);
+    let w = nc as usize + 1;
+    // A grid point, the grid carried on straight past its edges.
+    let at = |c: i64, r: i64| -> Vec2 {
+        let cc = c.clamp(0, nc);
+        let rr = r.clamp(0, nr);
+        let base = points[rr as usize * w + cc as usize].to_vec2();
+        let mut v = base;
+        if c != cc {
+            let inner = points[rr as usize * w + (cc - (c - cc).signum()) as usize].to_vec2();
+            v += (base - inner) * (c - cc).abs() as f64;
+        }
+        if r != rr {
+            let inner_r = (rr - (r - rr).signum()) as usize;
+            let cc2 = c.clamp(0, nc) as usize;
+            let inner = points[inner_r * w + cc2].to_vec2();
+            v += (base - inner) * (r - rr).abs() as f64;
+        }
+        v
+    };
+    let u = (p.x - b.x0) / b.width() * nc as f64;
+    let v = (p.y - b.y0) / b.height() * nr as f64;
+    let ci = (u.floor() as i64).clamp(0, nc - 1);
+    let ri = (v.floor() as i64).clamp(0, nr - 1);
+    let (s, t) = (u - ci as f64, v - ri as f64);
+    let cr = |a: Vec2, b: Vec2, c: Vec2, d: Vec2, t: f64| -> Vec2 {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        (b * 2.0
+            + (c - a) * t
+            + (a * 2.0 - b * 5.0 + c * 4.0 - d) * t2
+            + (b * 3.0 - a - c * 3.0 + d) * t3)
+            * 0.5
+    };
+    let row = |r: i64| cr(at(ci - 1, r), at(ci, r), at(ci + 1, r), at(ci + 2, r), s);
+    cr(row(ri - 1), row(ri), row(ri + 1), row(ri + 2), t).to_point()
+}
+
+/// `path` (in box `b`) through a mesh envelope (see [`mesh_point`]),
+/// drawn as short lines finely enough to follow the bends.
+pub fn apply_mesh(path: &BezPath, b: Rect, cols: u8, rows: u8, points: &[Point]) -> BezPath {
+    if !mesh_fits(points, cols, rows) || b.width() < 1e-9 || b.height() < 1e-9 {
+        return path.clone();
+    }
+    crate::live::warp(path, b, |p| mesh_point(points, cols, rows, b, p))
 }
 
 #[cfg(test)]
@@ -960,6 +1165,86 @@ mod tests {
         f.bend_segment(0, f64::NAN, Vec2::new(0.0, -1.0));
         f.bend_segment(0, 0.5, Vec2::new(f64::INFINITY, 0.0));
         assert_eq!(f, Frame::around(b));
+    }
+
+    /// A band of two arcs and two slanted sides (wider at the top) keeps
+    /// its four sharp nodes as the frame's corners (#2344): the nearest
+    /// points to the box's lower corners lie on the slanted sides, and a
+    /// frame cornered there bent the object at the middle of its sides.
+    #[test]
+    fn a_band_keeps_its_own_corners_as_the_frame_corners() {
+        let mut band = BezPath::new();
+        band.move_to((10.0, 0.0));
+        band.curve_to((16.0, 4.0), (24.0, 4.0), (30.0, 0.0));
+        band.line_to((40.0, 30.0));
+        band.curve_to((28.0, 36.0), (12.0, 36.0), (0.0, 30.0));
+        band.close_path();
+        let f = Frame::from_outline(&band).expect("a frame");
+        let at = |k: usize| f.nodes[f.corners[k]];
+        assert!(close(at(0), Point::new(10.0, 0.0)), "{:?}", at(0));
+        assert!(close(at(1), Point::new(30.0, 0.0)), "{:?}", at(1));
+        assert!(close(at(2), Point::new(40.0, 30.0)), "{:?}", at(2));
+        assert!(close(at(3), Point::new(0.0, 30.0)), "{:?}", at(3));
+        // No node was added inside a side.
+        assert_eq!(f.nodes.len(), 4);
+        // A square mapped into it fills the band.
+        let mapped = apply(&square(), &f, false, Mapping::Putty);
+        let want = band.area().abs();
+        assert!(
+            (mapped.area().abs() - want).abs() < want * 0.02,
+            "{} {want}",
+            mapped.area()
+        );
+    }
+
+    /// A deep arch band (two arcs over 100 degrees, as text is fitted
+    /// into, #2178): the outer end of each side is nearer the bottom
+    /// corner of the box than its inner end, yet the frame still takes
+    /// the band's four corners, so the letters at the ends are not folded
+    /// over and cut by the top.
+    #[test]
+    fn a_deep_arch_keeps_its_own_corners() {
+        let c = Point::new(30.0, -20.0);
+        let at_angle = |deg: f64, r: f64| {
+            let a = deg.to_radians();
+            c + Vec2::new(a.cos(), a.sin()) * r
+        };
+        let mut band = BezPath::new();
+        let n = 16;
+        for i in 0..=n {
+            let p = at_angle(40.0 + 100.0 * i as f64 / n as f64, 60.0);
+            if i == 0 {
+                band.move_to(p)
+            } else {
+                band.line_to(p)
+            }
+        }
+        for i in (0..=n).rev() {
+            band.line_to(at_angle(40.0 + 100.0 * i as f64 / n as f64, 45.0));
+        }
+        band.close_path();
+        let f = Frame::from_outline(&band).expect("a frame");
+        let at = |k: usize| f.nodes[f.corners[k]];
+        assert!(close(at(0), at_angle(140.0, 45.0)), "{:?}", at(0));
+        assert!(close(at(1), at_angle(40.0, 45.0)), "{:?}", at(1));
+        assert!(close(at(2), at_angle(40.0, 60.0)), "{:?}", at(2));
+        assert!(close(at(3), at_angle(140.0, 60.0)), "{:?}", at(3));
+        // No node was added inside a side.
+        assert_eq!(f.nodes.len(), 34);
+        // A square mapped into it fills the band, and its top-left corner
+        // goes to the band's top-left corner.
+        let mapped = apply(&square(), &f, false, Mapping::Putty);
+        let want = band.area().abs();
+        assert!(
+            (mapped.area().abs() - want).abs() < want * 0.02,
+            "{} {want}",
+            mapped.area()
+        );
+        let corners = points_of(&apply(&square(), &f, true, Mapping::Putty));
+        assert!(
+            corners.iter().any(|p| close(*p, at_angle(140.0, 60.0))),
+            "{corners:?}"
+        );
     }
 
     /// A frame made from an outline follows it (#993): a rectangle drawn
@@ -1361,5 +1646,32 @@ mod tests {
         assert_eq!(Mapping::from_id("no.such.key"), Mapping::Putty);
         assert_eq!(Mode::from_id("double_arc"), Mode::DoubleArc);
         assert_eq!(Mode::from_id("no.such.key"), Mode::Unconstrained);
+    }
+
+    /// A mesh envelope left as laid changes nothing; a moved middle
+    /// point pulls the outline near it along and leaves the corners.
+    #[test]
+    fn mesh_envelope_keeps_a_laid_grid_and_follows_a_moved_point() {
+        use crate::geometry::Shape as _;
+        let b = Rect::new(0.0, 0.0, 30.0, 20.0);
+        let grid = mesh_grid(b, 3, 2);
+        assert_eq!(grid.len(), 12);
+        for q in [Point::new(1.0, 1.0), Point::new(17.3, 9.1), Point::new(30.0, 20.0)] {
+            let m = mesh_point(&grid, 3, 2, b, q);
+            assert!((m - q).hypot() < 1e-9, "{q:?} -> {m:?}");
+        }
+        let mut moved = grid.clone();
+        // Row 1, column 1: the point at (10, 10).
+        moved[4 + 1] = Point::new(10.0, 16.0);
+        let m = mesh_point(&moved, 3, 2, b, Point::new(10.0, 10.0));
+        assert!((m - Point::new(10.0, 16.0)).hypot() < 1e-9, "{m:?}");
+        let corner = mesh_point(&moved, 3, 2, b, Point::new(0.0, 0.0));
+        assert!(corner.to_vec2().hypot() < 1e-9);
+        let near = mesh_point(&moved, 3, 2, b, Point::new(12.0, 10.0));
+        assert!(near.y > 12.0, "{near:?}");
+        let rect = Rect::new(0.0, 0.0, 30.0, 20.0).to_path(0.1);
+        let warped = apply_mesh(&rect, b, 3, 2, &moved);
+        assert!(warped.bounding_box().y1 > 20.0 - 1e-6);
+        assert_eq!(apply_mesh(&rect, b, 3, 2, &grid[..5]), rect);
     }
 }

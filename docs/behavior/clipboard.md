@@ -12,6 +12,31 @@ guidelines) reads it: the count on Windows, else its text and files, and
 a sample of its picture (the size and about 4096 bytes) only when there
 is neither. Ctrl+C with nothing selected changes nothing.
 
+On a Linux desktop the copy is offered as an SVG image (`image/svg+xml`),
+as a PNG picture with a transparent background (150 dpi, at most 4000
+pixels on the longer side) and as the SVG text, so a presentation or a
+word processor pastes a picture, not the SVG source (#2288). On X11
+TraceDraw owns the clipboard itself and draws the picture only when a
+program asks for it (`x11_copy.rs`). On Wayland the SVG and the text are
+offered at once through the compositor's data control protocol and the
+picture joins them when it has been drawn, on a thread of its own, unless
+another copy was made meanwhile (`wayland_copy.rs`); a compositor without
+that protocol (GNOME) gets the copy through the X11 programs' clipboard,
+which it shares with Wayland programs.
+
+On Windows (#1539) the copy goes there as an enhanced metafile
+(`CF_ENHMETAFILE`), a PDF (`Portable Document Format`), an SVG image
+(`image/svg+xml`), all at once (`win_clipboard::write`): CorelDRAW
+pastes the metafile or the PDF as objects with their fills, outlines and
+text, and so do office programs, where the SVG text alone came in as
+text before. The SVG text goes too only when the metafile cannot be
+made: a spreadsheet takes text first, so a copy pasted in a sheet came in
+as SVG source in its cells (#3461,
+`clipboard::tests::svg_text_goes_only_without_a_picture`). The metafile and the PDF are the size of the
+selection (`App::selection_alone`); the SVG keeps the page, so positions
+survive a copy between two TraceDraw windows. Elsewhere (macOS) the text
+alone goes there.
+
 ## Paste (Ctrl+V, Edit > Paste)
 
 - The system clipboard still holds what the last copy here left there
@@ -28,13 +53,61 @@ is neither. Ctrl+C with nothing selected changes nothing.
   1. files copied in a file manager: each is imported like File >
      Import (one undo step each); a line of the list that ends in CR LF
      loses the CR;
-  2. SVG text: its objects;
-  3. an image: a bitmap object;
-  4. other text: artistic text in the middle of the page.
+  2. vector data another drawing program copied beside a picture of
+     its copy (#2514): its objects with their fills and outlines, one
+     undo step, selected. On Windows CorelDRAW's own copy data comes
+     first (#1539): a registered format whose name mentions Corel, CMX
+     or CDR and holds a CMX or CDR file (RIFF form `CMX1` or `CDR`, or
+     the ZIP package of version X4 and later, cut to the length its
+     header gives) is opened by the `.cdr` reader, and the objects of
+     its first page are pasted, text as text with its font
+     (`clipboard::corel_tests`). Else read on Windows from the registered formats
+     `image/svg+xml`, `Portable Document Format` (also `PDF`,
+     `application/pdf`) and the enhanced metafile, and on an X11 desktop
+     (also through a Wayland one's X server) from `image/svg+xml`,
+     `application/pdf` and `image/x-emf`, the first offered in that
+     order; the SVG, PDF and EMF readers of File > Import read them
+     (the first page of a PDF). Data they cannot read leaves the
+     picture to be pasted
+     (`clipboard::tests::vectors_another_program_copied_paste_as_objects`);
+  3. DXF text (text whose first two lines are `0` and `SECTION`, as a
+     CAD program such as Cadcraft copies a drawing): its objects, read
+     by the DXF reader of File > Import; text it cannot read goes on as
+     below (#3544, `clipboard::tests::dxf_text_pastes_as_objects`);
+  4. SVG text: its objects;
+  5. an image: a bitmap object;
+  6. other text: artistic text in the middle of the page, one step to
+     undo with its fill and outline (`clipboard::tests::pasted_text_is_one_step`).
 
-Ctrl+Shift+V pastes the objects copied here in the middle of the view.
+Ctrl+Shift+V (Edit > Paste in View) pastes in the middle of the view,
+taken when the shortcut is pressed, even if the view moves while a
+picture is being read. Paste at Pointer in the page's right-click menu
+pastes the same, centred where the menu was opened.
 Paste on the page's context menu centres what it pastes where the menu
 was opened.
+
+Edit > Paste Above Selection pastes as Paste does, then lays what came
+just in front of the topmost selected object, in its layer or group,
+instead of at the top of the active layer; one Undo takes it back. With
+nothing selected it is Paste. It has no shortcut of its own; one can be
+given in Options > Customization (#3673,
+`clipboard::tests::paste_above_selection_lands_in_front_of_the_selection`).
+
+### Large pictures on the desktop
+
+The desktop reads and prepares external clipboard pictures on a worker
+thread, including decoding and PNG encoding. The window keeps responding
+and the pointer shows the system's progress indicator while the paste is
+pending. Repeating Paste during that wait does not start another copy of
+the same work. A copy still owned by TraceDraw can paste immediately.
+Picture paste starts when the shortcut is pressed. Releasing Ctrl or
+Shift before V does not lose the request or trigger a second paste.
+
+A Windows clipboard held briefly by another application is retried in
+the background. A read that ultimately fails shows an error in the
+status bar and does not paste an older internal copy instead. A result
+for a document, page or layer that is no longer active is discarded.
+An inserted picture and its target position form one undo step.
 
 ### In a browser and on Android (#1403)
 
@@ -80,6 +153,15 @@ the key press and sends nothing but the release of V. A release of V
 with Ctrl (Cmd), Shift+Insert or the Paste key that came without a paste
 event or press before it pastes too, once. V let go after Ctrl is typing
 and does not paste.
+
+## Pictures on Windows (#2349)
+
+A picture another program copied is read as PNG (the registered `PNG`
+or `image/png` formats), else as the device-independent bitmap
+(`CF_DIBV5`, `CF_DIB`) turned into a BMP file and decoded, so bitmaps
+of any depth and layout paste, not only the 32-bit kind the clipboard
+library reads; the library is asked last (`win_clipboard::read_picture`;
+check `clipboard::linked_watch_tests::a_device_independent_bitmap_reads_as_a_picture`).
 
 ## Pictures on a Linux desktop (X11)
 

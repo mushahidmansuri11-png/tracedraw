@@ -27,6 +27,13 @@ moved, scaled, turned or skewed (`dimensions.rs`).
   (Options > Edit, 15 degrees by default) from the first point or the
   vertex, as the curve tools do; the preview follows
   (`pick_drag_tests::ctrl_keeps_a_dimension_leg_to_the_constrain_angle`).
+- From the first point on, the measure so far reads in a small box beside
+  the pointer, in the property bar's units, decimals and units sign: the
+  length while the second point or the dimension line is wanted, the
+  angle once the angular tool's first side is given. It is the value the
+  label will show (prefix and suffix left out), for the point a click
+  would take there, snapped and constrained (#2624,
+  `dimension_bar::tests::the_measure_reads_live_while_the_dimension_is_placed`).
 - The new dimension is selected; one undo step.
 
 ## Add Dimensions
@@ -34,9 +41,11 @@ moved, scaled, turned or skewed (`dimensions.rs`).
 - Object > Insert > Add Dimensions (also in the canvas context menu
   with something selected): a horizontal dimension along the bottom of
   the selection's box and a vertical one along its right side, their
-  lines `ADD_DIMENSIONS_GAP` (5 mm) below and to the right of it, in the
-  Dimension tool's style and units (`App::add_dimensions`,
-  `box_measures`).
+  lines below and to the right of it by the distance set in the
+  Dimension tool's Options > Add Dimensions distance (preference
+  `add_dimensions_gap`, `ADD_DIMENSIONS_GAP` 5 mm at first, 0 to
+  1000 mm, #3530), in the Dimension tool's style and units
+  (`App::add_dimensions`, `box_measures`).
 - Add Dimensions to Each Object (in the context menu with more than one
   object selected): a pair for every selected object's own box.
 - Dimensions in the selection are not measured; a box with no width or
@@ -92,6 +101,7 @@ is kept in the preferences (`tools.dimension_style`).
 |---|---|---|
 | Precision | 1.23 (2 decimals) | 0 to 6 decimals |
 | Units | Drawing units (the document's) | any unit of the Units list; lengths go through the drawing scale (at 1:100 a 10 mm line reads 1000 mm) |
+| Drawing scale | the document's (1:1) | the typical scales, or Custom... for Document Setup > Rulers; it is the whole drawing's scale, one undo step (#2772, #1891) |
 | Show units | on | the unit's sign after the number; for angles, the degree sign |
 | Prefix, Suffix | empty | text before and after (applied when the field is left or Enter is pressed) |
 | Text | Above the line | Above the line, In the line, Below the line |
@@ -108,6 +118,8 @@ is kept in the preferences (`tools.dimension_style`).
 | Options > Horizontal text | off | a linear dimension's label stays horizontal |
 | Options > Join lines at corners | off | the extension lines run into the dimension line (or arc) as one curve with corners, nothing past it (#641) |
 | Options > Corner radius | 0 | 0 to 100 mm, rounds those corners (each cut at most half an inner leg, an end leg wholly); off unless the lines are joined |
+| Options > Text background | off | a colour behind the label (white when turned on, then any colour), the same background the Text tool sets on it; turning it off takes it away (#3531) |
+| Options > Add Dimensions distance | 5 mm | how far Add Dimensions puts its lines from the box, 0 to 1000 mm; a preference, not part of a dimension (#3530) |
 
 The Options menu stays open while its fields are typed in or stepped;
 a click outside it closes it

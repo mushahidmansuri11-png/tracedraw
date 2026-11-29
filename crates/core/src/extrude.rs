@@ -31,6 +31,42 @@ use crate::Color;
 use kurbo::{ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathSeg};
 use serde::{Deserialize, Serialize};
 
+/// A linear fountain over `path` running from colour `a.1` at the point
+/// `a.0` to `b.1` at `b.0` (laid out over the path's box as the renderer
+/// lays a linear fountain), or `None` when the two points coincide
+/// across the run or the colours match.
+pub(crate) fn fountain_between(
+    path: &BezPath,
+    a: (Point, Color),
+    b: (Point, Color),
+) -> Option<Fill> {
+    if a.1.to_rgb8() == b.1.to_rgb8() {
+        return None;
+    }
+    let along = b.0 - a.0;
+    if along.hypot() <= 1e-9 || !along.hypot().is_finite() {
+        return None;
+    }
+    let dir = along.normalize();
+    let bb = kurbo::Shape::bounding_box(path);
+    let half = (bb.width() * dir.x.abs() + bb.height() * dir.y.abs()) / 2.0;
+    if !(half.is_finite() && half > 1e-9) {
+        return None;
+    }
+    let at = |p: Point| (((p - bb.center()).dot(dir) + half) / (2.0 * half)).clamp(0.0, 1.0);
+    let (pa, pb) = (at(a.0), at(b.0));
+    if pb - pa < 1e-6 {
+        return None;
+    }
+    let angle = dir.y.atan2(dir.x).to_degrees();
+    let mut f = crate::style::Fountain::two(crate::style::FountainKind::Linear, a.1, b.1, angle);
+    f.stops = vec![
+        crate::style::Stop::new(pa, a.1),
+        crate::style::Stop::new(pb, b.1),
+    ];
+    Some(Fill::Fountain(f))
+}
+
 /// How the body runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -368,6 +404,20 @@ fn scale(c: Color, k: f64) -> Color {
         (g as f64 * k).round().clamp(0.0, 255.0) as u8,
         (b as f64 * k).round().clamp(0.0, 255.0) as u8,
     )
+}
+
+/// A cap drawn in page space (its transform the identity) that looks like
+/// the object: a mesh fill's nodes and a mesh outline's are local to the
+/// object, so they go to the page through `t`, the object's transform and
+/// the move to the cap. Left local, the mesh stayed where the object was
+/// first drawn when it was moved, scaled or reshaped (#2337).
+pub(crate) fn place_paint(cap: &mut Shape, t: Affine) {
+    if let Fill::Mesh(m) = &mut cap.fill {
+        *m = m.transformed(t);
+    }
+    if let Some(Fill::Mesh(m)) = cap.stroke.as_mut().and_then(|s| s.fill.as_deref_mut()) {
+        *m = m.transformed(t);
+    }
 }
 
 impl Body {
@@ -823,6 +873,7 @@ impl Body {
             near.effects.clear();
             near.shadow = None;
             near.transform = Affine::IDENTITY;
+            place_paint(&mut near, to_copy * shape.transform);
             near.kind = ShapeKind::Path {
                 path: copy_path,
                 closed: any_closed,
@@ -1242,5 +1293,59 @@ mod tests {
             .faces(&empty)
             .below
             .is_empty());
+    }
+
+    /// The cap that looks like the object keeps the object's mesh on it
+    /// after the object is moved and scaled: the mesh's nodes are local
+    /// to the object and the cap is drawn in page space. They stayed
+    /// where the object was first drawn (#2337).
+    #[test]
+    fn a_mesh_fill_goes_with_the_cap() {
+        let mesh = crate::style::Mesh::new(Rect::new(0.0, 0.0, 20.0, 20.0), 1, 1, Color::BLACK);
+        let mut s = square(Fill::Mesh(mesh));
+        s.transform = Affine::translate((100.0, 40.0)) * Affine::scale(2.0);
+        let mesh_box = |f: &Fill| {
+            let Fill::Mesh(m) = f else {
+                panic!("a mesh: {f:?}");
+            };
+            m.nodes
+                .iter()
+                .map(|n| Rect::from_points(n.pos, n.pos))
+                .reduce(|a, b| a.union(b))
+                .expect("nodes")
+        };
+        let near_of = |f: &Faces| -> Shape {
+            f.above
+                .iter()
+                .rev()
+                .find(|c| matches!(c.fill, Fill::Mesh(_)))
+                .cloned()
+                .expect("a cap with the mesh")
+        };
+        // Front parallel: the near face is the copy, 10 by 10 off.
+        let near = near_of(&body(ExtrudeKind::FrontParallel).faces(&s));
+        let b = mesh_box(&near.fill);
+        assert!(
+            (b.x0 - 110.0).abs() < 1e-6
+                && (b.y0 - 50.0).abs() < 1e-6
+                && (b.x1 - 150.0).abs() < 1e-6,
+            "{b:?}"
+        );
+        let nb = near.bounds();
+        assert!(
+            (nb.x0 - b.x0).abs() < 1e-6 && (nb.y1 - b.y1).abs() < 1e-6,
+            "{nb:?} {b:?}"
+        );
+        // A bevelled body: its near cap is the object, the mesh on it.
+        let mut bevelled = body(ExtrudeKind::BackParallel);
+        bevelled.bevel = 1.0;
+        let near = near_of(&bevelled.faces(&s));
+        let b = mesh_box(&near.fill);
+        assert!(
+            (b.x0 - 100.0).abs() < 1e-6
+                && (b.y0 - 40.0).abs() < 1e-6
+                && (b.x1 - 140.0).abs() < 1e-6,
+            "{b:?}"
+        );
     }
 }

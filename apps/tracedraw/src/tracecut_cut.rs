@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracedraw_core::geometry::{Affine, BezPath, PathEl, Point, Rect, Shape as _};
 use tracedraw_core::{Color, Command, Fill, LayerId, Shape, ShapeId, ShapeKind, Stroke};
 use tracedraw_tracecut::cnc::{self, CncSpec, Program};
+use tracedraw_tracecut::laser::{self, LaserItem, LaserSpec};
 use tracedraw_tracecut::cut::bridges::{self, BridgeCount, BridgeSpec};
 use tracedraw_tracecut::cut::hpgl::{self, Plot, Profile};
 use tracedraw_tracecut::cut::marks::{self, RegSpec};
@@ -61,6 +62,45 @@ impl Default for PlotterSettings {
 
 impl PlotterSettings {
     /// The port path or the host the job goes to.
+    pub fn target(&self) -> String {
+        match self.destination.usable() {
+            Destination::Port => self.port.trim().to_string(),
+            Destination::Network => self.host.trim().to_string(),
+            Destination::File => String::new(),
+        }
+    }
+}
+
+/// Laser Output: the laser layers' settings, the frame, the material
+/// test and where the program goes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaserSettings {
+    pub spec: LaserSpec,
+    pub destination: Destination,
+    /// The port path: `/dev/ttyUSB0`, `COM3`.
+    pub port: String,
+    /// The laser on the network: `host` or `host:port`.
+    pub host: String,
+    /// Send one line at a time and wait for the controller's `ok`, as
+    /// GRBL and Marlin need (else the program goes out in one piece).
+    pub wait_ok: bool,
+}
+
+impl Default for LaserSettings {
+    fn default() -> Self {
+        LaserSettings {
+            spec: LaserSpec::default(),
+            destination: Destination::File,
+            port: crate::tracecut_send::default_port(),
+            host: String::new(),
+            wait_ok: true,
+        }
+    }
+}
+
+impl LaserSettings {
+    /// The port path or the host the program goes to.
     pub fn target(&self) -> String {
         match self.destination.usable() {
             Destination::Port => self.port.trim().to_string(),
@@ -130,13 +170,24 @@ impl Default for OrderSettings {
 }
 
 /// CutContour: the outline width (0: a hairline) and whether the fill
-/// goes.
+/// goes; a bleed around each object in its own colour, and cut lines
+/// that go round each object's (or group's) outer edge as one, its
+/// overlaps merged (#2098).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CutContourSettings {
     pub width: f64,
     pub remove_fill: bool,
+    /// How far the bleed reaches outside each object, mm (0: none).
+    pub bleed: f64,
+    /// The cut line is a new curve round each object's area, its
+    /// overlapping parts (letters, pieces of a design) merged into one
+    /// outline; a group always gets one shared line.
+    pub merge: bool,
 }
+
+/// The bleed CutContour adds reaches up to 20 mm (#2098).
+pub const BLEED_RANGE: (f64, f64) = (0.0, 20.0);
 
 /// Registration marks: their look, and whether they go inside the page
 /// (else around the selection).
@@ -165,6 +216,17 @@ pub enum Change {
     },
     /// A command as it is.
     Cmd(Box<Command>),
+    /// A new curve `path` (page space) just behind (or, `above`, just in
+    /// front of) the object `near`, on its layer, named by the i18n key
+    /// `name`, filled and outlined as given (#2098).
+    AddNear {
+        near: ShapeId,
+        above: bool,
+        name: &'static str,
+        path: BezPath,
+        fill: Fill,
+        stroke: Option<Stroke>,
+    },
 }
 
 /// How new objects look.
@@ -193,6 +255,11 @@ pub struct Changes {
     pub points: Vec<Point>,
     /// Moves with the knife up, for the preview.
     pub moves: Vec<(Point, Point)>,
+    /// Eyelets for the preview: centre and hole diameter, drawn as
+    /// grommet rings (#2759).
+    pub rings: Vec<(Point, f64)>,
+    /// Guide lines drawn dashed in the preview (where the eyelets go).
+    pub guides: Vec<BezPath>,
     pub summary: String,
     /// The preview shows the result in place of the objects (nesting).
     pub hide_objects: bool,
@@ -392,6 +459,134 @@ impl App {
                 crate::tracecut_send::start(dest, target, bytes, ctx);
             }
         }
+    }
+
+    /// The laser items of the selection, each part of a group by its own
+    /// colour or by the layer its object is on.
+    pub fn tracecut_laser_items(&self, by: laser::GroupBy) -> Vec<LaserItem> {
+        let doc = self.doc();
+        let layers = self.page_layers();
+        let layer_of = |id: ShapeId| -> String {
+            fn holds(s: &Shape, id: ShapeId) -> bool {
+                s.id == id
+                    || match &s.kind {
+                        ShapeKind::Group { children } => children.iter().any(|c| holds(c, id)),
+                        ShapeKind::ClipFrame { frame, .. } => holds(frame, id),
+                        _ => false,
+                    }
+            }
+            layers
+                .iter()
+                .find(|l| l.shapes.iter().any(|s| holds(s, id)))
+                .map(|l| l.name.clone())
+                .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        for id in self.tracecut_targets() {
+            if let Some(s) = doc.shape_on_page(id) {
+                out.extend(laser::items(&s, &layer_of(id), by));
+            }
+        }
+        out
+    }
+
+    /// Laser Output: the G-code program of the selection.
+    pub fn tracecut_laser(&self, s: &LaserSettings) -> laser::Program {
+        let items = self.tracecut_laser_items(s.spec.group_by);
+        laser::program(&items, &s.spec, self.ruler_origin())
+    }
+
+    /// The laser program's line for the status strip.
+    pub fn tracecut_laser_summary(&self, p: &laser::Program) -> String {
+        if p.layers == 0 {
+            return tr("tracecut.nothing_to_cut");
+        }
+        let (w, h) = p.bounds.map(|b| (b.width(), b.height())).unwrap_or_default();
+        trf(
+            "tracecut.laser_found",
+            &[
+                ("layers", &p.layers.to_string()),
+                ("burn", &fmt_len(self.units, p.burn_length)),
+                ("w", &fmt_len(self.units, w)),
+                ("h", &fmt_len(self.units, h)),
+                ("min", &format!("{:.1}", p.minutes)),
+            ],
+        )
+    }
+
+    /// Send or save a laser program: a G-code file where the user says,
+    /// or the port or the network on a thread of its own.
+    pub fn tracecut_laser_output(
+        &mut self,
+        s: &LaserSettings,
+        gcode: String,
+        file_name: &str,
+        ctx: Option<egui::Context>,
+    ) {
+        match s.destination.usable() {
+            Destination::File => {
+                let bytes = gcode.into_bytes();
+                crate::files::Dialog::new()
+                    .add_filter("G-code", &["gcode", "nc", "ngc", "gc"])
+                    .set_file_name(file_name)
+                    .save_file(self, move |app, path| {
+                        app.status = match crate::files::write(&path, bytes) {
+                            Ok(()) => {
+                                trf("tracecut.saved", &[("path", &path.display().to_string())])
+                            }
+                            Err(e) => e.to_string(),
+                        };
+                    });
+            }
+            dest => {
+                let target = s.target();
+                if target.is_empty() {
+                    self.status = tr("tracecut.no_target");
+                    return;
+                }
+                self.status = trf("tracecut.sending", &[("to", &target)]);
+                if s.wait_ok {
+                    crate::tracecut_send::start_gcode(dest, target, gcode, ctx);
+                } else {
+                    crate::tracecut_send::start(dest, target, gcode.into_bytes(), ctx);
+                }
+            }
+        }
+    }
+
+    /// Run the frame of the selection's laser job.
+    pub fn tracecut_laser_frame(&mut self, s: &LaserSettings, ctx: Option<egui::Context>) {
+        let items = self.tracecut_laser_items(s.spec.group_by);
+        match laser::frame(&items, &s.spec, self.ruler_origin()) {
+            Some(g) => self.tracecut_laser_output(s, g, "frame.gcode", ctx),
+            None => self.status = tr("tracecut.nothing_to_cut"),
+        }
+    }
+
+    /// Run the material test grid.
+    pub fn tracecut_laser_test(&mut self, s: &LaserSettings, ctx: Option<egui::Context>) {
+        let (items, spec) = laser::test_job(&s.spec);
+        let p = laser::program(&items, &spec, Point::ZERO);
+        self.tracecut_laser_output(s, p.gcode, "material-test.gcode", ctx);
+    }
+
+    /// Save the selection's laser lines as a clean DXF where the user says.
+    pub fn tracecut_laser_dxf(&mut self, s: &LaserSettings) {
+        let items = self.tracecut_laser_items(s.spec.group_by);
+        if items.is_empty() {
+            self.status = tr("tracecut.nothing_to_cut");
+            return;
+        }
+        let bytes = laser::dxf(&items, &s.spec, self.ruler_origin()).into_bytes();
+        crate::files::Dialog::new()
+            .add_filter("DXF", &["dxf"])
+            .set_file_name("laser.dxf")
+            .save_file(self, move |app, path| {
+                app.status = match crate::files::write(&path, bytes) {
+                    Ok(()) => trf("tracecut.saved", &[("path", &path.display().to_string())]),
+                    Err(e) => e.to_string(),
+                };
+            });
     }
 
     /// CNC Toolpath: the G-code program of the selection, X0 Y0 at the
@@ -719,18 +914,72 @@ impl App {
         };
         let mut stroke = Stroke::hairline(color);
         stroke.width = width;
-        out.changes.push(Change::Cmd(Box::new(Command::SetStroke {
-            shapes: ids.clone(),
-            stroke: Some(stroke),
-        })));
+        let bleed = if s.bleed.is_finite() {
+            s.bleed.clamp(BLEED_RANGE.0, BLEED_RANGE.1)
+        } else {
+            0.0
+        };
+        // Objects whose cut line is their own outline, and the areas of
+        // those (groups, or all with Merge overlaps) that get a new one.
+        let mut own = Vec::new();
+        for id in &ids {
+            let Some(sh) = self.doc().shape_on_page(*id) else {
+                continue;
+            };
+            // A group, and a picture (its outline can't be stroked): a
+            // new cut line round what they cover (#3245).
+            let group = matches!(sh.kind, ShapeKind::Group { .. } | ShapeKind::Bitmap { .. });
+            let area = (s.merge || group || bleed > 0.0).then(|| outer_area(&sh));
+            if area.as_ref().is_some_and(|a| a.elements().is_empty()) {
+                // Nothing closed to go round: the outline as it is.
+                own.push(*id);
+                continue;
+            }
+            if bleed > 0.0 {
+                if let Some(area) = &area {
+                    let band = tracedraw_core::shaping::offset(area, bleed);
+                    if !band.elements().is_empty() {
+                        out.preview.push(band.clone());
+                        out.changes.push(Change::AddNear {
+                            near: *id,
+                            above: false,
+                            name: "tracecut.bleed_name",
+                            path: band,
+                            fill: Fill::Solid(object_color(&sh)),
+                            stroke: None,
+                        });
+                    }
+                }
+            }
+            match area {
+                Some(area) if s.merge || group => {
+                    out.preview.push(area.clone());
+                    out.changes.push(Change::AddNear {
+                        near: *id,
+                        above: true,
+                        name: "tracecut.cut_line_name",
+                        path: area,
+                        fill: Fill::None,
+                        stroke: Some(stroke.clone()),
+                    });
+                }
+                _ => own.push(*id),
+            }
+        }
+        if !own.is_empty() {
+            out.changes.push(Change::Cmd(Box::new(Command::SetStroke {
+                shapes: own.clone(),
+                stroke: Some(stroke),
+            })));
+        }
         if s.remove_fill {
             out.changes.push(Change::Cmd(Box::new(Command::SetFill {
                 shapes: ids.clone(),
                 fill: Fill::None,
             })));
         }
-        let outlines = self.tracecut_outlines(&ids);
-        out.preview = outlines.into_iter().flatten().collect();
+        let outlines = self.tracecut_outlines(&own);
+        out.preview.extend(outlines.into_iter().flatten());
         out.summary = trf("tracecut.contour_found", &[("n", &ids.len().to_string())]);
         out
     }
@@ -785,9 +1034,63 @@ impl App {
         }
         let mut cmds = Vec::new();
         let mut added = Vec::new();
+        // Objects put in each layer so far, below the ones still to come
+        // (the targets go bottom to top), and in front of each target.
+        let mut put: std::collections::HashMap<LayerId, usize> = std::collections::HashMap::new();
+        let mut in_front: std::collections::HashMap<ShapeId, usize> =
+            std::collections::HashMap::new();
         for ch in &c.changes {
             match ch {
                 Change::Cmd(cmd) => cmds.push((**cmd).clone()),
+                Change::AddNear {
+                    near,
+                    above,
+                    name,
+                    path,
+                    fill,
+                    stroke,
+                } => {
+                    let id = self.engine.new_shape_id();
+                    let mut sh = Shape::new(
+                        id,
+                        ShapeKind::Path {
+                            path: path.clone(),
+                            closed: all_closed(path),
+                        },
+                    );
+                    sh.fill = fill.clone();
+                    sh.stroke = stroke.clone();
+                    sh.name = Some(tr(name));
+                    // Beside a top-level object; one inside a group gets
+                    // it on top of the active layer.
+                    match self.doc().locate(*near) {
+                        Ok((layer, index)) => {
+                            let shift = put.get(&layer).copied().unwrap_or(0);
+                            let behind = index + shift;
+                            let at = if *above {
+                                behind + 1 + in_front.get(near).copied().unwrap_or(0)
+                            } else {
+                                behind
+                            };
+                            cmds.push(Command::AddShape { layer, shape: sh });
+                            cmds.push(Command::Reorder {
+                                shape: id,
+                                layer,
+                                index: at,
+                            });
+                            *put.entry(layer).or_default() += 1;
+                            if *above {
+                                *in_front.entry(*near).or_default() += 1;
+                            }
+                        }
+                        Err(_) => {
+                            let Some(layer) = self.active_layer() else {
+                                continue;
+                            };
+                            cmds.push(Command::AddShape { layer, shape: sh });
+                        }
+                    }
+                }
                 Change::AddGroup { name, paths, style } => {
                     let Some(layer) = self.active_layer() else {
                         continue;
@@ -874,6 +1177,56 @@ impl App {
         g.name = Some(tr(name));
         g
     }
+}
+
+/// The area `shape` covers (page space; its outlines welded into one,
+/// holes kept), for a cut line round it or a bleed (#2098).
+fn outer_area(shape: &Shape) -> BezPath {
+    let mut area = BezPath::new();
+    for p in tracedraw_tracecut::outlines(shape) {
+        if !all_closed(&p) || p.elements().is_empty() {
+            continue;
+        }
+        area = if area.elements().is_empty() {
+            tracedraw_core::shaping::simplify(&p)
+        } else {
+            tracedraw_core::shaping::overlay(&area, &p, tracedraw_core::shaping::Op::Weld)
+        };
+    }
+    area
+}
+
+/// The colour a bleed takes: the object's fill (a gradient's first
+/// colour), the first of a group's members that has one, else its
+/// outline's, else black.
+fn object_color(shape: &Shape) -> Color {
+    fn fill_color(s: &Shape) -> Option<Color> {
+        match &s.fill {
+            Fill::Solid(c) => return Some(*c),
+            Fill::Fountain(f) => {
+                if let Some(st) = f.stops.first() {
+                    return Some(st.color);
+                }
+            }
+            _ => {}
+        }
+        if let ShapeKind::Group { children } = &s.kind {
+            return children.iter().find_map(fill_color);
+        }
+        None
+    }
+    fn line_color(s: &Shape) -> Option<Color> {
+        if let Some(st) = &s.stroke {
+            return Some(st.color);
+        }
+        if let ShapeKind::Group { children } = &s.kind {
+            return children.iter().find_map(line_color);
+        }
+        None
+    }
+    fill_color(shape)
+        .or_else(|| line_color(shape))
+        .unwrap_or(Color::BLACK)
 }
 
 #[cfg(test)]
@@ -975,6 +1328,63 @@ mod tests {
     }
 
     #[test]
+    fn the_laser_program_goes_by_colour_and_cuts_last() {
+        let mut app = App::headless();
+        let plate = rect(&mut app, 10.0, 10.0, 100.0, 60.0);
+        let logo = rect(&mut app, 40.0, 30.0, 20.0, 20.0);
+        let blue = Stroke {
+            color: Color::rgb8(0, 0, 255),
+            ..Stroke::default()
+        };
+        app.engine
+            .run(&Command::SetStroke {
+                shapes: vec![logo],
+                stroke: Some(blue),
+            })
+            .expect("stroke");
+        app.select(vec![plate, logo]);
+        let items = app.tracecut_laser_items(laser::GroupBy::Color);
+        let keys: Vec<String> = laser::layer_keys(&items).into_iter().map(|(k, _)| k).collect();
+        // The plate keeps the default outline colour, the logo is blue.
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[1], "#0000FF");
+        let plate_key = keys[0].clone();
+        let by_layer = app.tracecut_laser_items(laser::GroupBy::Layer);
+        assert_eq!(laser::layer_keys(&by_layer).len(), 1);
+        let mut s = LaserSettings::default();
+        *s.spec.layer_mut("#0000FF") = laser::LayerSpec::for_mode(laser::Mode::Engrave);
+        let p = app.tracecut_laser(&s);
+        assert_eq!(p.layers, 2);
+        let eng = p.gcode.find("; Layer #0000FF").expect("engrave layer");
+        let cut = p
+            .gcode
+            .find(&format!("; Layer {plate_key}"))
+            .expect("cut layer");
+        assert!(eng < cut, "engraving runs before cutting");
+        assert_eq!(p.zero, Point::new(10.0, 10.0));
+        assert!(app.tracecut_laser_summary(&p).contains('2'));
+        // Working it out and showing it change nothing.
+        let rev = app.engine.revision();
+        let mut settings = crate::tracecut::ToolSettings::default();
+        settings.laser = s.clone();
+        let w = app.tracecut_work_out(crate::tracecut::ToolId::LaserOutput, &settings);
+        let scene = app.tracecut_scene(Some(&w));
+        assert_eq!(scene.marked.len(), 1, "the cut outline");
+        assert!(!scene.scored.is_empty(), "the engraving lines");
+        assert_eq!(app.engine.revision(), rev);
+        // The layer settings are kept with the tool's presets.
+        let json = settings.to_json(crate::tracecut::ToolId::LaserOutput);
+        let mut back = crate::tracecut::ToolSettings::default();
+        assert!(back.load_json(crate::tracecut::ToolId::LaserOutput, &json));
+        assert_eq!(back.laser.spec.layer("#0000FF").mode, laser::Mode::Engrave);
+        app.select(Vec::new());
+        assert_eq!(
+            app.tracecut_laser_summary(&app.tracecut_laser(&s)),
+            tr("tracecut.nothing_to_cut")
+        );
+    }
+
+    #[test]
     fn the_test_cut_is_a_small_job() {
         let app = App::headless();
         let p = app.tracecut_test_job(&PlotterSettings::default());
@@ -1067,6 +1477,7 @@ mod tests {
         let s = CutContourSettings {
             width: 0.0,
             remove_fill: true,
+            ..Default::default()
         };
         let c = app.tracecut_cut_contour(&s);
         let before = undo_len(&app);
@@ -1177,6 +1588,105 @@ mod tests {
         assert!(children
             .iter()
             .all(|s| s.fill == Fill::Solid(Color::BLACK) && s.stroke.is_none()));
+    }
+
+    /// #2098: with a bleed and Merge, a group of two overlapping
+    /// rectangles gets one Bleed behind it, grown by the bleed, in its
+    /// own colour, and one Cut line above it round both, in one step.
+    #[test]
+    fn bleed_and_merged_cut_line_go_round_the_outer_shape() {
+        let mut app = App::headless();
+        let a = rect(&mut app, 0.0, 0.0, 20.0, 20.0);
+        let b = rect(&mut app, 10.0, 0.0, 20.0, 20.0);
+        let red = Color::Rgb {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+        };
+        for id in [a, b] {
+            app.engine
+                .run(&Command::SetFill {
+                    shapes: vec![id],
+                    fill: Fill::Solid(red),
+                })
+                .expect("fill");
+        }
+        app.select(vec![a, b]);
+        app.group_selection();
+        let g = app.selection[0];
+        let s = CutContourSettings {
+            bleed: 2.0,
+            merge: true,
+            ..Default::default()
+        };
+        let c = app.tracecut_cut_contour(&s);
+        let before = undo_len(&app);
+        assert!(app.tracecut_apply_changes(&c));
+        assert_eq!(undo_len(&app), before + 1);
+        let shapes = &app.doc().pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 3);
+        let (bleed, group, line) = (&shapes[0], &shapes[1], &shapes[2]);
+        assert_eq!(group.id, g);
+        assert_eq!(
+            bleed.name.as_deref(),
+            Some(tr("tracecut.bleed_name").as_str())
+        );
+        assert_eq!(bleed.fill, Fill::Solid(red));
+        assert!(bleed.stroke.is_none());
+        let bb = bleed.bounds();
+        assert!(
+            (bb.x0 + 2.0).abs() < 0.05 && (bb.x1 - 32.0).abs() < 0.05,
+            "{bb:?}"
+        );
+        assert_eq!(
+            line.name.as_deref(),
+            Some(tr("tracecut.cut_line_name").as_str())
+        );
+        assert_eq!(line.fill, Fill::None);
+        assert!(matches!(
+            line.stroke.as_ref().map(|s| s.color),
+            Some(Color::Spot { .. })
+        ));
+        let lb = line.bounds();
+        assert!(lb.x0.abs() < 1e-6 && (lb.x1 - 30.0).abs() < 1e-6, "{lb:?}");
+        app.undo();
+        assert_eq!(app.doc().pages[0].layers[0].shapes.len(), 1);
+    }
+
+    /// A picture with see-through pixels gets its cut line round what
+    /// shows of it, not round its box (#3245).
+    #[test]
+    fn a_picture_is_cut_round_its_opaque_pixels() {
+        let mut app = App::headless();
+        let img = image::RgbaImage::from_fn(100, 100, |x, y| {
+            let (dx, dy) = (x as f64 - 49.5, y as f64 - 49.5);
+            let a = if dx * dx + dy * dy <= 30.0 * 30.0 { 255 } else { 0 };
+            image::Rgba([20, 120, 200, a])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png");
+        let id = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+                width_px: 100,
+                height_px: 100,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("picture");
+        app.select(vec![id]);
+        let c = app.tracecut_cut_contour(&CutContourSettings::default());
+        assert!(app.tracecut_apply_changes(&c));
+        let shapes = &app.doc().pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 2, "the picture and its cut line");
+        let line = &shapes[1];
+        assert_eq!(line.fill, Fill::None);
+        let lb = line.bounds();
+        // The disc spans 20 to 80.
+        assert!((lb.x0 - 20.0).abs() < 1.5 && (lb.x1 - 80.0).abs() < 1.5, "{lb:?}");
+        assert!(!line.page_path().contains(Point::new(3.0, 3.0)));
     }
 
     #[test]

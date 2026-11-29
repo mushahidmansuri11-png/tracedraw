@@ -21,8 +21,14 @@ use tracedraw_core::{
     geometry::Point, live::Effect, shaping::Join, Color, Command, ShapeId, ShapeKind,
 };
 
-/// How near (screen pixels) a press takes a contour handle.
-pub const HANDLE_PX: f64 = 9.0;
+/// How near (screen pixels) a press takes a contour handle, at least:
+/// the Options pick distance widens it (#2731: the handles were hard to
+/// take, above all by touch).
+pub const HANDLE_PX: f64 = 12.0;
+
+/// Side of the offset handle's square, screen pixels, at least: a larger
+/// node size in Options makes it larger (#2731).
+pub const HANDLE_SIDE_PX: f32 = 11.0;
 
 /// A handle of the selected contour on the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +61,10 @@ impl ContourHandles {
     pub fn of(id: ShapeId, s: &ContourSettings, b: tracedraw_core::geometry::Rect) -> Self {
         let s = s.clamped();
         let anchor = Point::new(b.x1, (b.y0 + b.y1) / 2.0);
-        let dir = if s.direction == ContourDirection::Outside {
+        let dir = if matches!(
+            s.direction,
+            ContourDirection::Outside | ContourDirection::Both
+        ) {
             1.0
         } else {
             -1.0
@@ -109,13 +118,16 @@ pub enum ContourDirection {
     Inside,
     #[default]
     Outside,
+    /// Inside and outside at once (#3085).
+    Both,
 }
 
 impl ContourDirection {
-    pub const ALL: [ContourDirection; 3] = [
+    pub const ALL: [ContourDirection; 4] = [
         ContourDirection::ToCenter,
         ContourDirection::Inside,
         ContourDirection::Outside,
+        ContourDirection::Both,
     ];
 
     pub fn key(self) -> &'static str {
@@ -123,6 +135,7 @@ impl ContourDirection {
             ContourDirection::ToCenter => "docker.to_center",
             ContourDirection::Inside => "docker.inside",
             ContourDirection::Outside => "docker.outside",
+            ContourDirection::Both => "docker.contour_both",
         }
     }
 }
@@ -157,6 +170,8 @@ pub struct ContourSettings {
     /// The last step's fill and outline colours.
     pub fill_to: Color,
     pub outline_to: Color,
+    /// The last step's colour for the end of a fountain fill (#1265).
+    pub fill_end_to: Color,
     /// -1 to 1.
     pub accel_objects: f64,
     pub accel_colors: f64,
@@ -172,6 +187,7 @@ impl Default for ContourSettings {
             color_blend: 0,
             fill_to: Color::WHITE,
             outline_to: Color::BLACK,
+            fill_end_to: Color::WHITE,
             accel_objects: 0.0,
             accel_colors: 0.0,
         }
@@ -204,10 +220,15 @@ impl ContourSettings {
         Effect::Contour {
             steps: s.steps,
             offset: s.offset,
-            outside: s.direction == ContourDirection::Outside,
+            outside: matches!(
+                s.direction,
+                ContourDirection::Outside | ContourDirection::Both
+            ),
             to_center: s.direction == ContourDirection::ToCenter,
+            both: s.direction == ContourDirection::Both,
             fill_to: s.fill_to,
             outline_to: Some(s.outline_to),
+            fill_end_to: Some(s.fill_end_to),
             color_blend: s.color_blend,
             corners: Some(s.corners),
             accel_objects: s.accel_objects,
@@ -222,8 +243,10 @@ impl ContourSettings {
             offset,
             outside,
             to_center,
+            both,
             fill_to,
             outline_to,
+            fill_end_to,
             color_blend,
             corners,
             accel_objects,
@@ -232,7 +255,9 @@ impl ContourSettings {
         else {
             return;
         };
-        self.direction = if *to_center {
+        self.direction = if *both {
+            ContourDirection::Both
+        } else if *to_center {
             ContourDirection::ToCenter
         } else if *outside {
             ContourDirection::Outside
@@ -245,6 +270,7 @@ impl ContourSettings {
         self.color_blend = *color_blend;
         self.fill_to = *fill_to;
         self.outline_to = outline_to.unwrap_or(*fill_to);
+        self.fill_end_to = fill_end_to.unwrap_or(*fill_to);
         self.accel_objects = *accel_objects;
         self.accel_colors = *accel_colors;
         *self = self.clamped();
@@ -311,7 +337,7 @@ impl App {
     /// over the offset handle when they meet).
     pub fn contour_handle_at(&self, p: Point) -> Option<ContourHandle> {
         let h = self.contour_handles()?;
-        let tol = HANDLE_PX / f64::from(self.view.zoom.max(1e-6));
+        let tol = (HANDLE_PX / f64::from(self.view.zoom.max(1e-6))).max(self.line_pick_tol());
         if h.steps.is_some_and(|q| (q - p).hypot() <= tol) {
             return Some(ContourHandle::Steps);
         }
@@ -364,10 +390,8 @@ impl App {
         let mut ids = Vec::new();
         for s in self.selected_shapes() {
             let has = s.effects.iter().any(is_contour);
-            if (!has && !add)
-                || (add && has)
-                || matches!(s.kind, ShapeKind::Bitmap { .. } | ShapeKind::Group { .. })
-            {
+            // Pictures take one too, round their opaque pixels (#3245).
+            if (!has && !add) || (add && has) {
                 continue;
             }
             let effects = with_contour(&s.effects, next.clone());
@@ -419,17 +443,61 @@ impl App {
         let Some(id) = self.hit_test_inside(at) else {
             return false;
         };
-        if self
-            .doc()
-            .find_shape(id)
-            .is_none_or(|s| matches!(s.kind, ShapeKind::Bitmap { .. } | ShapeKind::Group { .. }))
-        {
+        if self.doc().find_shape(id).is_none() {
             return false;
         }
         self.select(vec![id]);
         self.sync_contour_settings();
         self.contour_drag = Some(ContourDrag { id, start: at });
         true
+    }
+
+    /// The point of the edge of a visible object other than `id` (a
+    /// member of a group counts on its own) that lies within reach of
+    /// `p`, the nearest one: where a contour dragged there stops.
+    pub fn contour_edge_near(&self, id: ShapeId, p: Point) -> Option<Point> {
+        fn walk(
+            s: &tracedraw_core::Shape,
+            parent: tracedraw_core::geometry::Affine,
+            id: ShapeId,
+            p: Point,
+            tol: f64,
+            best: &mut Option<(Point, f64)>,
+        ) {
+            if !s.visible || s.id == id {
+                return;
+            }
+            let t = parent * s.transform;
+            match &s.kind {
+                ShapeKind::Group { children } => {
+                    for c in children {
+                        walk(c, t, id, p, tol, best);
+                    }
+                }
+                ShapeKind::ClipFrame { frame, .. } => walk(frame, t, id, p, tol, best),
+                _ => {
+                    let mut placed = s.clone();
+                    placed.transform = t;
+                    // Far objects are passed by their box.
+                    if !placed.bounds().inflate(tol, tol).contains(p) {
+                        return;
+                    }
+                    if let Some((q, d)) = crate::canvas::nearest_on_path(&placed.page_path(), p) {
+                        if best.is_none_or(|(_, bd)| d < bd) {
+                            *best = Some((q, d));
+                        }
+                    }
+                }
+            }
+        }
+        let tol = self.object_pick_tol() * 1.5;
+        let mut best = None;
+        for l in self.page_layers().into_iter().filter(|l| l.visible) {
+            for s in &l.shapes {
+                walk(s, tracedraw_core::geometry::Affine::IDENTITY, id, p, tol, &mut best);
+            }
+        }
+        best.filter(|(_, d)| *d <= tol).map(|(q, _)| q)
     }
 
     /// The pointer moved to `p` during a drag.
@@ -445,12 +513,23 @@ impl App {
         let c = b.center();
         // Away from the middle: outside; toward it: inside.
         let away = (p - c).hypot() > (dd.start - c).hypot();
-        let d = (p - dd.start).hypot();
+        // Near the edge of another object the contour reaches exactly to
+        // it, as far from the object's outline as that edge lies (#4084:
+        // it ran past a neighbour's edge, so two pieces could not be made
+        // to meet).
+        let d = match self.contour_edge_near(dd.id, p) {
+            Some(q) => crate::canvas::distance_to_path(&s.page_path(), q),
+            None => (p - dd.start).hypot(),
+        };
         if d < 1e-6 {
             return;
         }
         let mut st = self.contour;
-        if st.direction != ContourDirection::ToCenter {
+        // To centre and both sides stay as they are.
+        if matches!(
+            st.direction,
+            ContourDirection::Inside | ContourDirection::Outside
+        ) {
             st.direction = if away {
                 ContourDirection::Outside
             } else {
@@ -531,6 +610,141 @@ mod tests {
             .iter()
             .find(|e| is_contour(e))
             .cloned()
+    }
+
+    /// #3085: Both puts a contour on both sides of the object: the
+    /// effect says so, its handles go outward, a drag keeps it on both
+    /// sides, and the settings read it back.
+    #[test]
+    fn the_contour_can_go_both_ways() {
+        let mut app = App::headless();
+        let id = square(&mut app);
+        app.select(vec![id]);
+        app.contour.direction = ContourDirection::Both;
+        app.add_contour();
+        let Some(e @ Effect::Contour { both: true, .. }) = contour_of(&app, id) else {
+            panic!("a contour on both sides");
+        };
+        let mut s = ContourSettings::default();
+        s.take(&e);
+        assert_eq!(s.direction, ContourDirection::Both);
+        let b = app.doc().find_shape(id).expect("square").bounds();
+        assert_eq!(ContourHandles::of(id, &s, b).dir, 1.0);
+        // A drag toward the middle keeps both sides.
+        assert!(app.begin_contour(Point::new(19.0, 10.0)));
+        app.drag_contour(Point::new(13.0, 10.0));
+        app.contour_drag = None;
+        assert!(matches!(
+            contour_of(&app, id),
+            Some(Effect::Contour { both: true, .. })
+        ));
+        assert_eq!(app.contour.direction, ContourDirection::Both);
+        // Drawn on both sides.
+        let shape = app.doc().find_shape(id).expect("square");
+        let ev = tracedraw_core::live::evaluate(shape);
+        assert!(!ev.below.is_empty() && !ev.above.is_empty());
+    }
+
+    /// A contour dragged onto the edge of a neighbouring object stops on
+    /// it: it reaches as far as that edge lies from the object (#4084: it
+    /// ran past the edge). Away from any edge the drag sets it as before.
+    #[test]
+    fn a_contour_dragged_to_a_neighbour_stops_on_its_edge() {
+        let mut app = App::headless();
+        let id = square(&mut app);
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(26.0, 0.0, 46.0, 20.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("neighbour");
+        app.select(vec![id]);
+        app.contour.direction = ContourDirection::Outside;
+        app.contour.steps = 1;
+        let tol = app.object_pick_tol();
+        assert!(app.begin_contour(Point::new(19.5, 10.0)));
+        app.drag_contour(Point::new(26.0 + tol * 0.5, 10.3));
+        app.contour_drag = None;
+        let Some(Effect::Contour { offset, outside: true, .. }) = contour_of(&app, id) else {
+            panic!("an outside contour");
+        };
+        assert!((offset - 6.0).abs() < 0.05, "reaches the edge 6 mm away: {offset}");
+        // Off any edge: as far as the pointer moved.
+        assert!(app.begin_contour(Point::new(19.5, 10.0)));
+        app.drag_contour(Point::new(19.5, 10.0 - tol * 3.0 - 2.0));
+        app.contour_drag = None;
+        let Some(Effect::Contour { offset, .. }) = contour_of(&app, id) else {
+            panic!("a contour");
+        };
+        assert!((offset - (tol * 3.0 + 2.0)).abs() < 0.05, "{offset}");
+    }
+
+    /// A picture takes a contour (#3245), drawn round its opaque pixels;
+    /// before, pictures were left out of Apply and of a drag.
+    #[test]
+    fn a_picture_takes_a_contour() {
+        let mut app = App::headless();
+        let img = image::RgbaImage::from_fn(60, 60, |x, y| {
+            let a = if (15..45).contains(&x) && (15..45).contains(&y) { 255 } else { 0 };
+            image::Rgba([200, 40, 40, a])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png");
+        let id = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 60.0, 60.0),
+                width_px: 60,
+                height_px: 60,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("picture");
+        app.select(vec![id]);
+        app.contour.direction = ContourDirection::Outside;
+        app.add_contour();
+        assert!(contour_of(&app, id).is_some(), "the picture has a contour");
+        let shape = app.doc().find_shape(id).expect("picture");
+        let ev = tracedraw_core::live::evaluate(shape);
+        let b = tracedraw_core::geometry::Shape::bounding_box(&ev.below[0].page_path());
+        assert!(b.x0 > 5.0 && b.x1 < 55.0, "round the opaque square: {b:?}");
+        app.clear_contour();
+        assert!(app.begin_contour(Point::new(30.0, 30.0)));
+    }
+
+    /// A group takes a contour (#3245): Apply on a selected group puts
+    /// the contour on the group, drawn round its objects, and a drag on
+    /// the group starts one.
+    #[test]
+    fn a_group_takes_a_contour() {
+        let mut app = App::headless();
+        let a = square(&mut app);
+        let b = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(30.0, 0.0, 50.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("second");
+        app.select(vec![a, b]);
+        app.group_selection();
+        let g = app.selection[0];
+        assert!(matches!(
+            app.doc().find_shape(g).expect("group").kind,
+            ShapeKind::Group { .. }
+        ));
+        app.contour.direction = ContourDirection::Outside;
+        app.add_contour();
+        assert!(contour_of(&app, g).is_some(), "the group has a contour");
+        let shape = app.doc().find_shape(g).expect("group");
+        let ev = tracedraw_core::live::evaluate(shape);
+        assert!(!ev.below.is_empty(), "drawn round the group");
+        // Cleared, then started again by a drag on the group.
+        app.clear_contour();
+        assert!(contour_of(&app, g).is_none());
+        assert!(app.begin_contour(Point::new(10.0, 10.0)));
+        assert_eq!(app.selection, vec![g]);
     }
 
     #[test]
@@ -625,6 +839,23 @@ mod tests {
             Some(ContourHandle::Steps)
         );
         assert_eq!(app.contour_handle_at(Point::new(40.0, 40.0)), None);
+        // A press 11 screen pixels off still takes it (#2731), and a
+        // larger pick distance in Options reaches further.
+        let px = 1.0 / f64::from(app.view.zoom.max(1e-6));
+        assert_eq!(
+            app.contour_handle_at(Point::new(26.0, 10.0 + 11.0 * px)),
+            Some(ContourHandle::Offset)
+        );
+        assert_eq!(
+            app.contour_handle_at(Point::new(26.0, 10.0 + 18.0 * px)),
+            None
+        );
+        app.settings.nodes.pick_distance = 20.0;
+        assert_eq!(
+            app.contour_handle_at(Point::new(26.0, 10.0 + 18.0 * px)),
+            Some(ContourHandle::Offset)
+        );
+        app.settings.nodes.pick_distance = 6.0;
         let steps = app.engine.history_labels().0.len();
         // The offset handle to 32 mm: 3 steps of 4 mm, live at each move.
         app.drag_contour_handle(ContourHandle::Offset, Point::new(29.0, 10.0), false);
@@ -703,11 +934,14 @@ mod tests {
         assert_eq!(app.contour.direction, ContourDirection::ToCenter);
         app.contour.corners = Join::Round;
         app.contour.accel_colors = 0.5;
+        // The last fill colour, for fountain fills (#1265).
+        app.contour.fill_end_to = Color::BLACK;
         app.apply_contour_settings();
         let Some(Effect::Contour {
             to_center,
             corners,
             accel_colors,
+            fill_end_to,
             ..
         }) = contour_of(&app, id)
         else {
@@ -716,6 +950,10 @@ mod tests {
         assert!(to_center);
         assert_eq!(corners, Some(Join::Round));
         assert_eq!(accel_colors, 0.5);
+        assert_eq!(fill_end_to, Some(Color::BLACK));
+        app.contour = ContourSettings::default();
+        app.sync_contour_settings();
+        assert_eq!(app.contour.fill_end_to, Color::BLACK);
         app.clear_contour();
         assert!(contour_of(&app, id).is_none());
         // Settings from an older contour and odd values.
@@ -725,8 +963,10 @@ mod tests {
             offset: f64::NAN,
             outside: false,
             to_center: false,
+            both: false,
             fill_to: Color::BLACK,
             outline_to: None,
+            fill_end_to: None,
             color_blend: 9,
             corners: None,
             accel_objects: 3.0,

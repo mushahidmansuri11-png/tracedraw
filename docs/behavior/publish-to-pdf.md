@@ -16,7 +16,11 @@ is downloaded). The dialog is `ui/publish_pdf.rs`; the file comes from
   with more than one open; symbols are renumbered so each drawing's
   instances keep theirs), Current Page, Pages with a list such as
   `1-3, 5` (pages that do not exist are left out; a list that names no
-  page is refused), and Selection (only with a selection).
+  page is refused), and Selection (only with a selection). Selection,
+  once exported with, is where the dialog opens the next time while
+  objects are selected, with the page size chosen for it; any other
+  range exported with starts it at Current document again (#4141,
+  `PublishPrefs::range_selection`).
 - Page size, for Selection: Defined by document (the page with the
   selected objects only) or Defined by selected objects (a page the size
   of the selection's bounds, the default).
@@ -31,7 +35,9 @@ is downloaded). The dialog is `ui/publish_pdf.rs`; the file comes from
 
 ## Color
 
-For PDF/X: Output condition (FOGRA39 by default) and the note about the
+For PDF/X: Output condition (empty by default: the drawing's CMYK
+profile, shown greyed in the field, see `colour-management.md`, #3829)
+and the note about the
 output intent's profile (the CMYK profile of Colour Management). A plain
 PDF keeps the drawing's colours as they are.
 
@@ -127,14 +133,25 @@ bleed).
 Printers' marks (#789), off by default and kept with the preferences
 and in saved presets (the Prepress preset ticks Crop marks):
 
+All printers' marks (#2197) ticks or unticks every mark below at once,
+and shows ticked when all are.
+
 - Crop marks: 5 mm lines at the page's edges, starting 1.5 mm outside
   the bleed.
+- Bleed marks (#2197): 3.5 mm lines at the bleed's edges, starting
+  1.5 mm outside it, beside the crop marks; none without a bleed
+  (`imposition::bleed_marks`).
 - Registration marks: a target (2 mm circle with a cross) in the middle
   of each side.
 - Color bars: the four process inks, their two-ink overprints and the
   50 % tints, 4 mm patches left of the top target.
+- Densitometer scale (#2197): eleven black steps from 0 to 100 %,
+  right of the top target.
 - File information: the drawing's name, the page's name, the page and
   page count and the date and time, under the page.
+
+Checks: `imposition::tests::page_marks_sit_around_each_page_in_its_own_coordinates`,
+`ui::publish_pdf::tests::all_printers_marks_and_bleed_marks`.
 
 The marks are the Print dialog's (`printing.md`), made by the same code
 (`imposition::page_marks`, each page on its own fitted sheet). With any

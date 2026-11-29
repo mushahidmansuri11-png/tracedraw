@@ -14,9 +14,11 @@ pub mod bar_items;
 pub mod barcode_wizard;
 pub mod bars;
 pub mod before_after;
+pub mod benchmark;
 pub mod bitmap_dialogs;
 pub mod bitmap_preview;
 pub mod brand;
+pub mod btn_icons;
 pub mod brush_bars;
 pub mod callout_bar;
 pub mod chrome;
@@ -24,10 +26,15 @@ pub mod clip_bar;
 pub mod color_docker;
 pub mod color_management;
 pub mod color_picker;
+pub mod color_styles_docker;
 pub mod command_search;
 pub mod comments_docker;
 pub mod connector_bar;
 pub mod context;
+pub mod context_menu_branches;
+pub mod context_menu_editor;
+pub mod context_menu_filter;
+pub mod context_menus;
 pub mod contour_bar;
 pub mod convert_colors;
 pub mod coords_docker;
@@ -35,6 +42,7 @@ pub mod crop_bar;
 pub mod cursors;
 pub mod curve_edit;
 pub mod defaults_dialog;
+pub mod detached;
 pub mod dialogs;
 pub mod dimension_bar;
 pub mod distort_bar;
@@ -52,21 +60,27 @@ pub mod envelope_ui;
 pub mod export_docker;
 pub mod extrude_bar;
 pub mod field;
+pub mod flare;
 pub mod fill_tool_bars;
 pub mod focus_bar;
 pub mod font_list;
+pub mod chart_dialog;
 pub mod font_manager;
 pub mod font_sampler;
+pub mod formula_dialog;
+pub mod pins_dialog;
 pub mod fountain_place;
 pub mod fx_icons;
 pub mod github_dialogs;
 pub mod glyphs_docker;
+pub mod gpu_hint;
 pub mod hint_pics;
 pub mod hints;
 pub mod icon_paint;
 pub mod icons;
 pub mod keynav;
 pub mod lab_dialog;
+pub mod layer_effects;
 pub mod layout_options;
 pub mod line_style;
 pub mod macros_ui;
@@ -74,6 +88,7 @@ pub mod menu_glyphs;
 pub mod menu_pics;
 pub mod menus;
 pub mod missing_fonts;
+pub mod fx_panel;
 pub mod objects_docker;
 pub mod options;
 pub mod options_global;
@@ -97,23 +112,40 @@ pub mod print_merge_docker;
 pub mod print_preview;
 pub mod propbar;
 pub mod publish_pdf;
+pub mod recolor;
+pub mod replace_color;
 pub mod rulers;
 pub mod save_as;
 pub mod screen_margins;
+pub mod select_same_docker;
 pub mod shaping_docker;
 pub mod shelf_docker;
+pub mod sizes;
 pub mod slider;
 pub mod status;
 pub mod straighten_dialog;
+pub mod stretch_zones_dialog;
+pub mod pixel_bar;
+pub mod pixel_layers;
+pub mod pixel_cmds;
+pub mod pixel_icons;
+pub mod pixel_menu_icons;
+pub mod pixel_mode;
+pub mod pixel_lights;
 pub mod symmetry_bar;
+pub mod font_size_popup;
 pub mod tab_focus;
 pub mod table_bar;
 pub mod tabs;
 pub mod template_dialog;
+pub mod text_bar;
 pub mod text_docker;
+pub mod text_field_menu;
 pub mod text_path_bar;
 pub mod time_tracker;
+pub mod workflow;
 pub mod trace_dialog;
+pub mod trace_progress;
 pub mod tracecut;
 pub mod tracecut_cut;
 pub mod tracecut_make;
@@ -127,7 +159,13 @@ pub mod tips;
 pub mod toolbar;
 pub mod toolbox;
 pub mod transform_docker;
+pub mod transform_each;
 pub mod transparency_docker;
+pub mod shape_gen_docker;
+pub mod symbol_scatter_docker;
+pub mod frame_gen_docker;
+pub mod mockup_docker;
+pub mod shape3d_docker;
 pub mod vector_mosaic_docker;
 pub mod welcome;
 pub mod window_bars;
@@ -271,6 +309,24 @@ impl egui::Widget for Rail<'_> {
     }
 }
 
+/// The drawing's name for the window title: the tab's title with the
+/// file's whole path in place of its bare name, so where the drawing is
+/// kept can be read there and the status bar need not say it (#1126).
+/// What the tab adds to the name stays (the star of unsaved changes, the
+/// number of a second window). A drawing not saved yet keeps its name.
+pub(crate) fn titled_with_path(tab_title: &str, file: Option<&std::path::Path>) -> String {
+    let Some(path) = file else {
+        return tab_title.to_string();
+    };
+    let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) else {
+        return tab_title.to_string();
+    };
+    match tab_title.strip_prefix(stem.as_str()) {
+        Some(rest) if !stem.is_empty() => format!("{}{rest}", path.display()),
+        _ => tab_title.to_string(),
+    }
+}
+
 /// Set the window title (the page title in a browser) when it changes.
 fn set_window_title(ctx: &egui::Context, title: String) {
     let id = egui::Id::new("tracedraw_window_title");
@@ -286,6 +342,8 @@ fn set_window_title(ctx: &egui::Context, title: String) {
 
 pub fn root(app: &mut App, ui: &mut Ui) {
     let steps = app.step_merge_start();
+    // The Color Eyedropper's sample of the window's pixels (#3040).
+    app.screen_sample_frame(ui.ctx());
     // Tab and Shift+Tab stay in the window that has the focus (#1258).
     tab_focus::begin(ui.ctx());
     // The interface keeps inside the screen's safe area: clear of the
@@ -298,8 +356,15 @@ pub fn root(app: &mut App, ui: &mut Ui) {
     } else {
         root_frame(app, ui);
     }
+    // The drawings in windows of their own (#2904).
+    let ctx = ui.ctx().clone();
+    detached::show(app, &ctx);
+    // Sample from Screen: a cover over everything takes the next click.
+    app.screen_pick_cover(&ctx);
     // An import that asked a question first goes where it was placed.
     app.finish_waiting_import_placement();
+    // The next of several files picked with File > Import (#2695).
+    app.advance_import_queue();
     keynav::end_frame(ui.ctx());
     tab_focus::end(ui.ctx());
     // The steps a number field made one after another are one undo step.
@@ -359,6 +424,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     app.docker_preview.clear();
     app.step_preview_shown = false;
     app.doc_palette_rect = None;
+    app.color_styles_rect = None;
     app.palette_strip_rects.clear();
     app.docker_preview_point = None;
     let ctx = ui.ctx().clone();
@@ -374,11 +440,21 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     crate::theme::set_button_sizes(app.settings.button_size, app.settings.toolbox_button_size);
     apply_theme(&ctx, &crate::settings::effective_theme(&app.settings));
     apply_shadows(&ctx, app.settings.ui_shadows && !software_renderer());
+    // Customization > Appearance > Translucent menus.
+    crate::theme::set_menu_opacity(
+        app.settings
+            .translucent_menus
+            .then_some(app.settings.menu_opacity),
+    );
     // Said once in the status bar: a software adapter draws the window.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(name) = crate::gpu::take_software_note() {
         note_software_renderer(app, &name);
     }
+    // Slow frames on the CPU with a graphics card idle: a hint once a run
+    // to turn hardware acceleration on.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_hint::update(app, &ctx);
     // Said once: the last start showed no window, so this one draws with
     // the next renderer; a click opens Options to choose again (#1999).
     #[cfg(not(target_arch = "wasm32"))]
@@ -389,6 +465,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     }
     crate::ui::icons::set_colored(app.settings.colored_icons);
     menus::invoke::set_bindings(&app.settings.shortcuts);
+    menus::set_command_icons(&app.settings.command_icons);
     // F1: the Help page of the open dialog, the docker or the tool.
     if app.shortcut_editor.capture.is_none() {
         crate::help::handle_f1(app, &ctx);
@@ -398,8 +475,11 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     keep_tab_on_the_drawing(app, &ctx);
     // The menu bar and an open menu or list take their keys first, so
     // that the arrows never nudge the drawing then (#1839).
-    keynav::frame(&ctx, app.shortcut_editor.capture.is_some());
-    app.keyboard(&ctx);
+    // The preview owns its keys until it returns to the drawing.
+    if !app.fullscreen_preview {
+        keynav::frame(&ctx, app.shortcut_editor.capture.is_some());
+        app.keyboard(&ctx);
+    }
     // A menu command run by a shortcut of the user's.
     if let Some(cmd) = app.pending_command.take() {
         if !menus::run_command(app, &ctx, &cmd) {
@@ -408,7 +488,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     }
 
     let doc_name = if app.has_document() && !app.show_welcome {
-        app.document_tab_title(app.active_doc)
+        titled_with_path(&app.document_tab_title(app.active_doc), app.file.as_deref())
     } else {
         tr("welcome.title")
     };
@@ -455,10 +535,23 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     if ctx.global_style().interaction.tooltip_delay != delay {
         ctx.all_styles_mut(|s| s.interaction.tooltip_delay = delay);
     }
+    // Combo box lists as tall as the window allows before they scroll
+    // (#3492).
+    let room = crate::ui::keynav::list_height(ctx.content_rect().height());
+    if ctx.global_style().spacing.combo_height != room {
+        ctx.all_styles_mut(|s| s.spacing.combo_height = room);
+    }
     // Session recovery: this session's marker, and what one that ended
     // without closing left. An idle window still checks in, with a frame
     // a minute, so another window never takes it for gone.
     app.session_tick(crate::recovery::now_secs());
+    // Help > Benchmark started TraceDraw again with or without the
+    // graphics card: its test runs again in this start.
+    if app.settings.benchmark_resume.is_some()
+        && matches!(app.dialog, crate::ui::dialogs::Dialog::None)
+    {
+        crate::ui::benchmark::resume(app);
+    }
     if app.session.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_secs(
             crate::recovery::HEARTBEAT_SECS,
@@ -469,6 +562,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     }
     // VBA macros: their requests, dialogs, forms and editor.
     macros_ui::frame(app, &ctx);
+    // Print Merged Document's drawing goes once its printing is over.
+    app.close_printed_merge();
     // A print on its way to a printer (#810).
     if app.poll_print_job() {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -509,10 +604,58 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             .exact_size(24.0)
             .resizable(false)
             .show_separator_line(false)
-            .show(ui, |ui| menus::menu_bar(app, ui))
+            .show(ui, |ui| {
+                // A right click on the bar's empty part opens the toolbars'
+                // menu, as on the other bars (discussion #3918). Under the
+                // titles, which take their own clicks.
+                let empty = ui.interact(
+                    ui.max_rect(),
+                    egui::Id::new("menu_bar_background"),
+                    egui::Sense::click(),
+                );
+                crate::ui::bars::menu_bar_menu(app, &empty);
+                // Minimize, Maximize and Close at the right end, and the empty
+                // part of the bar as a title bar, when turned on (#2574).
+                let menus = |app: &mut App, ui: &mut Ui| {
+                    if app.pixel_edit.is_some() {
+                        pixel_mode::menu_bar(app, ui)
+                    } else {
+                        menus::menu_bar(app, ui)
+                    }
+                };
+                if !crate::window_buttons::shown(app) {
+                    menus(app, ui);
+                    return;
+                }
+                let full = ui.max_rect();
+                let split = full.right() - crate::window_buttons::WIDTH;
+                let left = egui::Rect::from_min_max(full.min, egui::pos2(split, full.bottom()));
+                let right = egui::Rect::from_min_max(egui::pos2(split, full.top()), full.max);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| menus(app, ui));
+                // The bar takes the whole width it is given: the empty part
+                // starts after its last title. Taken from the bar's width it
+                // was always empty, so the bar never moved the window (#3134).
+                let used = ui
+                    .ctx()
+                    .data(|d| {
+                        d.get_temp::<(Vec<egui::Rect>, usize)>(egui::Id::new(menus::MENU_BAR_LAYOUT))
+                    })
+                    .and_then(|(titles, _)| titles.iter().map(|r| r.right()).reduce(f32::max))
+                    .unwrap_or(left.left())
+                    .clamp(left.left(), split);
+                let gap = egui::Rect::from_min_max(
+                    egui::pos2(used, full.top()),
+                    egui::pos2(split, full.bottom()),
+                );
+                crate::window_buttons::title_area(ui, gap);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+                    crate::window_buttons::show(app, ui)
+                });
+            })
             .response
             .rect;
         tab_focus::set_menu_bar(&ctx, menu_bar);
+        crate::frame_mark("the menus");
     }
     // The bars, where the layout puts them (see bars.rs). Outer panels
     // come first: the status bar (at the very bottom, or right under the
@@ -564,10 +707,11 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     let palette_edge = palette_spot == bars::PaletteSpot::Edge;
     let show_palette = app.settings.palette.show_palette;
     // A document palette taken out into a bar of its own shows there, not
-    // in the row as well.
-    let show_doc_palette = show_palette
-        && app.settings.palette.show_document
-        && !app.extra_palettes.iter().any(|r| r.document);
+    // in the row as well. Hiding the default palette leaves it shown.
+    // The image editing mode keeps no colours with the drawing.
+    let show_doc_palette = app.settings.palette.show_document
+        && !app.extra_palettes.iter().any(|r| r.document)
+        && app.pixel_edit.is_none();
     // Palette bars lie at the places `BarSlot` names along each side,
     // from the edge inwards; each bar drawn at a side is noted for the
     // drops of a dragged palette bar beside it (`palette_bars::side_target`).
@@ -637,6 +781,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             palette_bars::mark_bar(app, dock, r);
         }
     }
+    // Toolbars the user made docked at a side: columns inside the toolbox.
+    bars::docked_columns(app, ui);
     bars_at(app, ui, COLUMNS, BarSlot::AfterToolbox);
 
     // The docker columns: the default one at the right (right-to-left
@@ -647,6 +793,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     // the drawing, and the palette can lie between the two. Where the
     // columns are is kept for the frame (`dockers::DOCKER_COLUMNS`), for
     // the drop bands of a dragged docker or palette.
+    crate::frame_mark("the bars");
     app.reconcile_dockers();
     use crate::app::DockerPlace;
     let mut columns: Vec<(DockerPlace, egui::Rect)> = Vec::new();
@@ -670,6 +817,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         }
     }
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(dockers::DOCKER_COLUMNS), columns));
+    crate::frame_mark("the dockers");
     bars_at(app, ui, COLUMNS, BarSlot::Inner);
 
     if show_palette && palette_beside && matches!(palette_dock, Dock::Left | Dock::Right) {
@@ -710,11 +858,14 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             }
         };
         if show_doc_palette {
-            let r = side(panel("document_palette"), palette::row_h(app))
-                .frame(palette_frame)
-                .show(ui, |ui| palette::document_palette_row(app, ui))
-                .response
-                .rect;
+            let r = side(
+                panel("document_palette"),
+                palette::thickness(app, palette::Row::Document),
+            )
+            .frame(palette_frame)
+            .show(ui, |ui| palette::document_palette_row(app, ui))
+            .response
+            .rect;
             let d = if palette_dock == Dock::Top {
                 Dock::Top
             } else {
@@ -761,7 +912,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     // Document tabs above the rulers.
     // The tabs' blue line is the strip's lower edge: no separator and no
     // gap between it and the rulers.
-    if !immersive {
+    // The image editing mode shows the picture alone, without the tabs.
+    if app.pixel_edit.is_none() && !crate::touch_panels::immersive(app) {
         Panel::top("document_tabs")
             .frame(Frame::new().fill(crate::theme::Tokens::tab_strip()))
             .show_separator_line(false)
@@ -772,6 +924,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(Tokens::panel()))
             .show(ui, |ui| welcome::welcome_screen(app, ui));
+        update_card::show(app, &ctx);
         command_search::show(app, &ctx);
         dialogs::show(app, &ctx);
         return;
@@ -781,6 +934,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(Tokens::panel()))
             .show(ui, |_| {});
+        update_card::show(app, &ctx);
         command_search::show(app, &ctx);
         dialogs::show(app, &ctx);
         return;
@@ -789,6 +943,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(Tokens::panel()))
             .show(ui, |ui| preview::page_sorter(app, ui));
+        update_card::show(app, &ctx);
         command_search::show(app, &ctx);
         dialogs::show(app, &ctx);
         return;
@@ -798,23 +953,35 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         .frame(Frame::NONE)
         .show(ui, |ui| {
             let full = ui.available_rect_before_wrap();
-            if app.window_layout == windows::WindowLayout::Tabs || app.docs.is_empty() {
-                drawing_window(app, ui, full);
-            } else {
+            if app.pixel_edit.is_some() {
+                pixel_mode::canvas(app, ui, full);
+            } else if app.window_layout != windows::WindowLayout::Tabs && !app.docs.is_empty() {
                 windows::arranged(app, ui, full);
+            } else if detached::is_detached(app, app.active_doc) {
+                // The active drawing is in its own window (#2904): this
+                // one shows its own drawing as it was left.
+                main_window_parked(app, ui, full);
+            } else {
+                drawing_window(app, ui, full);
             }
         });
+    crate::frame_mark("the drawing");
 
     if app.has_document() && !app.show_welcome {
         symmetry_bar::show(app, &ctx);
+        font_size_popup::show(app, &ctx);
+        pixel_bar::show(app);
         clip_bar::show(app, &ctx);
         focus_bar::show(app, &ctx);
         effect_picker::show(app, &ctx);
+        crate::cut_tools::grid_cut_window(app, &ctx);
         crate::perspective_draw::show_bar(app, &ctx);
     }
     update_card::show(app, &ctx);
     command_search::show(app, &ctx);
     dialogs::show(app, &ctx);
+    crate::layout_grids::page_grid_window(app, &ctx);
+    crate::pattern_maker::pattern_maker_window(app, &ctx);
     // A change this frame made to a master shows on its clones at once.
     let before = app.engine.revision();
     app.sync_object_clones();
@@ -932,6 +1099,23 @@ fn smooth_wheel_notch(unit: egui::MouseWheelUnit, line_speed: f32, height: f32, 
     points.max(1.0)
 }
 
+/// The main window's drawing while the active one is in a window of its
+/// own (#2904): its page as its view left it; a click makes it active.
+fn main_window_parked(app: &mut App, ui: &mut Ui, full: egui::Rect) {
+    match detached::main_doc(app) {
+        Some(m) => {
+            let resp = ui.interact(full, egui::Id::new("main_window_parked"), Sense::click());
+            windows::paint_parked(app, ui, m, full);
+            if resp.clicked() {
+                app.switch_document(m);
+            }
+        }
+        None => {
+            ui.painter().rect_filled(full, 0.0, Tokens::panel());
+        }
+    }
+}
+
 /// The active drawing's window in `full`: rulers, the canvas with its
 /// tools, scrollbars, the page tabs and the navigator.
 pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
@@ -963,15 +1147,19 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     let painter = ui.painter_at(canvas_rect);
 
     // Wheel: with the default setting the wheel zooms about the
-    // pointer, Ctrl+wheel scrolls vertically and Alt+wheel
-    // horizontally; with the scroll setting the wheel scrolls,
+    // pointer, Ctrl+wheel and Shift+wheel scroll horizontally (Ctrl+wheel
+    // zooms with Ctrl+wheel zooms ticked, #3473) and
+    // Alt+wheel vertically (#3087); with the scroll setting the wheel scrolls,
     // Shift+wheel horizontally and Ctrl+wheel zooms. Pinch zooms.
     // Edit Fill and Outline Pen leave the wheel to the drawing outside
     // them, so it can be zoomed to see the change; nothing else of the
-    // drawing takes the pointer meanwhile (#1035).
+    // drawing takes the pointer meanwhile (#1035). So does a bitmap
+    // effect's dialog, whose effect shows on the drawing (#2799).
     let wheel_through_dialog = matches!(
         app.dialog,
-        crate::ui::dialogs::Dialog::EditFill(_) | crate::ui::dialogs::Dialog::OutlinePen(_)
+        crate::ui::dialogs::Dialog::EditFill(_)
+            | crate::ui::dialogs::Dialog::OutlinePen(_)
+            | crate::ui::dialogs::Dialog::Effect(_)
     ) && ui.ctx().pointer_hover_pos().is_some_and(|p| {
         canvas_rect.contains(p) && crate::ui::chrome::over_modal_blocker(ui.ctx(), p)
     });
@@ -984,6 +1172,13 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         // egui leaves unsmoothed) apply at once.
         let mut zoom_glide_notches = 0.0f32;
         let mut zoom_now_notches = 0.0f32;
+        // The wheel's own turn in points: egui takes Ctrl+wheel for a
+        // zoom and gives no scroll for it.
+        let mut wheel_points = egui::Vec2::ZERO;
+        // Whether this frame's wheel turned in notches (a mouse wheel),
+        // not in a touchpad's fine steps, and whether it held a pinch.
+        let mut wheel_notched = false;
+        let mut pinched = false;
         let (scroll, notches, any_notches, zoom_delta, mods) = ui.input(|i| {
             // Wheel notches this frame (the smoothed delta is spread
             // over several frames, so the zoom steps come from the
@@ -1000,11 +1195,16 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         ..
                     } => {
                         if *phase == egui::TouchPhase::Move {
-                            let points = match u {
-                                egui::MouseWheelUnit::Point => delta.y,
-                                egui::MouseWheelUnit::Line => delta.y * line,
-                                egui::MouseWheelUnit::Page => delta.y * height,
+                            let scale = match u {
+                                egui::MouseWheelUnit::Point => 1.0,
+                                egui::MouseWheelUnit::Line => line,
+                                egui::MouseWheelUnit::Page => height,
                             };
+                            wheel_points += *delta * scale;
+                            if *u != egui::MouseWheelUnit::Point || delta.length() >= 8.0 {
+                                wheel_notched = true;
+                            }
+                            let points = delta.y * scale;
                             let n = points / smooth_wheel_notch(*u, line, height, web);
                             if *u == egui::MouseWheelUnit::Point && delta.length() < 8.0 {
                                 zoom_now_notches += n;
@@ -1017,6 +1217,10 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         // sideways.
                         any_notches += (delta.x + delta.y) / per;
                         delta.y / per
+                    }
+                    egui::Event::Zoom(_) => {
+                        pinched = true;
+                        0.0
                     }
                     _ => 0.0,
                 })
@@ -1051,7 +1255,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
             // to the middle of the view, and the pointer with it, and the
             // zoom (its whole glide) goes about the middle.
             let wheel_zooms = if app.settings.wheel_zooms {
-                !mods.alt && !mods.ctrl
+                !mods.alt && !mods.ctrl && !mods.shift
             } else {
                 mods.ctrl
             };
@@ -1068,26 +1272,61 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
             } else {
                 h
             };
-            if zoom_delta != 1.0 {
+            // Ctrl+wheel scrolls sideways (#3087): egui makes a mouse
+            // wheel's turn with Ctrl a zoom, spread over a few frames, and
+            // the drawing zoomed as with the plain wheel. A touchpad's
+            // fine steps with Ctrl (a pinch on some systems) still zoom,
+            // and so does every Ctrl+wheel with Ctrl+wheel zooms (#3473).
+            let ctrl_pans = app.settings.wheel_zooms
+                && !app.settings.ctrl_wheel_zooms
+                && mods.ctrl
+                && !pinched;
+            let pan_id = egui::Id::new("ctrl_wheel_pans");
+            if ctrl_pans && wheel_points != egui::Vec2::ZERO {
+                ui.ctx().data_mut(|d| d.insert_temp(pan_id, wheel_notched));
+            }
+            let ctrl_pans = ctrl_pans
+                && ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(pan_id))
+                    .unwrap_or(false);
+            if ctrl_pans {
+                if wheel_points != egui::Vec2::ZERO {
+                    app.view.pan(if wheel_points.y != 0.0 {
+                        egui::vec2(wheel_points.y, wheel_points.x)
+                    } else {
+                        wheel_points
+                    });
+                }
+            } else if zoom_delta != 1.0 {
                 app.view.zoom_at(h, zoom_delta);
             } else if app.settings.wheel_zooms {
+                // Alt+wheel scrolls up and down, Shift+wheel sideways (the
+                // system may send it sideways already); Alt+wheel scrolled
+                // sideways (#3087).
                 if mods.alt && scroll != egui::Vec2::ZERO {
-                    app.view.pan(egui::vec2(scroll.y, scroll.x));
-                } else if mods.ctrl && scroll != egui::Vec2::ZERO {
                     app.view.pan(scroll);
+                } else if mods.shift && scroll != egui::Vec2::ZERO {
+                    app.view.pan(if scroll.y != 0.0 {
+                        egui::vec2(scroll.y, scroll.x)
+                    } else {
+                        scroll
+                    });
                 } else if !mods.shift && (zoom_glide_notches != 0.0 || zoom_now_notches != 0.0) {
                     // A notch zooms in one glide over a few frames instead
                     // of one jump; its frames multiply to the step a
                     // notch (#766), in the browser too (#1016). The glide
                     // is shorter the faster the wheel turns (#1648); with
-                    // Smooth zoom off a notch zooms at once.
+                    // Smooth zoom off (or Light zoom on) a notch zooms at
+                    // once.
                     if zoom_now_notches != 0.0 {
                         app.view.zoom_at(anchor, step.powf(zoom_now_notches));
                     }
                     if zoom_glide_notches != 0.0 {
-                        if app.settings.smooth_zoom {
+                        // Light zoom: no glide, one jump a notch.
+                        if app.settings.smooth_zoom && !app.settings.light_zoom {
                             let now = ui.input(|i| i.time);
-                            app.zoom_glide.add(zoom_glide_notches, step, anchor, now);
+                            app.zoom_glide.add(zoom_glide_notches, step, anchor, now, &app.view);
                         } else {
                             app.zoom_glide.stop();
                             app.view.zoom_at(anchor, step.powf(zoom_glide_notches));
@@ -1097,7 +1336,9 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
             } else if mods.ctrl && notches != 0.0 {
                 app.view.zoom_at(anchor, zoom_factor);
             } else if scroll != egui::Vec2::ZERO {
-                app.view.pan(if mods.shift {
+                // Shift+wheel sideways; a system (Windows) that sends it
+                // sideways already is not turned back up and down (#4114).
+                app.view.pan(if mods.shift && scroll.y != 0.0 {
                     egui::vec2(scroll.y, scroll.x)
                 } else {
                     scroll
@@ -1108,10 +1349,12 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     // The wheel zoom's glide goes on, the pointer on the canvas or not.
     if app.zoom_glide.active() {
         let dt = ui.input(|i| i.stable_dt);
+        app.zoom_glide.follow(&app.view);
         let f = app.zoom_glide.advance(dt);
         if f != 1.0 {
             app.view.zoom_at(app.zoom_glide.anchor(), f);
         }
+        app.zoom_glide.land(&mut app.view);
         ui.ctx().request_repaint();
     }
     // A flick's slide (Pan inertia, #831).
@@ -1146,7 +1389,14 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                 .flatten()
         });
         if let Some(s) = press.filter(|s| canvas_rect.contains(*s)) {
-            app.multipage_press(s);
+            // Shift+click on the facing page's object adds it to the
+            // selection (#3488).
+            let adopted = mods.shift
+                && app.tool == crate::tools::Tool::Pick
+                && app.spread_shift_press(s);
+            if !adopted {
+                app.multipage_press(s);
+            }
         }
     }
     if two_fingers.is_none()
@@ -1172,6 +1422,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     envelope_ui::draw_envelopes(app, &painter);
     dimension_bar::draw_preview(app, &painter);
     callout_bar::draw_preview(app, &painter);
+    crate::balloons::draw_handles(app, &painter);
     distort_bar::draw_handles(app, &painter);
     extrude_bar::draw_handles(app, &painter);
     crop_bar::draw_area(app, &painter, canvas_rect);
@@ -1181,13 +1432,14 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     canvas::draw_live_guides(app, &painter, canvas_rect);
     canvas::draw_snap_mark(app, &painter);
     crate::brushes::draw_resize(app, &painter);
-    app.draw_right_drag(&painter);
+    let text_drop_target = app.right_drag_text_target(mods);
+    app.draw_right_drag(&painter, mods, text_drop_target);
     if !crate::touch_panels::immersive(app) {
         crate::touch_modifiers::keys_on_drawing(app, ui, canvas_rect);
     }
+    crate::touch_bars::bars_on_drawing(app, ui, canvas_rect);
     crate::touch_panels::on_drawing(app, ui, canvas_rect);
-    crate::touch_paint::on_drawing(app, ui, canvas_rect);
-    crate::shape_builder::on_drawing(app, ui, canvas_rect);
+    crate::free_transform::on_drawing(app, ui, canvas_rect);
     context::context_menu(app, ui, &response);
     crate::drop_menu::drop_menu_ui(app, ui);
     crate::fill_tool::node_bar(app, ui);
@@ -1214,18 +1466,38 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                 i.pointer.hover_pos().or(i.pointer.latest_pos()),
             )
         });
-        let cursor = cursors::for_tool_with_ctrl(app, shift, ctrl, primary, middle, pos);
+        let cursor = if text_drop_target.is_some() {
+            cursors::ToolCursor::System(egui::CursorIcon::PointingHand)
+        } else {
+            cursors::for_tool_with_ctrl(app, shift, ctrl, primary, middle, pos)
+        };
         cursors::show(ui.ctx(), cursor, pos);
+        if app.settings.crosshair_to_edges {
+            if let Some(p) = pos.filter(|p| canvas_rect.contains(*p)) {
+                cursors::paint_edge_lines(&painter, cursor, p, canvas_rect);
+            }
+        }
         // A colour eyedropper waiting to sample: the colour under the
         // pointer beside it (#990).
         let picker = crate::ui::color_picker::picking(ui.ctx());
         if let (true, Some(at), Some(p)) = (
-            (picker || app.eyedropper_sampling(ctrl)) && !primary && !middle,
+            (picker || app.color_readout_wanted(ctrl)) && !primary && !middle,
             pos,
             app.pointer_page,
         ) {
             if let Some(r) = app.hover_reading(p, shift, picker) {
                 cursors::paint_color_readout(ui.ctx(), at, r);
+            }
+        }
+        // Variable Outline: an inner side reaching past the centre of a
+        // bend comes to a point; the tool says it is the shape, not a fault.
+        if let (crate::tools::Tool::VariableOutline, Some(at)) = (app.tool, pos) {
+            if app.variable_outline_folds() {
+                cursors::paint_pointer_note(
+                    ui.ctx(),
+                    at,
+                    &crate::i18n::tr("status_hint.variable_outline_fold"),
+                );
             }
         }
         // A scale, turn or slant that leaves the original (after a right
@@ -1322,10 +1594,38 @@ pub(crate) fn view_navigator(app: &mut App, ui: &mut Ui, corner: egui::Rect, can
             ));
         }
     }
-    let area_rect = egui::Rect::from_min_max(
+    let mut area_rect = egui::Rect::from_min_max(
         egui::pos2(corner.max.x - thumb_w - 8.0, corner.min.y - thumb_h - 8.0),
         egui::pos2(corner.max.x, corner.min.y),
     );
+    // Opened with its key, it comes up at the pointer,
+    // with the spot of the view's centre under the pointer so the view
+    // does not jump: it always came up in the corner (#3086). The place
+    // is kept while it is open, so moving over it pans.
+    let at_id = egui::Id::new("navigator_at_pointer");
+    if key_held {
+        let kept = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(at_id));
+        let at = kept.or_else(|| {
+            let pointer = ui
+                .input(|i| i.pointer.latest_pos())
+                .filter(|p| canvas.contains(*p))?;
+            let vis = app.view.visible_page_rect(canvas);
+            let cx = (((vis.x0 + vis.x1) / 2.0 - page.x0) / page.width()) as f32 * thumb_w;
+            let cy = ((page.y1 - (vis.y0 + vis.y1) / 2.0) / page.height()) as f32 * thumb_h;
+            let m = egui::Frame::popup(ui.style()).total_margin();
+            let min = pointer - egui::vec2(cx + m.left, cy + m.top);
+            let size = egui::vec2(thumb_w + m.sum().x, thumb_h + m.sum().y);
+            let max = (canvas.max - size).max(canvas.min);
+            let min = min.clamp(canvas.min, max);
+            ui.ctx().data_mut(|d| d.insert_temp(at_id, min));
+            Some(min)
+        });
+        if let Some(min) = at {
+            area_rect = egui::Rect::from_min_size(min, area_rect.size());
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<egui::Pos2>(at_id));
+    }
     // Shown only because View > Navigator opened it (no button or key
     // held): the picture follows clicks, not the pointer passing over.
     let pinned_only =
@@ -1736,6 +2036,147 @@ mod tests {
         frame(&ctx, &mut app);
     }
 
+    /// #3211: the toolbox takes commands dragged onto it, after its
+    /// tools; one without a picture (Page Border) shows the start of its
+    /// name and runs with a click, and dragged off it goes.
+    #[test]
+    fn the_toolbox_takes_commands_after_its_tools() {
+        use crate::ui::bar_items::{apply_drop, drop_target, items, ItemBar, ItemDrag};
+        let ctx = crate::theme::ui_context();
+        let mut app = mixed_app();
+        app.show_welcome = false;
+        frame(&ctx, &mut app);
+        frame(&ctx, &mut app);
+        let drawn = |app: &App| {
+            app.shown_bar_slots
+                .iter()
+                .find(|s| s.bar == ItemBar::Toolbox)
+                .cloned()
+                .expect("the toolbox takes drops")
+        };
+        let toolbox = drawn(&app);
+        assert!(toolbox.items.is_empty(), "no commands at first");
+        assert!(toolbox.vertical, "a column on the left");
+        // A drop anywhere on the toolbox goes after its tools.
+        assert_eq!(
+            drop_target(&app.shown_bar_slots, toolbox.rect.center()).map(|t| (t.0, t.1)),
+            Some((ItemBar::Toolbox, 0))
+        );
+        let key = "menu.view.page_border";
+        let page_border = ItemDrag {
+            item: key.into(),
+            from: None,
+        };
+        apply_drop(&mut app, &page_border, Some((ItemBar::Toolbox, 0)));
+        assert_eq!(items(&app, ItemBar::Toolbox), vec![key.to_string()]);
+        frame(&ctx, &mut app);
+        frame(&ctx, &mut app);
+        let r = drawn(&app).items[0];
+        assert!(
+            r.top() > toolbox.rect.top() + 100.0,
+            "after the tools: {r:?}"
+        );
+        let shown = app.show_page_border;
+        frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(r.center())]);
+        frame_with(
+            &ctx,
+            &mut app,
+            vec![button(r.center(), true, egui::PointerButton::Primary)],
+        );
+        frame_with(
+            &ctx,
+            &mut app,
+            vec![button(r.center(), false, egui::PointerButton::Primary)],
+        );
+        frame(&ctx, &mut app);
+        assert_ne!(app.show_page_border, shown, "the button runs Page Border");
+        // Off the toolbox it goes; Reset leaves it with its tools only.
+        apply_drop(
+            &mut app,
+            &ItemDrag {
+                item: key.into(),
+                from: Some((ItemBar::Toolbox, 0)),
+            },
+            None,
+        );
+        assert!(items(&app, ItemBar::Toolbox).is_empty());
+        apply_drop(&mut app, &page_border, Some((ItemBar::Toolbox, 0)));
+        crate::ui::bars::reset(&mut app);
+        assert!(items(&app, ItemBar::Toolbox).is_empty());
+    }
+
+    /// #3264: a toolbar the user makes in Options > Customization >
+    /// Command Bars is drawn in a row of its own, empty at first; a menu
+    /// command without a picture dragged onto it from the Commands page
+    /// sits on it named in words and runs with a click; the Command Bars
+    /// page's New and Delete make and take it away.
+    #[test]
+    fn a_toolbar_the_user_makes_holds_commands_without_pictures() {
+        use crate::ui::bar_items::{apply_drop, items, ItemBar, ItemDrag};
+        use crate::ui::bars::Bar;
+        let ctx = crate::theme::ui_context();
+        let mut app = mixed_app();
+        app.show_welcome = false;
+        frame(&ctx, &mut app);
+        let Some(Bar::Custom(slot)) = app.settings.bars.add_custom("Mine") else {
+            panic!("a toolbar made");
+        };
+        let bar = ItemBar::Custom(slot);
+        frame(&ctx, &mut app);
+        frame(&ctx, &mut app);
+        let drawn = |app: &App| {
+            app.shown_bar_slots
+                .iter()
+                .find(|s| s.bar == bar)
+                .cloned()
+                .expect("the new toolbar is drawn")
+        };
+        assert!(drawn(&app).items.is_empty(), "made empty");
+        assert!(drawn(&app).rect.width() >= 40.0, "with room to drop on");
+        // Page Border has no picture of its own (#3211).
+        let key = "menu.view.page_border";
+        assert!(!crate::ui::menus::has_menu_picture(key));
+        apply_drop(
+            &mut app,
+            &ItemDrag {
+                item: key.into(),
+                from: None,
+            },
+            Some((bar, 0)),
+        );
+        assert_eq!(items(&app, bar), vec![key.to_string()]);
+        frame(&ctx, &mut app);
+        frame(&ctx, &mut app);
+        let r = drawn(&app).items[0];
+        assert!(
+            r.width() > 40.0,
+            "named in words, wider than a picture button: {r:?}"
+        );
+        let shown = app.show_page_border;
+        frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(r.center())]);
+        frame_with(
+            &ctx,
+            &mut app,
+            vec![button(r.center(), true, egui::PointerButton::Primary)],
+        );
+        frame_with(
+            &ctx,
+            &mut app,
+            vec![button(r.center(), false, egui::PointerButton::Primary)],
+        );
+        frame(&ctx, &mut app);
+        assert_ne!(app.show_page_border, shown, "the button runs Page Border");
+        // Hidden from Window > Toolbars, it is not drawn.
+        Bar::Custom(slot).set_visible(&mut app, false);
+        frame(&ctx, &mut app);
+        assert!(app.shown_bar_slots.iter().all(|s| s.bar != bar));
+        // Deleted, it goes with its buttons.
+        crate::ui::options::delete_custom_bar(&mut app, slot);
+        assert!(app.settings.bars.custom.is_empty());
+        assert!(!app.settings.bar_items.contains_key(Bar::Custom(slot).id()));
+        frame(&ctx, &mut app);
+    }
+
     /// The Touch workspace with a finger only (#1611): the Standard
     /// toolbar's Delete deletes the selection, its Panels button shows
     /// the dockers the workspace starts without, and a finger held on an
@@ -1854,6 +2295,190 @@ mod tests {
         assert_eq!(shape_count(&app), before);
     }
 
+    /// The touch bars (#1691): a finger's tap on an object brings the
+    /// column beside it, whose Duplicate copies; with two objects the bar
+    /// over the drawing aligns them; a second finger touching the
+    /// drawing while a finger moves an object leaves the original and
+    /// moves a copy.
+    #[test]
+    fn touch_bars_beside_the_selection_and_a_second_finger_copies() {
+        use crate::touch_bars::BarCommand;
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        app.show_welcome = false;
+        let a = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("shape");
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(100.0, 60.0, 150.0, 90.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("shape");
+        app.select(Vec::new());
+        let clock = std::cell::Cell::new(0.0);
+        let timed = |app: &mut App, events: Vec<egui::Event>| {
+            clock.set(clock.get() + 0.05);
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events,
+                time: Some(clock.get()),
+                ..Default::default()
+            };
+            crate::touch_modifiers::fingers_on_keys(app, &mut input);
+            crate::touch_bars::second_finger_copies(app, &mut input);
+            app.touch_mods.apply(&ctx, &mut input);
+            let mut out = ctx.run_ui(input, |ui| root(app, ui));
+            out.textures_delta.clear();
+        };
+        let finger = |id: u64, phase, pos| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        let tap = |app: &mut App, at: egui::Pos2| {
+            timed(
+                app,
+                vec![
+                    finger(3, egui::TouchPhase::Start, at),
+                    egui::Event::PointerMoved(at),
+                    button(at, true, egui::PointerButton::Primary),
+                ],
+            );
+            timed(
+                app,
+                vec![
+                    finger(3, egui::TouchPhase::End, at),
+                    button(at, false, egui::PointerButton::Primary),
+                    egui::Event::PointerGone,
+                ],
+            );
+            timed(app, Vec::new());
+            timed(app, Vec::new());
+        };
+        let count = |app: &App| {
+            app.doc()
+                .all_layers()
+                .map(|l| l.shapes.len())
+                .sum::<usize>()
+        };
+        for _ in 0..5 {
+            timed(&mut app, Vec::new());
+        }
+        app.zoom_to_page();
+        timed(&mut app, Vec::new());
+        // No finger yet: no bars.
+        app.select(vec![a]);
+        timed(&mut app, Vec::new());
+        assert!(app.touch_bar_shown.is_empty() || crate::files::ANDROID);
+        // With a mouse too, when asked (#3456): the column shows with no
+        // finger, and goes when the option is off again.
+        app.settings.selection_bar_mouse = true;
+        timed(&mut app, Vec::new());
+        assert!(app
+            .touch_bar_shown
+            .iter()
+            .any(|(c, _)| *c == BarCommand::Duplicate));
+        app.settings.selection_bar_mouse = false;
+        timed(&mut app, Vec::new());
+        assert!(app.touch_bar_shown.is_empty() || crate::files::ANDROID);
+        let on_a = app.view.to_screen(Point::new(35.0, 25.0));
+        tap(&mut app, on_a);
+        assert_eq!(app.selection, vec![a]);
+        let at = |app: &App, cmd: BarCommand| {
+            app.touch_bar_shown
+                .iter()
+                .find(|(c, _)| *c == cmd)
+                .map(|(_, r)| r.center())
+                .unwrap_or_else(|| panic!("{cmd:?} is shown: {:?}", app.touch_bar_shown))
+        };
+        let sel = app
+            .view
+            .rect_to_screen(app.selection_bounds().expect("bounds"));
+        let dup = at(&app, BarCommand::Duplicate);
+        assert!(dup.x > sel.right(), "beside the selection: {dup:?} {sel:?}");
+        assert!(
+            !app.touch_bar_shown
+                .iter()
+                .any(|(c, _)| *c == BarCommand::Combine),
+            "one object: no bar over the drawing"
+        );
+        tap(&mut app, dup);
+        assert_eq!(count(&app), 3, "Duplicate copied");
+        // Two objects: the alignments show and align them.
+        app.select(
+            app.doc()
+                .all_layers()
+                .flat_map(|l| l.shapes.iter().map(|s| s.id))
+                .take(2)
+                .collect(),
+        );
+        timed(&mut app, Vec::new());
+        timed(&mut app, Vec::new());
+        let left = at(&app, BarCommand::Align(crate::ops::Align::Left));
+        tap(&mut app, left);
+        let lefts: Vec<f64> = app.selected_bounds().iter().map(|b| b.x0).collect();
+        assert!(
+            (lefts[0] - lefts[1]).abs() < 1e-6,
+            "aligned left: {lefts:?}"
+        );
+        // A finger moves the first rectangle; a second finger's touch
+        // makes the move leave a copy.
+        app.select(vec![a]);
+        timed(&mut app, Vec::new());
+        let before = count(&app);
+        let from = app.view.to_screen(Point::new(35.0, 25.0));
+        timed(
+            &mut app,
+            vec![
+                finger(5, egui::TouchPhase::Start, from),
+                egui::Event::PointerMoved(from),
+                button(from, true, egui::PointerButton::Primary),
+            ],
+        );
+        let mut p = from;
+        for _ in 0..4 {
+            p += egui::vec2(0.0, 30.0);
+            timed(
+                &mut app,
+                vec![
+                    finger(5, egui::TouchPhase::Move, p),
+                    egui::Event::PointerMoved(p),
+                ],
+            );
+        }
+        assert!(app.transforming(), "the finger moves the rectangle");
+        let other = egui::pos2(1000.0, 300.0);
+        timed(&mut app, vec![finger(9, egui::TouchPhase::Start, other)]);
+        timed(&mut app, vec![finger(9, egui::TouchPhase::End, other)]);
+        assert!(
+            app.transforming(),
+            "the second finger does not end the move"
+        );
+        assert!(app.drag_copy);
+        timed(
+            &mut app,
+            vec![
+                finger(5, egui::TouchPhase::End, p),
+                button(p, false, egui::PointerButton::Primary),
+                egui::Event::PointerGone,
+            ],
+        );
+        timed(&mut app, Vec::new());
+        assert_eq!(count(&app), before + 1, "the original stays, a copy moved");
+        assert!(app.doc().shape(a).is_ok());
+    }
+
     /// Shift, Ctrl and Alt for a finger (#1499): the keys on the drawing
     /// show once a finger touched the window (#1996); a tap on Shift holds
     /// it, so a finger's tap on a second object adds it to the selection
@@ -1898,6 +2523,7 @@ mod tests {
                 time: Some(clock.get()),
                 ..Default::default()
             };
+            crate::touch_modifiers::fingers_on_keys(app, &mut input);
             app.touch_mods.apply(&ctx, &mut input);
             let mut out = ctx.run_ui(input, |ui| root(app, ui));
             out.textures_delta.clear();
@@ -1928,6 +2554,18 @@ mod tests {
             );
             timed(app, Vec::new());
         };
+        // A click of a mouse: no finger.
+        let click = |app: &mut App, at: egui::Pos2| {
+            timed(
+                app,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    button(at, true, egui::PointerButton::Primary),
+                ],
+            );
+            timed(app, vec![button(at, false, egui::PointerButton::Primary)]);
+            timed(app, Vec::new());
+        };
         for _ in 0..5 {
             timed(&mut app, Vec::new());
         }
@@ -1949,10 +2587,17 @@ mod tests {
             assert!(r.width() > 0.0, "{id} has a size");
             r.center()
         };
-        // Shift held: a tap adds, a second tap on the same object takes
-        // it out.
+        // A finger's tap on a key is a key pressed and let go: nothing
+        // stays held (#2362, keys, not switches).
+        for id in ["shift", "ctrl", "alt"] {
+            let key = key_at(&app, id);
+            tap(&mut app, key);
+            assert!(!app.touch_mods.any(), "{id}: {:?}", app.touch_mods);
+        }
+        // Shift clicked on with a mouse: a tap adds, a second tap on the
+        // same object takes it out.
         let key = key_at(&app, "shift");
-        tap(&mut app, key);
+        click(&mut app, key);
         assert!(app.touch_mods.shift);
         tap(&mut app, on_b);
         assert_eq!(
@@ -1964,7 +2609,8 @@ mod tests {
         assert!(app.selection.contains(&a) && app.selection.contains(&b));
         tap(&mut app, on_a);
         assert_eq!(app.selection, vec![b], "Shift held takes out");
-        // Let go: a tap selects one object again.
+        // A finger's tap lets the clicked key go: a tap selects one
+        // object again.
         let key = key_at(&app, "shift");
         tap(&mut app, key);
         assert!(!app.touch_mods.any());
@@ -1973,19 +2619,19 @@ mod tests {
         // Alt held from the toolbar: the bars stay out of their
         // customize mode, so the Alt button lets go on the next tap.
         let key = key_at(&app, "alt");
-        tap(&mut app, key);
+        click(&mut app, key);
         assert!(app.touch_mods.alt);
         assert!(ctx.input(|i| i.modifiers.alt));
         assert!(!crate::ui::bar_items::customizing(&app, &ctx));
         let key = key_at(&app, "alt");
-        tap(&mut app, key);
+        click(&mut app, key);
         assert!(!app.touch_mods.alt);
         // Ctrl is offered as well.
         let key = key_at(&app, "ctrl");
-        tap(&mut app, key);
+        click(&mut app, key);
         assert!(app.touch_mods.ctrl);
         let key = key_at(&app, "ctrl");
-        tap(&mut app, key);
+        click(&mut app, key);
         assert!(!app.touch_mods.any());
         // The keys sit over the drawing's bottom left corner, off the
         // Standard toolbar.
@@ -2058,6 +2704,384 @@ mod tests {
         app.settings.touch_keys = false;
         timed(&mut app, Vec::new());
         assert!(app.touch_keys_shown.is_empty());
+    }
+
+    /// Ctrl held from the keys on the drawing keeps the Pen tool's lines
+    /// and handles to the constrain angle, as the keyboard's Ctrl held
+    /// down does (#2362).
+    #[test]
+    fn ctrl_from_the_keys_on_the_drawing_keeps_the_pen_to_the_constrain_angle() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        app.show_welcome = false;
+        app.set_workspace(crate::app::Workspace::Touch);
+        let clock = std::cell::Cell::new(0.0);
+        let timed = |app: &mut App, events: Vec<egui::Event>| {
+            clock.set(clock.get() + 0.05);
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events,
+                time: Some(clock.get()),
+                ..Default::default()
+            };
+            crate::touch_modifiers::fingers_on_keys(app, &mut input);
+            app.touch_mods.apply(&ctx, &mut input);
+            let mut out = ctx.run_ui(input, |ui| root(app, ui));
+            out.textures_delta.clear();
+        };
+        let touch = |phase, pos| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(3),
+            phase,
+            pos,
+            force: None,
+        };
+        let tap = |app: &mut App, at: egui::Pos2| {
+            timed(
+                app,
+                vec![
+                    touch(egui::TouchPhase::Start, at),
+                    egui::Event::PointerMoved(at),
+                    button(at, true, egui::PointerButton::Primary),
+                ],
+            );
+            timed(
+                app,
+                vec![
+                    touch(egui::TouchPhase::End, at),
+                    button(at, false, egui::PointerButton::Primary),
+                    egui::Event::PointerGone,
+                ],
+            );
+            timed(app, Vec::new());
+        };
+        // A finger's drag, a frame for each step.
+        let pull = |app: &mut App, from: egui::Pos2, to: egui::Pos2| {
+            timed(
+                app,
+                vec![
+                    touch(egui::TouchPhase::Start, from),
+                    egui::Event::PointerMoved(from),
+                    button(from, true, egui::PointerButton::Primary),
+                ],
+            );
+            for k in 1..=8 {
+                let at = from + (to - from) * (k as f32 / 8.0);
+                timed(
+                    app,
+                    vec![
+                        touch(egui::TouchPhase::Move, at),
+                        egui::Event::PointerMoved(at),
+                    ],
+                );
+            }
+            timed(
+                app,
+                vec![
+                    touch(egui::TouchPhase::End, to),
+                    button(to, false, egui::PointerButton::Primary),
+                    egui::Event::PointerGone,
+                ],
+            );
+            timed(app, Vec::new());
+        };
+        for _ in 0..5 {
+            timed(&mut app, Vec::new());
+        }
+        app.zoom_to_page();
+        timed(&mut app, Vec::new());
+        // A first tap off the page makes the touch screen known.
+        {
+            let at = app.view.to_screen(Point::new(150.0, 200.0));
+            tap(&mut app, at);
+        }
+        app.set_tool(crate::tools::Tool::Pen);
+        timed(&mut app, Vec::new());
+        let ctrl = app
+            .touch_keys_shown
+            .iter()
+            .find(|(k, _)| *k == "ctrl")
+            .map(|(_, r)| r.center())
+            .expect("the Ctrl key is on the drawing");
+        // Held down by a click of a mouse until the next click or tap.
+        timed(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(ctrl),
+                button(ctrl, true, egui::PointerButton::Primary),
+            ],
+        );
+        timed(
+            &mut app,
+            vec![button(ctrl, false, egui::PointerButton::Primary)],
+        );
+        timed(&mut app, Vec::new());
+        assert!(app.touch_mods.ctrl);
+        assert!(ctx.input(|i| app.constrain_held(&i.modifiers)));
+        // Two taps a little off the level: a level line.
+        {
+            let at = app.view.to_screen(Point::new(50.0, 50.0));
+            tap(&mut app, at);
+        }
+        {
+            let at = app.view.to_screen(Point::new(110.0, 53.0));
+            tap(&mut app, at);
+        }
+        let nodes: Vec<Point> = app
+            .curve
+            .as_ref()
+            .expect("a line being drawn")
+            .nodes
+            .iter()
+            .map(|n| n.0)
+            .collect();
+        assert_eq!(nodes.len(), 2, "{nodes:?}");
+        assert!((nodes[0].y - nodes[1].y).abs() < 1e-6, "level: {nodes:?}");
+        // A handle pulled a little off the level: level too.
+        let from = app.view.to_screen(Point::new(160.0, 50.0));
+        let to = app.view.to_screen(Point::new(190.0, 53.0));
+        pull(&mut app, from, to);
+        let c = app.curve.as_ref().expect("a curve being drawn");
+        let (node, handle) = c.nodes.last().copied().expect("the node pulled");
+        let handle = handle.expect("a handle pulled from the node");
+        assert!(
+            (handle.y - node.y).abs() < 1e-6,
+            "level handle: {node:?} {handle:?}"
+        );
+        // Let go.
+        tap(&mut app, ctrl);
+        assert!(!app.touch_mods.any());
+        app.finish_curve();
+        assert!(app.curve.is_none());
+        // Ctrl held down by one finger while another taps: held as a key
+        // is, not a pan of two fingers, and let go with the finger.
+        let finger = |id: u64, phase, pos| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        let view = app.view;
+        timed(
+            &mut app,
+            vec![
+                finger(7, egui::TouchPhase::Start, ctrl),
+                egui::Event::PointerMoved(ctrl),
+                button(ctrl, true, egui::PointerButton::Primary),
+            ],
+        );
+        assert!(app.touch_mods.held(crate::touch_modifiers::ModKey::Ctrl));
+        assert!(!app.touch_mods.ctrl, "held, not tapped on");
+        // The second finger: touch events only, the pointer follows the
+        // first one.
+        for at in [Point::new(50.0, 150.0), Point::new(110.0, 154.0)] {
+            let at = app.view.to_screen(at);
+            timed(&mut app, vec![finger(8, egui::TouchPhase::Start, at)]);
+            timed(&mut app, vec![finger(8, egui::TouchPhase::End, at)]);
+            timed(&mut app, Vec::new());
+        }
+        assert_eq!(app.view.zoom, view.zoom, "no pinch");
+        assert_eq!(app.view.origin, view.origin, "no pan");
+        let nodes: Vec<Point> = app
+            .curve
+            .as_ref()
+            .expect("a line drawn by the second finger")
+            .nodes
+            .iter()
+            .map(|n| n.0)
+            .collect();
+        assert_eq!(nodes.len(), 2, "{nodes:?}");
+        assert!((nodes[0].y - nodes[1].y).abs() < 1e-6, "level: {nodes:?}");
+        // The first finger lifts: Ctrl is let go, not left on.
+        timed(
+            &mut app,
+            vec![
+                finger(7, egui::TouchPhase::End, ctrl),
+                button(ctrl, false, egui::PointerButton::Primary),
+                egui::Event::PointerGone,
+            ],
+        );
+        timed(&mut app, Vec::new());
+        assert!(!app.touch_mods.any(), "{:?}", app.touch_mods);
+        assert!(!ctx.input(|i| i.modifiers.ctrl));
+        // A plain tap on the key leaves nothing held: a key, not a
+        // switch.
+        tap(&mut app, ctrl);
+        assert!(!app.touch_mods.any(), "{:?}", app.touch_mods);
+        // Two quick taps lock it down until the next tap, as a phone
+        // keyboard's Shift (#3101, #3102); taps far apart do not.
+        for _ in 0..10 {
+            timed(&mut app, Vec::new());
+        }
+        tap(&mut app, ctrl);
+        for _ in 0..10 {
+            timed(&mut app, Vec::new());
+        }
+        tap(&mut app, ctrl);
+        assert!(!app.touch_mods.any(), "slow taps: {:?}", app.touch_mods);
+        tap(&mut app, ctrl);
+        assert!(app.touch_mods.ctrl, "double tap locks: {:?}", app.touch_mods);
+        assert!(ctx.input(|i| i.modifiers.ctrl));
+        // Locked: it stays down while another finger taps.
+        let at = app.view.to_screen(Point::new(150.0, 220.0));
+        timed(&mut app, vec![finger(9, egui::TouchPhase::Start, at)]);
+        timed(&mut app, vec![finger(9, egui::TouchPhase::End, at)]);
+        timed(&mut app, Vec::new());
+        assert!(app.touch_mods.ctrl);
+        // The next tap lets it go, and does not start a double tap.
+        tap(&mut app, ctrl);
+        assert!(!app.touch_mods.any(), "{:?}", app.touch_mods);
+        tap(&mut app, ctrl);
+        assert!(!app.touch_mods.any(), "{:?}", app.touch_mods);
+        tap(&mut app, ctrl);
+        assert!(app.touch_mods.ctrl, "{:?}", app.touch_mods);
+    }
+
+    /// Ctrl held from the keys on the drawing by one finger while another
+    /// drags works in the tools that drag as it does with the Pen's taps
+    /// (#2362): the Rectangle tool's preview stays square while the
+    /// finger drags, and the Pick tool moves an object level.
+    #[test]
+    fn ctrl_held_by_a_finger_constrains_the_rectangle_and_pick_drags() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        app.show_welcome = false;
+        app.set_workspace(crate::app::Workspace::Touch);
+        let clock = std::cell::Cell::new(0.0);
+        let timed = |app: &mut App, events: Vec<egui::Event>| {
+            clock.set(clock.get() + 0.05);
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events,
+                time: Some(clock.get()),
+                ..Default::default()
+            };
+            crate::touch_modifiers::fingers_on_keys(app, &mut input);
+            app.touch_mods.apply(&ctx, &mut input);
+            let mut out = ctx.run_ui(input, |ui| root(app, ui));
+            out.textures_delta.clear();
+        };
+        let finger = |id: u64, phase, pos| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        for _ in 0..5 {
+            timed(&mut app, Vec::new());
+        }
+        app.zoom_to_page();
+        timed(&mut app, Vec::new());
+        // A first tap off the page makes the touch screen known.
+        {
+            let at = app.view.to_screen(Point::new(150.0, 200.0));
+            timed(
+                &mut app,
+                vec![
+                    finger(3, egui::TouchPhase::Start, at),
+                    egui::Event::PointerMoved(at),
+                    button(at, true, egui::PointerButton::Primary),
+                ],
+            );
+            timed(
+                &mut app,
+                vec![
+                    finger(3, egui::TouchPhase::End, at),
+                    button(at, false, egui::PointerButton::Primary),
+                    egui::Event::PointerGone,
+                ],
+            );
+            timed(&mut app, Vec::new());
+        }
+        app.set_tool(crate::tools::Tool::Rectangle);
+        timed(&mut app, Vec::new());
+        let ctrl = app
+            .touch_keys_shown
+            .iter()
+            .find(|(k, _)| *k == "ctrl")
+            .map(|(_, r)| r.center())
+            .expect("the Ctrl key is on the drawing");
+        // The first finger on Ctrl: the frame's pointer follows it.
+        timed(
+            &mut app,
+            vec![
+                finger(7, egui::TouchPhase::Start, ctrl),
+                egui::Event::PointerMoved(ctrl),
+                button(ctrl, true, egui::PointerButton::Primary),
+            ],
+        );
+        assert!(app.touch_mods.held(crate::touch_modifiers::ModKey::Ctrl));
+        // The second finger drags a box twice as wide as it is high.
+        let from = app.view.to_screen(Point::new(40.0, 40.0));
+        let to = app.view.to_screen(Point::new(100.0, 70.0));
+        timed(&mut app, vec![finger(8, egui::TouchPhase::Start, from)]);
+        let square = |app: &App| match app.drag {
+            crate::app::Drag::Box { start, current, .. } => {
+                let d = current - start;
+                Some((d.x.abs() - d.y.abs()).abs() < 1e-6 && d.x.abs() > 1.0)
+            }
+            _ => None,
+        };
+        let mut seen = Vec::new();
+        for k in 1..=8 {
+            let at = from + (to - from) * (k as f32 / 8.0);
+            timed(&mut app, vec![finger(8, egui::TouchPhase::Move, at)]);
+            seen.push(square(&app));
+        }
+        assert!(
+            seen.iter().any(|s| s.is_some()),
+            "the second finger drags a box: {seen:?}"
+        );
+        assert!(
+            seen.iter().flatten().all(|s| *s),
+            "the preview stays square while Ctrl is held: {seen:?}"
+        );
+        assert!(app.box_regular, "drawn as a regular box");
+        timed(&mut app, vec![finger(8, egui::TouchPhase::End, to)]);
+        timed(&mut app, Vec::new());
+        // The Pick tool: the box just drawn, dragged a little off the
+        // level by the second finger, moves level while Ctrl is held.
+        let id = *app.selection.first().expect("the rectangle drawn");
+        let before = app.doc().shape(id).expect("shape").1.bounds();
+        app.set_tool(crate::tools::Tool::Pick);
+        timed(&mut app, Vec::new());
+        let from = app.view.to_screen(before.center());
+        let to = app
+            .view
+            .to_screen(before.center() + tracedraw_core::geometry::Vec2::new(40.0, 6.0));
+        timed(&mut app, vec![finger(9, egui::TouchPhase::Start, from)]);
+        for k in 1..=8 {
+            let at = from + (to - from) * (k as f32 / 8.0);
+            timed(&mut app, vec![finger(9, egui::TouchPhase::Move, at)]);
+        }
+        timed(&mut app, vec![finger(9, egui::TouchPhase::End, to)]);
+        timed(&mut app, Vec::new());
+        let after = app.doc().shape(id).expect("shape").1.bounds();
+        assert!(after.x0 - before.x0 > 30.0, "moved: {before:?} {after:?}");
+        assert!(
+            (after.y0 - before.y0).abs() < 1e-6,
+            "level: {before:?} {after:?}"
+        );
+        timed(
+            &mut app,
+            vec![
+                finger(7, egui::TouchPhase::End, ctrl),
+                button(ctrl, false, egui::PointerButton::Primary),
+                egui::Event::PointerGone,
+            ],
+        );
+        timed(&mut app, Vec::new());
+        assert!(!app.touch_mods.any(), "{:?}", app.touch_mods);
     }
 
     /// Without a touch screen the keys on the drawing are not drawn: the
@@ -2432,6 +3456,7 @@ mod tests {
         // Export asks for the file first, then shows the options.
         crate::files::test_save::answer(Some(std::env::temp_dir().join("td-keys")));
         key(&ctx, &mut app, Key::E, Modifiers::COMMAND);
+        crate::files::test_save::finish(&mut app);
         assert!(
             matches!(app.dialog, crate::ui::dialogs::Dialog::Export(_)),
             "Ctrl+E opens Export"
@@ -2521,6 +3546,107 @@ mod tests {
             r.top() > at.y && (r.left() - at.x).abs() < 20.0,
             "{r:?} {at:?}"
         );
+    }
+
+    /// The node bar of Interactive Fill is compact (#2507: it was as
+    /// wide as the window allowed) and its transparency is the selected
+    /// node's own: that colour of the fill fades, the other node and
+    /// the object as a whole stay opaque (#2827: it set the object's
+    /// uniform transparency, so everything faded).
+    #[test]
+    fn the_node_bar_is_compact_and_sets_the_nodes_transparency() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![id]);
+        app.apply_fill(tracedraw_core::Fill::linear(
+            tracedraw_core::Color::BLACK,
+            tracedraw_core::Color::WHITE,
+            0.0,
+        ));
+        app.tool = crate::tools::Tool::InteractiveFill;
+        app.fill_node = Some(0);
+        frame(&ctx, &mut app);
+        frame(&ctx, &mut app);
+        let bar = egui::Id::new("fill_node_bar");
+        let r = ctx.memory(|m| m.area_rect(bar)).expect("node bar");
+        assert!(r.width() < 320.0, "compact: {r:?}");
+        // Along the slider's groove, left of its number box.
+        let groove_end = r.right() - 4.0 - crate::ui::field::DEFAULT_WIDTH - 6.0;
+        let y = r.top() + 9.0;
+        drag(
+            &ctx,
+            &mut app,
+            egui::pos2(groove_end - 66.0, y),
+            egui::pos2(groove_end - 20.0, y),
+        );
+        let s = app.doc().find_shape(id).expect("rect");
+        let t = crate::mixed::ShapeTransparency::of(s);
+        assert_eq!(t.amount, 0.0, "the object stays opaque: {t:?}");
+        assert_eq!(s.opacity, 1.0);
+        // The node alone is see-through; the other one is not.
+        let (_, f, _) = app.selected_fountain().expect("fountain");
+        assert!(f.stops[0].opacity < 0.7, "{}", f.stops[0].opacity);
+        assert_eq!(f.stops[1].opacity, 1.0);
+        assert_eq!(app.engine.undo_label(), Some("Fill"));
+        // The bar shows the node's value again on the next frame.
+        frame(&ctx, &mut app);
+        assert!(ctx.memory(|m| m.area_rect(bar)).is_some());
+    }
+
+    /// #2508: with Interactive Fill a click on an object picks it and
+    /// shows its fill at once, also where the line of the fill selected
+    /// before runs over it (the click was taken by that line and nothing
+    /// happened).
+    #[test]
+    fn interactive_fill_click_picks_the_object_over_the_selected_fill_line() {
+        use tracedraw_core::{Color, Command, Fill};
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        let mk = |app: &mut App, r: Rect, fill: Fill| {
+            let id = app
+                .new_shape(ShapeKind::Rect {
+                    rect: r,
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("rect");
+            app.run(Command::SetFill {
+                shapes: vec![id],
+                fill,
+            });
+            id
+        };
+        let a = mk(
+            &mut app,
+            Rect::new(10.0, 10.0, 110.0, 40.0),
+            Fill::linear(Color::BLACK, Color::WHITE, 0.0),
+        );
+        // On top of the middle of the first, across its fill's line.
+        let b = mk(
+            &mut app,
+            Rect::new(75.0, 15.0, 95.0, 35.0),
+            Fill::radial(Color::rgb8(255, 0, 0), Color::WHITE),
+        );
+        app.set_tool(crate::tools::Tool::InteractiveFill);
+        app.select(vec![a]);
+        frame(&ctx, &mut app);
+        // On the line, away from its nodes and its midpoint slider.
+        let on_line = tracedraw_core::geometry::Point::new(85.0, 25.0);
+        assert!(app.fountain_line_at(on_line).is_some());
+        assert!(app.fountain_handle_at(on_line).is_none());
+        let at = app.view.to_screen(on_line);
+        click(&ctx, &mut app, at, egui::PointerButton::Primary);
+        assert_eq!(app.selection, vec![b]);
+        assert_eq!(app.selected_fountain().map(|f| f.0), Some(b));
     }
 
     /// The window draws with the toolbox at every button size and with
@@ -2709,5 +3835,33 @@ mod tests {
             font_axes_button_rect(&ctx, "docker").is_some(),
             "in the Text docker"
         );
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::titled_with_path;
+    use std::path::Path;
+
+    /// The window title names the drawing by its file's whole path and
+    /// keeps what the tab adds to the name; a drawing with no file, or a
+    /// tab title that is not the file's name, stays as it is (#1126).
+    #[test]
+    fn the_window_title_shows_the_files_whole_path() {
+        let file = Path::new("/home/ana/work/poster.tdraw");
+        assert_eq!(
+            titled_with_path("poster", Some(file)),
+            "/home/ana/work/poster.tdraw"
+        );
+        assert_eq!(
+            titled_with_path("poster*", Some(file)),
+            "/home/ana/work/poster.tdraw*"
+        );
+        assert_eq!(
+            titled_with_path("poster:2*", Some(file)),
+            "/home/ana/work/poster.tdraw:2*"
+        );
+        assert_eq!(titled_with_path("Untitled-1", None), "Untitled-1");
+        assert_eq!(titled_with_path("Other", Some(file)), "Other");
     }
 }

@@ -9,7 +9,8 @@ use tracedraw_core::{
     document::{Shape, ShapeKind},
     geometry::{Affine, BezPath, Point, Rect, Shape as _, Size},
     live::Effect,
-    Color, Command, Fill, ShapeId, Stroke, TextSpan,
+    text_path::path_for_text_at,
+    Color, Command, Fill, LeadingUnit, ShapeId, Stroke, TextSpan,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,9 +30,23 @@ pub enum CaseMode {
     Toggle,
 }
 
+/// State of a symbol definition edited on its own clean sheet: the
+/// symbol's index, the page instance it was opened from (when opened
+/// from one), the sheet placement applied to the definition's objects,
+/// and the view and selection to come back to on Finish or Cancel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolEdit {
+    pub index: usize,
+    pub instance: Option<ShapeId>,
+    pub placement: Affine,
+    pub return_zoom: f32,
+    pub return_origin: egui::Pos2,
+    pub return_selection: Vec<ShapeId>,
+}
+
 /// An undo step that began (`begins`) or finished editing the contents
-/// of the clip frame `frame`, with the objects that were on the page
-/// besides the frame (see [`App::clip_edit_contents`]).
+/// of the clip frame `frame` (or of `symbol`), with the objects that
+/// were on the page besides it (see [`App::clip_edit_contents`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClipEditMark {
     /// The drawing's engine (step ids are its own).
@@ -40,6 +55,7 @@ pub struct ClipEditMark {
     pub frame: ShapeId,
     pub outside: std::collections::HashSet<ShapeId>,
     pub begins: bool,
+    pub symbol: Option<SymbolEdit>,
 }
 
 /// Repeat Copies docker state.
@@ -51,6 +67,19 @@ pub struct StepRepeat {
     /// 0 = offset, 1 = spacing between copies (uses object size).
     pub mode_x: u8,
     pub mode_y: u8,
+    /// Copies are made across / up and down (#2572): with one of them
+    /// off the copies go along the other axis only.
+    pub use_x: bool,
+    pub use_y: bool,
+    /// Copies across and down at once (#4230): `copies` across and
+    /// `copies_down` down, a grid with the selection in its corner.
+    /// Needs both axes on.
+    pub grid: bool,
+    pub copies_down: u32,
+    /// The copies go to the left (else right) and up (else down) of the
+    /// selection; the distances typed are taken that way (#2572).
+    pub left: bool,
+    pub up: bool,
     /// Fill page (#1255): the selection tiled over the page instead of
     /// `copies` copies one after another (see [`crate::fill_page`]).
     pub fill: bool,
@@ -78,6 +107,31 @@ pub struct StepRepeat {
     pub mark_offset: f64,
 }
 
+impl StepRepeat {
+    /// Whether the copies go across and down at once (#4230).
+    pub fn is_grid(&self) -> bool {
+        self.grid && self.use_x && self.use_y
+    }
+
+    /// How far each copy lies from the selection, `step` apart: one
+    /// after another, or with [`StepRepeat::is_grid`] a grid of
+    /// `copies` + 1 across and `copies_down` + 1 down, the selection the
+    /// first place of it, row by row.
+    pub fn offsets(&self, step: tracedraw_core::geometry::Vec2) -> Vec<tracedraw_core::geometry::Vec2> {
+        use tracedraw_core::geometry::Vec2;
+        let across = self.copies.clamp(1, 999);
+        if !self.is_grid() {
+            return (1..=across).map(|k| step * k as f64).collect();
+        }
+        let down = self.copies_down.clamp(1, 999);
+        (0..=down)
+            .flat_map(|j| (0..=across).map(move |i| (i, j)))
+            .filter(|&(i, j)| i > 0 || j > 0)
+            .map(|(i, j)| Vec2::new(step.x * i as f64, step.y * j as f64))
+            .collect()
+    }
+}
+
 impl Default for StepRepeat {
     fn default() -> Self {
         StepRepeat {
@@ -86,6 +140,12 @@ impl Default for StepRepeat {
             dy: 0.0,
             mode_x: 0,
             mode_y: 0,
+            use_x: true,
+            use_y: true,
+            grid: false,
+            copies_down: 1,
+            left: false,
+            up: false,
             fill: false,
             area_custom: false,
             area: Rect::new(0.0, 0.0, 210.0, 297.0),
@@ -143,6 +203,10 @@ pub struct CopyProperties {
     pub outline_color: bool,
     pub fill: bool,
     pub text: bool,
+    /// The width and the height of the object clicked, each target
+    /// stretched about its centre to them (#3825); off at first.
+    pub width: bool,
+    pub height: bool,
 }
 
 impl Default for CopyProperties {
@@ -152,6 +216,8 @@ impl Default for CopyProperties {
             outline_color: true,
             fill: true,
             text: true,
+            width: false,
+            height: false,
         }
     }
 }
@@ -159,7 +225,7 @@ impl Default for CopyProperties {
 impl CopyProperties {
     /// Something is ticked.
     pub fn any(self) -> bool {
-        self.outline_pen || self.outline_color || self.fill || self.text
+        self.outline_pen || self.outline_color || self.fill || self.text || self.width || self.height
     }
 }
 
@@ -168,6 +234,31 @@ impl App {
     /// objects, effects included), page mm.
     pub fn drawing_bounds(&self) -> Option<tracedraw_core::geometry::Rect> {
         self.page_drawing_bounds(self.page)
+    }
+
+    /// What the current page's objects draw, in page mm: their visual
+    /// bounds with the drop shadows, outer shadows, glows and blurs that
+    /// reach past them (#2891: the backdrop shown while the view moves
+    /// cut a shadow cast past the page off at the page's edge).
+    pub fn drawing_reach_bounds(&self) -> Option<tracedraw_core::geometry::Rect> {
+        let doc = self.doc();
+        let page = doc.page(self.page).ok()?;
+        page.layers
+            .iter()
+            .flat_map(|l| l.shapes.iter())
+            .filter(|s| s.visible)
+            .map(|s| {
+                let mut b = self.visual_bounds(s);
+                let r = effects_reach(s);
+                if r > 0.0 {
+                    b = b.inflate(r, r);
+                }
+                match shadow_reach(s, Affine::IDENTITY) {
+                    Some(sh) => b.union(sh),
+                    None => b,
+                }
+            })
+            .reduce(|a, b| a.union(b))
     }
 
     /// As [`Self::drawing_bounds`], for the page `page`.
@@ -254,6 +345,60 @@ impl App {
         self.fit_pages_to(&fits, "Fit Page to Drawing");
     }
 
+    /// The commands that give `page` the size `size` about its centre:
+    /// the new size, and the page's objects moved by half of what the
+    /// page grew or shrank, so what sat in the middle of the page stays
+    /// in the middle (#2356). Nothing when the page already has the size.
+    pub fn resize_page_cmds(
+        &self,
+        page: tracedraw_core::PageId,
+        size: tracedraw_core::geometry::Size,
+    ) -> Vec<Command> {
+        use tracedraw_core::geometry::{Affine, Vec2};
+        let Ok(p) = self.doc().page(page) else {
+            return Vec::new();
+        };
+        let shift = Vec2::new(
+            (size.width - p.size.width) / 2.0,
+            (size.height - p.size.height) / 2.0,
+        );
+        if !shift.x.is_finite() || !shift.y.is_finite() || shift.hypot() < 1e-9 {
+            return Vec::new();
+        }
+        let shapes: Vec<ShapeId> = p
+            .layers
+            .iter()
+            .flat_map(|l| l.shapes.iter().map(|s| s.id))
+            .collect();
+        let mut cmds = vec![Command::ResizePage { page, size }];
+        if !shapes.is_empty() {
+            cmds.push(Command::TransformShapes {
+                shapes,
+                transform: Affine::translate(shift),
+            });
+        }
+        cmds
+    }
+
+    /// Resize `pages` to `size`, each about its centre, as one undo step.
+    pub fn resize_pages_about_centre(
+        &mut self,
+        pages: &[tracedraw_core::PageId],
+        size: tracedraw_core::geometry::Size,
+        label: &'static str,
+    ) {
+        let cmds: Vec<Command> = pages
+            .iter()
+            .flat_map(|&page| self.resize_page_cmds(page, size))
+            .collect();
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch(label, &cmds) {
+            self.status = e.to_string();
+        }
+    }
+
     /// Size each page to its rectangle and move the page's objects so the
     /// rectangle's bottom-left corner is the page's; one undo step for
     /// all of them. A page whose rectangle is empty or not a number keeps
@@ -319,11 +464,12 @@ impl App {
             .enumerate()
             .map(|(i, p)| (i, p.id))
             .collect();
+        let count = pages.len();
         let active = self.page;
         let master = self
             .active_layer()
             .and_then(|l| self.doc().master.iter().find(|m| m.id == l))
-            .map(|m| (m.id, m.scope));
+            .map(|m| m.id);
         // All, odd or even pages with no master layer active: a master
         // layer of its own showing on those pages, in front, holding one
         // field that shows each page's number, as one undo step (#1709).
@@ -333,7 +479,11 @@ impl App {
                 PageNumberWhere::Even => tracedraw_core::MasterScope::Even,
                 _ => tracedraw_core::MasterScope::All,
             };
-            let i = (0..pages.len()).find(|i| scope.applies(*i)).unwrap_or(0);
+            let first = self.page_numbers.first_page.max(1) - 1;
+            let i = (first..pages.len())
+                .chain(0..first)
+                .find(|i| scope.applies(*i))
+                .unwrap_or(0);
             let Some(size) = pages
                 .get(i)
                 .and_then(|(_, p)| self.doc().page(*p).ok())
@@ -370,14 +520,22 @@ impl App {
             return;
         }
         let mut cmds = Vec::new();
-        if let Some((layer, scope)) = master {
+        if let Some(layer) = master {
+            let Ok(master_layer) = self.doc().layer(layer) else {
+                return;
+            };
             // The field lines up as on the page in view, or on the first
             // page the layer shows on when that is not one of them.
             let i = pages
                 .iter()
                 .position(|(_, p)| *p == active)
-                .filter(|i| scope.applies(*i))
-                .or_else(|| (0..pages.len()).find(|i| scope.applies(*i)))
+                .filter(|i| master_layer.applies_to(*i) && self.page_numbers.field().numbers_in(*i, count))
+                .or_else(|| {
+                    let first = self.page_numbers.first_page.max(1) - 1;
+                    (first..pages.len())
+                        .chain(0..first)
+                        .find(|i| master_layer.applies_to(*i))
+                })
                 .unwrap_or(0);
             let size = pages
                 .get(i)
@@ -396,7 +554,9 @@ impl App {
                 PageNumberWhere::Odd => i % 2 == 0,
                 PageNumberWhere::Even => i % 2 == 1,
             };
-            if !wanted {
+            // Covers and other pages before the first numbered page get
+            // no number (#2127).
+            if !wanted || !self.page_numbers.field().numbers_in(i, count) {
                 continue;
             }
             let Ok(page) = self.doc().page(pid) else {
@@ -420,8 +580,9 @@ impl App {
     /// page number settings say.
     fn page_number_text(&mut self, i: usize, size: tracedraw_core::geometry::Size) -> Shape {
         let id = self.engine.new_shape_id();
+        let count = self.doc().pages.len();
         let pn = &self.page_numbers;
-        let text = pn.label(i);
+        let text = pn.field().label_in(i, count);
         let em = pn.size_pt * 25.4 / 72.0;
         let margin = 10.0;
         // Outer corner: left on even (left-hand) pages, right on odd pages.
@@ -553,6 +714,73 @@ impl App {
 
     // ----- effects on the stack ------------------------------------------------------
 
+    /// Effects > Merge Shapes: the selected objects grouped (or the one
+    /// selected group) and given a live Offset Path that joins them into
+    /// one outline with rounded necks where they come near each other
+    /// (metaballs), in the paint of the bottom object. Moving an object
+    /// of the group later changes the merge; the smoothing is set in the
+    /// Effects panel, which opens.
+    pub fn merge_shapes(&mut self) {
+        let sel = self.selected_shapes();
+        // A merged group with other objects: they join its merge, rather
+        // than a new merge holding the old one (#4348).
+        if sel.len() >= 2 {
+            if let Some(group) = sel.iter().find(|s| is_merge_group(s)).map(|s| s.id) {
+                let shapes: Vec<ShapeId> = sel
+                    .iter()
+                    .map(|s| s.id)
+                    .filter(|id| *id != group)
+                    .collect();
+                self.run(Command::PlaceInGroup { shapes, group });
+                self.select(vec![group]);
+                self.open_docker(crate::app::DockerTab::Effects);
+                return;
+            }
+        }
+        let one_group = sel.len() == 1 && matches!(sel[0].kind, ShapeKind::Group { .. });
+        if sel.len() >= 2 {
+            self.group_selection();
+        } else if !one_group {
+            return;
+        }
+        // Smoothing from the size of the parts: a quarter of the smallest.
+        let smallest = self
+            .selected_shapes()
+            .first()
+            .and_then(|g| match &g.kind {
+                ShapeKind::Group { children } => children
+                    .iter()
+                    .map(|c| {
+                        let b = c.bounds();
+                        b.width().min(b.height())
+                    })
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .min_by(f64::total_cmp),
+                _ => None,
+            })
+            .unwrap_or(20.0);
+        let smooth = (smallest * 0.25).clamp(0.5, 100.0);
+        self.push_effect(
+            Effect::OffsetPath {
+                distance: 0.0,
+                smooth,
+                join: tracedraw_core::shaping::Join::Round,
+                merge: true,
+            },
+            true,
+        );
+        self.open_docker(crate::app::DockerTab::Effects);
+    }
+
+    /// The innermost merged group (Merge Shapes) holding `id`, if any.
+    pub fn merge_group_of(&self, id: ShapeId) -> Option<ShapeId> {
+        let doc = self.doc();
+        doc.ancestors(id)
+            .into_iter()
+            .rev()
+            .find(|g| doc.find_shape(*g).is_some_and(is_merge_group))
+    }
+
     /// Add or replace a live effect on the selected objects.
     pub fn push_effect(&mut self, effect: Effect, replace_same_kind: bool) {
         let shapes = self.selected_shapes();
@@ -602,6 +830,40 @@ impl App {
             return;
         }
         self.effect_edit_step = Some((self.engine.revision(), key.1, key.2));
+    }
+
+    /// The first selected object's inner shadow: its offset and its
+    /// style (#2473).
+    pub fn selected_inner_shadow_at(
+        &self,
+    ) -> Option<(tracedraw_core::geometry::Vec2, crate::app::InnerShadowStyle)> {
+        self.selected_shapes().first().and_then(|s| {
+            s.effects.iter().find_map(|e| match e {
+                Effect::InnerShadow {
+                    offset,
+                    color,
+                    opacity,
+                    blur,
+                    merge,
+                    spread,
+                } => Some((
+                    *offset,
+                    crate::app::InnerShadowStyle {
+                        color: *color,
+                        opacity: *opacity,
+                        blur: *blur,
+                        merge: *merge,
+                        spread: *spread,
+                    },
+                )),
+                _ => None,
+            })
+        })
+    }
+
+    /// The style of the first selected object's inner shadow.
+    pub fn selected_inner_shadow(&self) -> Option<crate::app::InnerShadowStyle> {
+        self.selected_inner_shadow_at().map(|(_, s)| s)
     }
 
     pub fn remove_effects_of_kind(&mut self, like: &Effect) {
@@ -659,6 +921,59 @@ impl App {
         }
     }
 
+    /// The scale factors the property bar shows, in percent: for one
+    /// selected object, how far its transformation has stretched it each
+    /// way from the size it was drawn or imported at; 100% for several
+    /// objects or none. The fields stayed at 100% after any scaling
+    /// (#2693).
+    ///
+    /// Measured from the size made 100% with
+    /// [`set_scale_as_100`](Self::set_scale_as_100) when it was (#2761).
+    pub fn scale_shown(&self) -> (f64, f64) {
+        // Asked each frame: more than one object shows 100% without a
+        // copy of each.
+        if self.selection.len() != 1 {
+            return (100.0, 100.0);
+        }
+        let shapes = self.selected_shapes();
+        let [s] = shapes.as_slice() else {
+            return (100.0, 100.0);
+        };
+        let Some((sx, sy)) = transform_scale(s) else {
+            return (100.0, 100.0);
+        };
+        let (bx, by) = scale_base(s).unwrap_or((1.0, 1.0));
+        (sx / bx * 100.0, sy / by * 100.0)
+    }
+
+    /// The property bar's 100% button: the selected objects' sizes as
+    /// they are now become 100% in the scale fields, so a later scaling
+    /// reads from them, not from the size each was drawn at (#2761). One
+    /// Undo step. Kept in each object's data (`scale.base`).
+    pub fn set_scale_as_100(&mut self) {
+        let changes: Vec<(ShapeId, Vec<(String, String)>)> = self
+            .selected_shapes()
+            .iter()
+            .filter_map(|s| {
+                let (sx, sy) = transform_scale(s)?;
+                let mut data = s.data.clone();
+                data.retain(|(k, _)| k != SCALE_BASE_KEY);
+                if (sx - 1.0).abs() > 1e-9 || (sy - 1.0).abs() > 1e-9 {
+                    data.push((SCALE_BASE_KEY.into(), format!("{sx} {sy}")));
+                }
+                (data != s.data).then_some((s.id, data))
+            })
+            .collect();
+        if changes.is_empty() {
+            return;
+        }
+        let mark = self.engine.begin_group();
+        for (shape, data) in changes {
+            self.run(Command::SetObjectData { shape, data });
+        }
+        self.engine.end_group(mark, "Scale 100%");
+    }
+
     /// Effects > Flatten Effects: bake the stack into ordinary objects.
     pub fn flatten_effects(&mut self) {
         self.flatten_effects_with(false);
@@ -676,7 +991,55 @@ impl App {
         let mut cmds = Vec::new();
         let mut new_sel = Vec::new();
         let mut grouped = Vec::new();
-        for s in shapes {
+        for mut s in shapes {
+            // The drop shadow becomes a bitmap of its own just behind the
+            // object, as Break Drop Shadow Apart makes it: an object with
+            // a shadow and nothing else flattened to nothing (#2674).
+            if !group_steps && s.shadow.is_some_and(|sh| sh.opacity > 0.0) {
+                if let Ok((layer, _)) = self.doc().shape(s.id) {
+                    let layer = layer.id;
+                    if let Some(bitmap) = self.shadow_bitmap(&s) {
+                        let new_id = bitmap.id;
+                        cmds.extend([
+                            Command::AddShape {
+                                layer,
+                                shape: bitmap,
+                            },
+                            Command::OrderRelative {
+                                shapes: vec![new_id],
+                                reference: s.id,
+                                in_front: false,
+                            },
+                            Command::SetShadow {
+                                shapes: vec![s.id],
+                                shadow: None,
+                            },
+                        ]);
+                        new_sel.push(new_id);
+                        s.shadow = None;
+                    }
+                }
+            }
+            // The objects of a group are flattened inside it, the group
+            // staying a group: their effects and shadows did nothing when
+            // the group was flattened (#2674).
+            if let (false, ShapeKind::Group { children }) = (group_steps, &s.kind) {
+                let mut changed = false;
+                let mut flat = Vec::new();
+                for c in children {
+                    let parts = self.flattened_member(c);
+                    changed |= parts.len() != 1 || parts[0] != *c;
+                    flat.extend(parts);
+                }
+                if changed {
+                    let kind = ShapeKind::Group { children: flat };
+                    cmds.push(Command::SetShapeKind {
+                        shape: s.id,
+                        kind: kind.clone(),
+                    });
+                    s.kind = kind;
+                }
+            }
             // A vector object with bitmap effects becomes the bitmap of its
             // picture, in its place.
             if let Some(pic) = s.picture() {
@@ -698,6 +1061,7 @@ impl App {
                         shapes: id.clone(),
                         fills: Vec::new(),
                         strokes: Vec::new(),
+                        looks: None,
                     },
                     Command::SetShadow {
                         shapes: id.clone(),
@@ -794,6 +1158,44 @@ impl App {
         }
     }
 
+    /// An object inside a group as Flatten Effects leaves it, with the
+    /// objects that come out of it, bottom first: its shadow as a bitmap
+    /// behind it, a group's objects flattened in turn, bitmap effects as
+    /// its picture and live effects as plain objects. The object itself
+    /// alone when it has none of these.
+    fn flattened_member(&mut self, c: &Shape) -> Vec<Shape> {
+        let mut out = Vec::new();
+        let mut c = c.clone();
+        if c.shadow.is_some_and(|sh| sh.opacity > 0.0) {
+            if let Some(bitmap) = self.shadow_bitmap(&c) {
+                out.push(bitmap);
+                c.shadow = None;
+            }
+        }
+        if let ShapeKind::Group { children } = &c.kind {
+            let mut flat = Vec::new();
+            for k in children.clone() {
+                flat.extend(self.flattened_member(&k));
+            }
+            c.kind = ShapeKind::Group { children: flat };
+        }
+        if let Some(pic) = c.picture() {
+            out.push(pic);
+            return out;
+        }
+        if let ShapeKind::Bitmap { fx, .. } = &mut c.kind {
+            *fx = None;
+        }
+        if c.effects.is_empty() {
+            out.push(c);
+        } else {
+            out.extend(tracedraw_core::live::break_apart(&c, || {
+                self.engine.new_shape_id()
+            }));
+        }
+        out
+    }
+
     /// Object > Symmetry > Create New Symmetry (Alt+S): one vertical mirror
     /// line at the right edge of the selection. Several selected objects
     /// become one symmetry group (grouped first), so they are mirrored
@@ -802,6 +1204,10 @@ impl App {
     pub fn create_symmetry(&mut self) {
         let mut shapes = self.selected_shapes();
         if shapes.is_empty() {
+            // Nothing selected: an empty symmetry, its mirror line down
+            // the middle of the page, straight into editing it; what is
+            // drawn then joins it (#2995).
+            self.create_empty_symmetry();
             return;
         }
         let Some(b) = self.selection_bounds() else {
@@ -832,6 +1238,7 @@ impl App {
                 center,
                 angle: 90.0,
                 lines: 1,
+                rotate: false,
             });
             let cmd = Command::SetEffects {
                 shape: s.id,
@@ -848,6 +1255,42 @@ impl App {
             }
         }
         // Straight into editing it, as Edit Symmetry does.
+        self.edit_symmetry();
+    }
+
+    /// Object > Symmetry > Create New Symmetry with nothing selected
+    /// (#2995): an empty symmetry group on the active layer, mirroring
+    /// about a vertical line through the page's centre, in editing. A
+    /// symmetry finished with nothing drawn in it goes away.
+    fn create_empty_symmetry(&mut self) {
+        let Some(layer) = self.active_layer() else {
+            return;
+        };
+        let center = self.page_rect().center();
+        let id = self.engine.new_shape_id();
+        let mut g = Shape::new(
+            id,
+            ShapeKind::Group {
+                children: Vec::new(),
+            },
+        );
+        g.fill = Fill::None;
+        g.stroke = None;
+        g.name = Some("Symmetry".into());
+        g.effects.push(Effect::Symmetry {
+            center,
+            angle: 90.0,
+            lines: 1,
+            rotate: false,
+        });
+        if let Err(e) = self
+            .engine
+            .run_with_label(&Command::AddShape { layer, shape: g }, "Symmetry")
+        {
+            self.status = e.to_string();
+            return;
+        }
+        self.selection = vec![id];
         self.edit_symmetry();
     }
 
@@ -980,6 +1423,18 @@ impl App {
         *self.symmetry_doc.borrow_mut() = None;
         if let Some(id) = self.symmetry_edit.take() {
             self.status.clear();
+            // An empty symmetry (#2995) finished with nothing drawn in it
+            // goes, in the step that made it when nothing came between.
+            let empty = self
+                .doc()
+                .find_shape(id)
+                .is_some_and(|s| matches!(&s.kind, ShapeKind::Group { children } if children.is_empty()));
+            if empty {
+                if let Err(e) = self.engine.amend(&Command::DeleteShapes { shapes: vec![id] }) {
+                    self.status = e.to_string();
+                }
+                self.selection.retain(|s| *s != id);
+            }
             self.raster.borrow_mut().invalidate();
             // Nothing of the editing stays. The boxes measured while it was
             // edited are the object's own (without the copies): measured
@@ -1041,12 +1496,13 @@ impl App {
 
     /// The symmetry effect of the first selected object.
     pub fn selected_symmetry(&self) -> Option<(ShapeId, Point, f64, u8)> {
-        self.selected_shapes().iter().find_map(|s| {
+        self.selected_rc().iter().find_map(|s| {
             s.effects.iter().find_map(|e| match e {
                 Effect::Symmetry {
                     center,
                     angle,
                     lines,
+                    ..
                 } => Some((s.id, *center, *angle, *lines)),
                 _ => None,
             })
@@ -1145,6 +1601,28 @@ impl App {
         }
     }
 
+    /// Object > Apply Uniform Transparency (#3622): the selected objects
+    /// (bitmaps and groups too) get a uniform transparency over fill and
+    /// outline in the Normal merge mode, at the amount last used (50% at
+    /// first); one undo step.
+    pub fn apply_uniform_transparency(&mut self) {
+        use crate::mixed::TransparencyField as F;
+        let last = self.transparency_default.amount;
+        let amount = if last > 0.0 && last <= 100.0 {
+            last
+        } else {
+            50.0
+        };
+        let set = crate::effects_ui::TransparencySettings {
+            kind: 0,
+            amount,
+            merge: tracedraw_core::live::MergeMode::Normal,
+            target: 2,
+            ..Default::default()
+        };
+        self.patch_transparency(&set, &[F::Kind, F::Amount, F::Merge, F::Target]);
+    }
+
     /// Object > Clip to Frame > Edit Contents: take the contents out so they can
     /// be moved and edited; Finish Editing puts them back in the frame.
     pub fn edit_clip_frame(&mut self) {
@@ -1158,6 +1636,19 @@ impl App {
         let ShapeKind::ClipFrame { contents, .. } = &clip.kind else {
             return;
         };
+        // A clip frame among the contents of the one being edited: it is
+        // edited inside that one, which is edited again when it finishes
+        // (#4110: the outer one's editing was dropped, its contents left
+        // loose on the page). Not from a symbol's objects.
+        if let Some((edited, _)) = &self.clip_frame_edit {
+            if !self.editing_clip_contents() || *edited == clip.id || self.outside_clip_edit(clip.id) {
+                return;
+            }
+            if let Some((f, o)) = self.clip_frame_edit.take() {
+                let shell = self.clip_edit_shell.take();
+                self.clip_edit_outer.push((f, o, shell));
+            }
+        }
         let ids: Vec<ShapeId> = contents.iter().map(|c| c.id).collect();
         // What is on the page besides: everything else that comes along
         // while editing (the members of a content ungrouped, objects
@@ -1170,6 +1661,12 @@ impl App {
             .filter(|id| *id != clip.id)
             .collect();
         let before = self.engine.last_step_id();
+        // Its effects (an envelope over it all), shadow and opacity stay
+        // with the clip frame, not with the frame that comes out: kept
+        // aside and given back when the editing ends (#4070: the
+        // envelope was lost as soon as a content was clicked in the
+        // Objects docker).
+        self.clip_edit_shell = Some(clip.clone());
         self.run(Command::ExtractContents { clip: clip.id });
         self.mark_clip_edit_step(before, clip.id, &outside, true);
         self.clip_frame_edit = Some((clip.id, outside));
@@ -1186,6 +1683,28 @@ impl App {
         outside: &std::collections::HashSet<ShapeId>,
         begins: bool,
     ) {
+        self.record_edit_step(before, frame, outside, begins, None);
+    }
+
+    fn mark_symbol_edit_step(
+        &mut self,
+        before: Option<u64>,
+        frame: ShapeId,
+        outside: &std::collections::HashSet<ShapeId>,
+        begins: bool,
+        symbol: SymbolEdit,
+    ) {
+        self.record_edit_step(before, frame, outside, begins, Some(symbol));
+    }
+
+    fn record_edit_step(
+        &mut self,
+        before: Option<u64>,
+        frame: ShapeId,
+        outside: &std::collections::HashSet<ShapeId>,
+        begins: bool,
+        symbol: Option<SymbolEdit>,
+    ) {
         let Some(step) = self.engine.last_step_id().filter(|s| Some(*s) != before) else {
             return;
         };
@@ -1200,6 +1719,7 @@ impl App {
             frame,
             outside: outside.clone(),
             begins,
+            symbol,
         });
     }
 
@@ -1222,21 +1742,48 @@ impl App {
         else {
             return;
         };
-        if self.doc().find_shape(mark.frame).is_none() {
+        if mark.symbol.is_none() && self.doc().find_shape(mark.frame).is_none() {
             return;
         }
         if mark.begins != undone {
+            // Back into a clip frame inside the one being edited (#4110).
+            if mark.symbol.is_none() && self.editing_clip_contents() {
+                if let Some((f, o)) = self.clip_frame_edit.take().filter(|(f, _)| *f != mark.frame) {
+                    self.clip_edit_outer.push((f, o, None));
+                }
+            }
             self.clip_frame_edit = Some((mark.frame, mark.outside));
+            self.symbol_edit = mark.symbol;
             let contents = self.clip_edit_contents();
             self.select(contents);
-            self.status = if self.symbol_edit_index().is_some() {
-                tr("status.editing_symbol")
+            if self.symbol_edit_index().is_some() {
+                self.fit_symbol_edit_view();
+                self.status = tr("status.editing_symbol");
             } else {
-                tr("status.editing_clip_frame")
-            };
+                self.status = tr("status.editing_clip_frame");
+            }
         } else {
+            let prev = self.symbol_edit.take();
             self.clip_frame_edit = None;
-            self.select(vec![mark.frame]);
+            // Out of a clip frame inside another: editing the one round it
+            // again (#4110).
+            if mark.symbol.is_none() && prev.is_none() {
+                if let Some((f, o, shell)) = self.clip_edit_outer.pop() {
+                    if self.doc().find_shape(f).is_some() {
+                        self.clip_frame_edit = Some((f, o));
+                        self.clip_edit_shell = shell;
+                        self.select(vec![mark.frame]);
+                        self.status = tr("status.editing_clip_frame");
+                        return;
+                    }
+                    self.clip_edit_outer.clear();
+                }
+            }
+            if let Some(se) = mark.symbol.or(prev) {
+                self.restore_symbol_edit_view(&se);
+            } else {
+                self.select(vec![mark.frame]);
+            }
         }
     }
 
@@ -1272,7 +1819,30 @@ impl App {
             .map(|s| s.id)
             .collect();
         for clip in clips {
-            self.run(Command::ExtractContents { clip });
+            self.extract_keeping_frame(clip);
+        }
+    }
+
+    /// Extract Contents of one clip frame: its contents come out and the
+    /// frame stays a clip frame, empty and ready for new contents, in one
+    /// undo step. The bare command gives back the plain object the frame
+    /// was made from, so an extracted frame took no drop any more (#2703).
+    pub fn extract_keeping_frame(&mut self, clip: ShapeId) {
+        if !matches!(
+            self.doc().find_shape(clip).map(|s| &s.kind),
+            Some(ShapeKind::ClipFrame { .. })
+        ) {
+            return;
+        }
+        let cmds = [
+            Command::ExtractContents { clip },
+            Command::PlaceInside {
+                contents: Vec::new(),
+                frame: clip,
+            },
+        ];
+        if let Err(e) = self.engine.run_batch("Extract Contents", &cmds) {
+            self.status = e.to_string();
         }
     }
 
@@ -1286,25 +1856,70 @@ impl App {
     /// clip frame, or out of the one being edited.
     pub fn toggle_clip_frame_edit(&mut self) {
         if self.editing_clip_contents() {
-            self.finish_clip_frame_edit();
+            // A clip frame among the contents picked: into it (#4110).
+            let edited = self.clip_frame_edit.as_ref().map(|(f, _)| *f);
+            let inner = self.selected_shapes().iter().any(|s| {
+                matches!(s.kind, ShapeKind::ClipFrame { .. }) && Some(s.id) != edited
+            });
+            if inner {
+                self.edit_clip_frame();
+            } else {
+                self.finish_clip_frame_edit();
+            }
         } else if self.clip_frame_edit.is_none() {
             self.edit_clip_frame();
         }
     }
 
+    /// Finish editing the contents of the clip frame edited now; when it
+    /// is inside another one being edited, that one is edited again, the
+    /// finished clip frame selected among its contents (#4110).
     pub fn finish_clip_frame_edit(&mut self) {
+        let nested = self.editing_clip_contents() && !self.clip_edit_outer.is_empty();
+        self.finish_clip_frame_edit_level();
+        if !nested {
+            return;
+        }
+        let Some((frame, outside, shell)) = self.clip_edit_outer.pop() else {
+            return;
+        };
+        if self.doc().find_shape(frame).is_none() {
+            self.clip_edit_outer.clear();
+            return;
+        }
+        self.clip_frame_edit = Some((frame, outside));
+        self.clip_edit_shell = shell;
+        self.status = tr("status.editing_clip_frame");
+    }
+
+    fn finish_clip_frame_edit_level(&mut self) {
         let contents = self.clip_edit_contents();
         let Some((frame, outside)) = self.clip_frame_edit.take() else {
             return;
         };
+        if let Some(se) = self.symbol_edit.take() {
+            self.finish_symbol_edit(frame, se, contents, outside);
+            return;
+        }
         if self.doc().find_shape(frame).is_none() {
             return;
         }
         if let Some(ShapeKind::SymbolInstance { index }) =
             self.doc().find_shape(frame).map(|s| &s.kind)
         {
-            let index = *index;
-            self.finish_symbol_edit(frame, index, contents, outside);
+            let se = SymbolEdit {
+                index: *index,
+                instance: Some(frame),
+                placement: self
+                    .doc()
+                    .shape_on_page(frame)
+                    .map(|s| s.transform)
+                    .unwrap_or(Affine::IDENTITY),
+                return_zoom: self.view.zoom,
+                return_origin: self.view.origin,
+                return_selection: vec![frame],
+            };
+            self.finish_symbol_edit(frame, se, contents, outside);
             return;
         }
         if contents.is_empty() {
@@ -1312,8 +1927,51 @@ impl App {
         }
         let before = self.engine.last_step_id();
         self.place_inside(contents, frame);
+        if let Some(shell) = self.clip_edit_shell.take().filter(|s| s.id == frame) {
+            self.give_back_clip_look(&shell);
+        }
         self.mark_clip_edit_step(before, frame, &outside, false);
         self.select(vec![frame]);
+    }
+
+    /// The clip frame `frame`, just made again from its edited contents,
+    /// takes back the look `shell` (the clip frame before the editing)
+    /// had: effects, shadow, opacity, name and the rest, in the space of
+    /// its old transform so an envelope bends it as before. Part of the
+    /// step that put the contents back.
+    fn give_back_clip_look(&mut self, shell: &tracedraw_core::Shape) {
+        let has_look = !shell.effects.is_empty()
+            || shell.shadow.is_some()
+            || shell.opacity < 1.0
+            || shell.raster_fx.is_some();
+        if !has_look {
+            return;
+        }
+        let Some(now) = self.doc().find_shape(shell.id).cloned() else {
+            return;
+        };
+        let ShapeKind::ClipFrame { frame, contents } = now.kind else {
+            return;
+        };
+        // Frame and contents moved from the new clip frame's space into
+        // the old one's.
+        let m = shell.transform.inverse() * now.transform;
+        let mut frame = frame;
+        frame.transform_by(m);
+        let contents = contents
+            .into_iter()
+            .map(|mut c| {
+                c.transform_by(m);
+                c
+            })
+            .collect();
+        let mut back = shell.clone();
+        // A picture its bitmap effects made is made again from what it
+        // holds now (its source no longer matches).
+        back.kind = ShapeKind::ClipFrame { frame, contents };
+        let _ = self.engine.amend(&Command::ReplaceShapes {
+            replacements: vec![(shell.id, back)],
+        });
     }
 
     /// The contents of the clip frame being edited: the page's objects
@@ -1399,17 +2057,15 @@ impl App {
     }
 
     /// What the renderer draws in full while the rest fades: the object
-    /// in focus (focus mode), or the frame and the contents being edited
-    /// (Edit Contents).
+    /// in focus (focus mode), the frame and contents of a clip frame
+    /// edit, or a symbol's objects alone on a clean sheet (visibility 0
+    /// skips the page background and every other object, #981).
     pub fn render_focus(&self) -> Option<(Vec<ShapeId>, f32)> {
         if let Some((frame, _)) = &self.clip_frame_edit {
-            // The instance of a symbol being edited fades with the rest:
-            // its objects on the page stand in for it until Finish.
-            let mut all = if self.symbol_edit_index().is_some() {
-                Vec::new()
-            } else {
-                vec![*frame]
-            };
+            if self.symbol_edit_index().is_some() {
+                return Some((self.clip_edit_contents(), 0.0));
+            }
+            let mut all = vec![*frame];
             all.extend(self.clip_edit_contents());
             return Some((all, self.focus_visibility()));
         }
@@ -1428,7 +2084,7 @@ impl App {
             .iter()
             .flat_map(|l| &l.shapes)
             .any(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }));
-        if !frames {
+        if !frames && !self.drop_new_frame {
             return None;
         }
         let doc = self.doc();
@@ -1440,11 +2096,21 @@ impl App {
         };
         let hit = self.hit_test_where(p, moved)?;
         let top = doc.top_level_of(hit)?;
+        let s = doc.find_shape(top)?;
+        // With W held, any closed object on the page: it becomes a clip
+        // frame holding the selection, as a drop on its row in the
+        // Objects panel makes it (#4227).
+        let new_frame =
+            self.drop_new_frame && !s.locked && crate::draw_inside::is_closed_shape(s);
+        (matches!(s.kind, ShapeKind::ClipFrame { .. }) || new_frame).then_some(top)
+    }
+
+    /// `id` is a clip frame that holds nothing.
+    pub fn clip_frame_is_empty(&self, id: ShapeId) -> bool {
         matches!(
-            doc.find_shape(top).map(|s| &s.kind),
-            Some(ShapeKind::ClipFrame { .. })
+            self.doc().find_shape(id).map(|s| &s.kind),
+            Some(ShapeKind::ClipFrame { contents, .. }) if contents.is_empty()
         )
-        .then_some(top)
     }
 
     /// The selection dropped on a clip frame with K held: the frame's
@@ -1513,6 +2179,37 @@ impl App {
         if let Err(e) = self.engine.run_batch("Opacity Mask", &cmds) {
             self.status = e.to_string();
         }
+    }
+
+    /// Object > Group > Draw as One and Members Hide Those Beneath: each
+    /// selected group's look with `as_one` and `knockout` set where
+    /// given; one undo step.
+    pub fn set_group_looks(&mut self, as_one: Option<bool>, knockout: Option<bool>) {
+        let cmds: Vec<Command> = self
+            .selected_shapes()
+            .iter()
+            .filter(|s| matches!(s.kind, ShapeKind::Group { .. }))
+            .map(|s| {
+                let mut look = s.group_look.unwrap_or_default();
+                if let Some(v) = as_one {
+                    look.as_one = v;
+                }
+                if let Some(v) = knockout {
+                    look.knockout = v;
+                }
+                Command::SetGroupLook {
+                    shape: s.id,
+                    look: Some(look),
+                }
+            })
+            .collect();
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Group Look", &cmds) {
+            self.status = e.to_string();
+        }
+        self.raster.borrow_mut().invalidate();
     }
 
     /// After moving unlocked clip frames by `t`, keep their contents in place.
@@ -1617,6 +2314,71 @@ impl App {
         }
     }
 
+    /// Copy Fill on the Interactive Fill bar (#2471): the next click
+    /// picks the object whose fill the selected objects take.
+    pub fn start_copy_fill(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        self.pending_copy_fill = true;
+        self.status = tr("status.click_fill_source");
+    }
+
+    /// The selected objects, other than `source` and `src`, take the fill
+    /// `src` shows (a colour, a gradient with its stops and angle, a
+    /// pattern, a texture, a mesh fitted to each object), one undo step
+    /// (#2471). `src` is the object clicked, inside the group or clip
+    /// frame `source` or `source` itself.
+    pub fn copy_fill_from_shape(&mut self, source: ShapeId, src: &Shape) {
+        let targets: Vec<Shape> = self
+            .selected_shapes()
+            .into_iter()
+            .filter(|s| s.id != source && s.id != src.id)
+            .collect();
+        self.give_fill(src, &targets);
+    }
+
+    /// `targets` take the fill `src` shows, one undo step "Copy Fill".
+    fn give_fill(&mut self, src: &Shape, targets: &[Shape]) {
+        if targets.is_empty() {
+            return;
+        }
+        let fill = crate::copy_props::shown_fill(src);
+        let cmds = crate::copy_props::fill_commands(&fill, src, targets);
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Copy Fill", &cmds) {
+            self.status = e.to_string();
+        }
+    }
+
+    /// The object a fill dragged from the Interactive Fill bar's swatch
+    /// would go to at `at` (screen): the one under the pointer, inside it
+    /// or on its outline, other than the object it came from (#2523).
+    pub fn fill_swatch_target(&self, at: egui::Pos2, from: ShapeId) -> Option<ShapeId> {
+        use crate::color_drop::ColorTarget;
+        match self.color_target(at) {
+            ColorTarget::Fill(id) | ColorTarget::Outline(id) if id != from => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Drop the fill of `src`, dragged from the Interactive Fill bar's
+    /// swatch, on the object at `at` (screen): it takes the whole fill,
+    /// one undo step, and the selection stays as it was (#2523). False
+    /// when nothing took it.
+    pub fn drop_swatch_fill(&mut self, src: &Shape, at: egui::Pos2) -> bool {
+        let Some(id) = self.fill_swatch_target(at, src.id) else {
+            return false;
+        };
+        let Some(target) = self.doc().find_shape(id).cloned() else {
+            return false;
+        };
+        self.give_fill(src, &[target]);
+        true
+    }
+
     /// Copy Properties From: the properties ticked in its dialog
     /// (outline pen, outline colour, fill, text) from `source` to the
     /// other selected objects, one undo step. A group gives the
@@ -1708,6 +2470,43 @@ impl App {
                 }
             }
         }
+        // The size: each target stretched about the centre of its box to
+        // the width and/or height of the object clicked (#3825).
+        if c.width || c.height {
+            let from = self
+                .doc()
+                .find_shape(source)
+                .map(|s| s.page_path().bounding_box())
+                .filter(|b| b.is_finite());
+            if let Some(from) = from {
+                for t in &targets {
+                    let b = t.page_path().bounding_box();
+                    if !b.is_finite() {
+                        continue;
+                    }
+                    let sx = if c.width && b.width() > 1e-9 {
+                        from.width() / b.width()
+                    } else {
+                        1.0
+                    };
+                    let sy = if c.height && b.height() > 1e-9 {
+                        from.height() / b.height()
+                    } else {
+                        1.0
+                    };
+                    if (sx - 1.0).abs() < 1e-12 && (sy - 1.0).abs() < 1e-12 {
+                        continue;
+                    }
+                    let mid = b.center();
+                    cmds.push(Command::TransformShapes {
+                        shapes: vec![t.id],
+                        transform: Affine::translate(mid.to_vec2())
+                            * Affine::scale_non_uniform(sx, sy)
+                            * Affine::translate(-mid.to_vec2()),
+                    });
+                }
+            }
+        }
         if cmds.is_empty() {
             return;
         }
@@ -1782,6 +2581,10 @@ impl App {
         if let Err(e) = self.engine.run_batch("Fit Objects to Path", &cmds) {
             self.status = e.to_string();
             return;
+        }
+        // Live: the path keeps the fit, which follows it from now on.
+        if self.fit_path.live {
+            self.link_live_fit(&shapes, &plan, &placed);
         }
         if group {
             if let Some(g) = self.doc().ancestors(grouped[0]).first().copied() {
@@ -2016,12 +2819,46 @@ impl App {
             crate::bitmap_fx::ColorMode::Cmyk => {
                 Some(tracedraw_core::color_convert::ColorTarget::Cmyk)
             }
-            crate::bitmap_fx::ColorMode::Grayscale => None,
+            crate::bitmap_fx::ColorMode::Grayscale
+            | crate::bitmap_fx::ColorMode::Paletted
+            | crate::bitmap_fx::ColorMode::Lab
+            | crate::bitmap_fx::ColorMode::BlackWhite => None,
         };
         if let Some(to) = to {
             let shapes: Vec<ShapeId> = self.bitmap_shapes().into_iter().map(|b| b.0).collect();
             if shapes.is_empty() {
                 return;
+            }
+            // A grayscale, indexed or Lab bitmap made RGB is stored with
+            // three channels and no mark again, so it reads as RGB (#2330,
+            // #2605, #2607).
+            if mode == crate::bitmap_fx::ColorMode::Rgb {
+                let cmds: Vec<Command> = self
+                    .selected_shapes()
+                    .iter()
+                    .filter(|s| !s.cmyk_bitmap)
+                    .filter_map(|s| {
+                        let ShapeKind::Bitmap { png, .. } = &s.kind else {
+                            return None;
+                        };
+                        if !crate::bitmap_fx::png_is_gray(png)
+                            && !crate::bitmap_fx::png_is_paletted(png)
+                            && !crate::bitmap_fx::png_is_lab(png)
+                        {
+                            return None;
+                        }
+                        let img = crate::bitmap_fx::decode(png)?;
+                        bitmap_with_png(s, crate::bitmap_fx::encode(&img)?)
+                    })
+                    .collect();
+                if !cmds.is_empty() {
+                    if let Err(e) = self.engine.run_batch("RGB Color", &cmds) {
+                        self.status = e.to_string();
+                    }
+                }
+                if !self.selected_shapes().iter().any(|s| s.cmyk_bitmap) {
+                    return;
+                }
             }
             self.convert_colors(&crate::ui::convert_colors::ConvertColorsState {
                 to,
@@ -2030,12 +2867,98 @@ impl App {
             });
             return;
         }
-        for (id, rect, _, _, png) in self.bitmap_shapes() {
-            let Some(img) = crate::bitmap_fx::decode(&png) else {
+        // Grayscale (8-bit) converts the bitmaps: their pixels stored as
+        // one grey channel (with alpha when they have it), no longer CMYK
+        // nor keeping ink channels, so the status bar and the Mode menu
+        // show them grayscale. The pixels only turned grey before, the
+        // picture staying RGB or CMYK (#2330). Lab Color goes the same
+        // way: the pixels through Lab and back, the PNG marked Lab; the
+        // pixels went through Lab and nothing else changed (#2605).
+        match mode {
+            crate::bitmap_fx::ColorMode::Lab => self.recode_bitmaps("Lab Color", |img, _| {
+                crate::bitmap_fx::encode_lab(&crate::bitmap_modes::lab_mode(img))
+            }),
+            crate::bitmap_fx::ColorMode::Paletted => {
+                let s = crate::bitmap_modes::PalettedSettings::default();
+                self.paletted_bitmaps(&s);
+            }
+            crate::bitmap_fx::ColorMode::BlackWhite => {
+                self.black_and_white_bitmaps(&Default::default());
+            }
+            _ => self.recode_bitmaps("Grayscale", |img, _| {
+                crate::bitmap_fx::encode_gray(&crate::bitmap_fx::convert_mode(img, mode))
+            }),
+        }
+    }
+
+    /// Image > Mode > Indexed (8-bit): every selected bitmap takes the
+    /// colours of its palette and is stored as an indexed PNG, so it is an
+    /// indexed bitmap, no longer RGB or CMYK; one undo step. A bitmap
+    /// left with more than 256 colours (its see-through levels counted)
+    /// stayed RGB (#2607): its soft edges are now made clear or opaque so
+    /// it is an indexed bitmap all the same (#3539).
+    pub fn paletted_bitmaps(&mut self, settings: &crate::bitmap_modes::PalettedSettings) {
+        self.recode_bitmaps("Paletted", |img, _| {
+            let out = crate::bitmap_modes::paletted(img, settings);
+            crate::bitmap_fx::encode_indexed_fitted(&out)
+        });
+    }
+
+    /// Image > Mode > Black and White (1-bit): every selected bitmap made
+    /// black and white by `settings` (a halftone screen at the bitmap's
+    /// own resolution) and stored as a 1-bit bitmap, no longer RGB or
+    /// CMYK; one undo step. It stayed an RGB picture before (#2922).
+    pub fn black_and_white_bitmaps(&mut self, settings: &crate::bitmap_modes::BwSettings) {
+        self.recode_bitmaps("Black and White", |img, dpi| {
+            // A 1-bit bitmap holds no transparency: a see-through one was
+            // stored as grayscale (#3539). It goes onto white paper first,
+            // as Convert to Bitmap's black and white does (#3204).
+            let on_white = crate::bitmap_fx::flatten_on_white(img);
+            crate::bitmap_fx::encode_bw(&crate::bitmap_modes::black_and_white(
+                &on_white, settings, dpi,
+            ))
+        });
+    }
+
+    /// Store each selected bitmap as the PNG `recode` makes of its pixels
+    /// (and its resolution, dots per inch), no longer CMYK nor keeping ink
+    /// channels; one undo step `label`.
+    fn recode_bitmaps(
+        &mut self,
+        label: &'static str,
+        recode: impl Fn(&image::RgbaImage, f32) -> Option<Vec<u8>>,
+    ) {
+        let mut cmds = Vec::new();
+        for s in self.selected_shapes() {
+            let ShapeKind::Bitmap {
+                png,
+                rect,
+                width_px,
+                ..
+            } = &s.kind
+            else {
                 continue;
             };
-            let out = crate::bitmap_fx::convert_mode(&img, mode);
-            self.replace_bitmap(id, rect, &out);
+            let Some(img) = crate::bitmap_fx::decode(png) else {
+                continue;
+            };
+            let dpi = (*width_px as f64 / (rect.width().abs().max(1e-6) / 25.4)) as f32;
+            let Some(cmd) = recode(&img, dpi).and_then(|g| bitmap_with_png(&s, g)) else {
+                continue;
+            };
+            cmds.push(cmd);
+            if s.cmyk_bitmap || s.picture_inks.is_some() {
+                cmds.push(Command::SetPictureInks {
+                    shape: s.id,
+                    cmyk: false,
+                    inks: None,
+                });
+            }
+        }
+        if !cmds.is_empty() {
+            if let Err(e) = self.engine.run_batch(label, &cmds) {
+                self.status = e.to_string();
+            }
         }
     }
 
@@ -2145,11 +3068,34 @@ impl App {
         transparent: bool,
         anti_alias: bool,
     ) -> Option<(Vec<u8>, u32, u32, Rect)> {
+        let bounds = self.selection_bounds()?;
+        self.render_selection_area_png(dpi, transparent, anti_alias, bounds)
+    }
+
+    /// The area `bounds` (page space) of the selection drawn alone into a
+    /// PNG at `dpi`: [`App::render_selection_png_with`] for an area that
+    /// may be larger than the selection's box.
+    fn render_selection_area_png(
+        &self,
+        dpi: f64,
+        transparent: bool,
+        anti_alias: bool,
+        bounds: Rect,
+    ) -> Option<(Vec<u8>, u32, u32, Rect)> {
+        let tmp = self.selection_alone(bounds)?;
+        let (png, w, h) = render_alone_png(&tmp, dpi, transparent, anti_alias)?;
+        Some((png, w, h, bounds))
+    }
+
+    /// The selection alone in a document of its own whose page is the
+    /// area `bounds` (page space), moved so the area's corner is the
+    /// page's: what [`render_alone_png`] draws, also on another thread
+    /// (the picture a copy offers, #2288). `None` with nothing selected.
+    pub fn selection_alone(&self, bounds: Rect) -> Option<tracedraw_core::Document> {
         let shapes = self.selected_shapes();
         if shapes.is_empty() {
             return None;
         }
-        let bounds = self.selection_bounds()?;
         // Render only the selection: a temporary document with those shapes.
         let mut tmp = tracedraw_core::Document::new(
             "tmp",
@@ -2164,44 +3110,7 @@ impl App {
                 layer.shapes.push(c);
             }
         }
-        let page = tmp.pages[0].id;
-        let zoom = dpi / 25.4;
-        let w = (bounds.width() * zoom).ceil().max(1.0) as u32;
-        let h = (bounds.height() * zoom).ceil().max(1.0) as u32;
-        let view = tracedraw_render::ViewTransform {
-            zoom,
-            origin_x: 0.0,
-            origin_y: h as f64,
-        };
-        let mut pm = tracedraw_render::render_page(
-            &tmp,
-            page,
-            &tracedraw_render::RenderOptions {
-                width: w,
-                height: h,
-                view,
-                preview: None,
-                wireframe: false,
-                anti_alias,
-                draft: false,
-                focus: None,
-                ..tracedraw_render::RenderOptions::default()
-            },
-        )?;
-        if !transparent {
-            let mut white = tiny_skia_white(w, h);
-            white.draw_pixmap(
-                0,
-                0,
-                pm.as_ref(),
-                &Default::default(),
-                tiny_skia::Transform::identity(),
-                None,
-            );
-            pm = white;
-        }
-        let png = pm.encode_png().ok()?;
-        Some((png, w, h, bounds))
+        Some(tmp)
     }
 
     #[cfg(test)]
@@ -2211,6 +3120,25 @@ impl App {
             transparent,
             ..Default::default()
         });
+    }
+
+    /// The area Convert to Bitmap renders, the whole of what the
+    /// selection draws: a drop shadow reaches past the objects' box and
+    /// was cut off at it (#2351), and so did a thick outline, its outer
+    /// half or all of it (#2369). The dialog works its size out from it.
+    pub fn convert_to_bitmap_area(&self) -> Option<Rect> {
+        let shapes = self.selected_shapes();
+        self.selection_bounds().map(|b| {
+            shapes
+                .iter()
+                .filter_map(|s| shadow_reach(s, Affine::IDENTITY))
+                .chain(
+                    shapes
+                        .iter()
+                        .filter_map(|s| outline_area(s, Affine::IDENTITY)),
+                )
+                .fold(b, |a, r| a.union(r))
+        })
     }
 
     /// Image > Convert to Bitmap: the selection becomes one bitmap with
@@ -2226,24 +3154,56 @@ impl App {
         } else {
             300.0
         };
-        let Some((png, w, h, bounds)) =
-            self.render_selection_png_with(dpi, o.transparent, o.anti_alias)
+        let Some(area) = self.convert_to_bitmap_area() else {
+            return;
+        };
+        let dpi = convert_dpi(area, dpi, o.mode);
+        let Some(tmp) = self.selection_alone(area) else {
+            return;
+        };
+        let Some((png, w, h)) = render_alone_png(&tmp, dpi, o.keeps_transparency(), o.anti_alias)
         else {
             return;
         };
+        let bounds = area;
         // The colour mode asked for (#1777): a grayscale picture is stored
         // as a grayscale PNG; a CMYK one shows its pixels as the inks
         // print them and is marked CMYK, as Image > Mode > CMYK does
         // (#1254).
         use crate::bitmap_modes::ConvertMode;
+        let mut inks = None;
         let png = match o.mode {
             ConvertMode::Rgb => png,
             mode => match crate::bitmap_fx::decode(&png).and_then(|img| match mode {
-                ConvertMode::Cmyk => {
-                    crate::bitmap_fx::encode(&crate::bitmap_fx::through_cmyk(&img))
-                }
+                // A CMYK bitmap keeps the inks the objects print with
+                // beside its screen pixels, and shows the pixels those
+                // inks print: taken back from the screen pixels, a red of
+                // C0 M100 Y100 came out C2 M99 Y96 (#2381).
+                ConvertMode::Cmyk => match ink_planes(&tmp, dpi, o.anti_alias, w, h)
+                    .and_then(|planes| cmyk_picture(&img, planes))
+                {
+                    Some((png, planes)) => {
+                        inks = Some(Box::new(tracedraw_core::picture_inks::PictureInks::cmyk(
+                            &png,
+                            planes.into(),
+                        )));
+                        Some(png)
+                    }
+                    None => crate::bitmap_fx::encode(&crate::bitmap_fx::through_cmyk(&img)),
+                },
                 ConvertMode::Grayscale => {
                     crate::bitmap_fx::encode_gray(&crate::bitmap_modes::convert_pixels(&img, o))
+                }
+                // Indexed: a PNG with a palette (#2607), also with a
+                // see-through background, whose soft edges made it RGB
+                // (#3504).
+                ConvertMode::Paletted => {
+                    let out = crate::bitmap_modes::convert_pixels(&img, o);
+                    crate::bitmap_fx::encode_indexed_fitted(&out)
+                }
+                // Black and white: a 1-bit bitmap (#2922).
+                ConvertMode::BlackWhite => {
+                    crate::bitmap_fx::encode_bw(&crate::bitmap_modes::convert_pixels(&img, o))
                 }
                 _ => crate::bitmap_fx::encode(&crate::bitmap_modes::convert_pixels(&img, o)),
             }) {
@@ -2266,6 +3226,7 @@ impl App {
         bitmap.stroke = None;
         bitmap.overprint_fill = o.overprint_black;
         bitmap.cmyk_bitmap = o.mode == ConvertMode::Cmyk;
+        bitmap.picture_inks = inks;
         let ids: Vec<ShapeId> = shapes.iter().map(|s| s.id).collect();
         let mut cmds = vec![
             Command::DeleteShapes {
@@ -2288,6 +3249,123 @@ impl App {
         }
         if let Err(e) = self.engine.run_batch("Convert to Bitmap", &cmds) {
             self.status = e.to_string();
+        }
+        self.selection = vec![id];
+    }
+
+    /// Object > Flatten Transparency: the selected objects become one
+    /// opaque bitmap of how they look over what lies beneath them (at 300
+    /// dpi, shaped like them), in their place in the stack; the objects
+    /// beneath stay. One undo step. For printers and files that cannot mix
+    /// transparency.
+    pub fn flatten_transparency(&mut self) {
+        let shapes = self.selected_shapes();
+        let Some(layer) = self.active_layer() else {
+            return;
+        };
+        let Some(area) = self.convert_to_bitmap_area() else {
+            return;
+        };
+        let Some(alone) = self.selection_alone(area) else {
+            return;
+        };
+        let ids: Vec<ShapeId> = shapes.iter().map(|s| s.id).collect();
+        // What lies beneath: the objects on the page's visible layers
+        // below the topmost selected one, with the selection on top.
+        let doc = self.doc();
+        let tops: Vec<ShapeId> = ids
+            .iter()
+            .map(|id| doc.ancestors(*id).first().copied().unwrap_or(*id))
+            .collect();
+        let mut tmp = alone.clone();
+        let l = tmp.pages[0].layers[0].id;
+        let mut beneath = Vec::new();
+        let mut below_top = Vec::new();
+        for lay in self.page_layers() {
+            for sh in &lay.shapes {
+                if tops.contains(&sh.id) {
+                    beneath.append(&mut below_top);
+                } else if lay.visible {
+                    below_top.push(sh.clone());
+                }
+            }
+        }
+        let dpi = 300.0;
+        if let Ok(tl) = tmp.layer_mut(l) {
+            let mut all: Vec<Shape> = beneath
+                .into_iter()
+                .filter(|s| self.visual_bounds(s).overlaps(area))
+                .map(|mut c| {
+                    c.transform_by(Affine::translate((-area.x0, -area.y0)));
+                    c
+                })
+                .collect();
+            all.append(&mut tl.shapes);
+            tl.shapes = all;
+        }
+        let Some((whole, w, h)) = render_alone_png(&tmp, dpi, false, true) else {
+            return;
+        };
+        // The selection's shape: drawn alone without its transparency.
+        let mut solid = alone;
+        for lay in &mut solid.pages[0].layers {
+            for sh in &mut lay.shapes {
+                sh.opacity = 1.0;
+                sh.effects
+                    .retain(|e| !matches!(e, Effect::Transparency { .. }));
+            }
+        }
+        let Some((mask, _, _)) = render_alone_png(&solid, dpi, true, true) else {
+            return;
+        };
+        let (Some(mut img), Some(mask)) = (
+            crate::bitmap_fx::decode(&whole),
+            crate::bitmap_fx::decode(&mask),
+        ) else {
+            return;
+        };
+        if img.dimensions() != mask.dimensions() {
+            return;
+        }
+        // Only where the selection draws.
+        for (px, m) in img.pixels_mut().zip(mask.pixels()) {
+            px.0[3] = m.0[3];
+        }
+        let Some(png) = crate::bitmap_fx::encode(&img) else {
+            return;
+        };
+        let id = self.engine.new_shape_id();
+        let mut bitmap = Shape::new(
+            id,
+            ShapeKind::Bitmap {
+                rect: area,
+                width_px: w,
+                height_px: h,
+                png: png.into(),
+                fx: None,
+            },
+        );
+        bitmap.fill = Fill::None;
+        bitmap.stroke = None;
+        let mut cmds = vec![
+            Command::DeleteShapes {
+                shapes: ids.clone(),
+            },
+            Command::AddShape {
+                layer,
+                shape: bitmap,
+            },
+        ];
+        if let Some((at_layer, index)) = self.stack_place_of(&ids) {
+            cmds.push(Command::Reorder {
+                shape: id,
+                layer: at_layer,
+                index,
+            });
+        }
+        if let Err(e) = self.engine.run_batch("Flatten Transparency", &cmds) {
+            self.status = e.to_string();
+            return;
         }
         self.selection = vec![id];
     }
@@ -2353,7 +3431,7 @@ impl App {
         let prefs = &self.settings.tracing;
         let preset = prefs.quick_preset;
         let settings = prefs.settings(preset);
-        self.trace_bitmaps(&settings);
+        self.trace_bitmaps_in_background(&settings, None);
         self.last_trace = Some((preset, settings));
     }
 
@@ -2369,7 +3447,7 @@ impl App {
     /// was, without the dialog.
     pub fn repeat_last_trace(&mut self) {
         if let Some((_, settings)) = self.last_trace.clone() {
-            self.trace_bitmaps(&settings);
+            self.trace_bitmaps_in_background(&settings, None);
         }
     }
 
@@ -2395,8 +3473,47 @@ impl App {
         settings: &crate::trace::Settings,
         ready: Option<(ShapeId, std::sync::Arc<Vec<crate::trace::Traced>>, f64)>,
     ) {
-        let bitmaps = self.bitmap_shapes();
-        if bitmaps.is_empty() {
+        let enlarge = self.settings.tracing.enlarge;
+        let mut done = Vec::new();
+        for (id, rect, w, h, png) in self.bitmap_shapes() {
+            let (traced, stroke_px): (Vec<crate::trace::Traced>, f64) = match &ready {
+                Some((rid, t, px)) if *rid == id => (t.as_ref().clone(), *px),
+                _ => {
+                    let Some(img) = crate::bitmap_fx::decode(&png) else {
+                        continue;
+                    };
+                    if enlarge {
+                        // Enlarged first, as the Trace dialog asks (see
+                        // `upscale.rs`).
+                        crate::upscale::trace_unless(&img, settings, true, None)
+                            .unwrap_or((Vec::new(), 1.0))
+                    } else {
+                        let traced = crate::trace::trace(&img, settings);
+                        (traced, crate::trace::last_stroke_width_px())
+                    }
+                }
+            };
+            done.push(crate::trace_job::TracedBitmap {
+                shape: id,
+                rect,
+                w,
+                h,
+                traced,
+                stroke_px,
+            });
+        }
+        self.place_traces(settings, done);
+    }
+
+    /// Place the curves of traced bitmaps, one group over each bitmap, as
+    /// one undo step ("Trace Bitmap"), and select them. A bitmap gone or
+    /// changed meanwhile is left out.
+    pub fn place_traces(
+        &mut self,
+        settings: &crate::trace::Settings,
+        done: Vec<crate::trace_job::TracedBitmap>,
+    ) {
+        if done.is_empty() {
             return;
         }
         let Some(layer) = self.active_layer() else {
@@ -2404,25 +3521,24 @@ impl App {
         };
         let mut cmds = Vec::new();
         let mut new_sel = Vec::new();
-        for (id, rect, w, h, png) in bitmaps {
+        for crate::trace_job::TracedBitmap {
+            shape: id,
+            rect,
+            w,
+            h,
+            traced,
+            stroke_px,
+        } in done
+        {
             let Ok((_, src)) = self.doc().shape(id) else {
                 continue;
             };
             let transform = src.transform;
-            let (traced, stroke_px): (Vec<crate::trace::Traced>, f64) = match &ready {
-                Some((rid, t, px)) if *rid == id => (t.as_ref().clone(), *px),
-                _ => {
-                    let Some(img) = crate::bitmap_fx::decode(&png) else {
-                        continue;
-                    };
-                    let traced = crate::trace::trace(&img, settings);
-                    (traced, crate::trace::last_stroke_width_px())
-                }
-            };
             let mut children = Vec::new();
             for t in traced {
                 let sid = self.engine.new_shape_id();
                 let path = crate::trace::to_rect(&t.path, w, h, rect);
+                let path_box = tracedraw_core::geometry::Shape::bounding_box(&path);
                 let mut s = Shape::new(
                     sid,
                     ShapeKind::Path {
@@ -2431,7 +3547,10 @@ impl App {
                     },
                 );
                 if t.closed {
-                    s.fill = Fill::Solid(t.color);
+                    s.fill = match t.blend {
+                        Some(blend) => crate::trace::blend_fill(&blend, &path_box, w, h, rect),
+                        None => Fill::Solid(t.color),
+                    };
                     s.stroke = None;
                 } else {
                     s.fill = Fill::None;
@@ -2504,10 +3623,26 @@ impl App {
                 return;
             };
             self.finish_text();
+            let ink = match &s.fill {
+                tracedraw_core::Fill::Solid(c) => Some(*c),
+                _ => None,
+            };
             self.dialog = crate::ui::dialogs::Dialog::EditText {
                 shape: s.id,
                 text: tracedraw_core::spans_text(spans),
+                spans: spans.clone(),
+                ink,
+                align: match &s.kind {
+                    ShapeKind::Text { align, .. } => *align,
+                    _ => Default::default(),
+                },
             };
+            // Editing a text puts the properties docker into its text
+            // mode, as the property panel does for the object being
+            // edited, with the character section open.
+            self.show_dockers = true;
+            self.docker_tab = crate::app::DockerTab::Properties;
+            self.settings.properties_closed.retain(|s| s != "character");
         }
     }
 
@@ -2515,9 +3650,64 @@ impl App {
     /// ("Edit Text"): the characters before and after the part that
     /// changed keep their own formatting, and the new part takes the
     /// formatting of the character before it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_text_content(&mut self, id: ShapeId, text: &str) {
+        let Some(ShapeKind::Text { spans, .. }) = self.doc().find_shape(id).map(|s| s.kind.clone())
+        else {
+            return;
+        };
+        let mut spans = spans;
+        retext_keeping_styles(&mut spans, text);
+        self.set_text_spans(id, spans);
+    }
+
+    /// OK in the Edit Text box: its characters and the alignment set in
+    /// it (#3270), as one undo step "Edit Text".
+    pub fn set_edit_text(
+        &mut self,
+        id: ShapeId,
+        spans: Vec<TextSpan>,
+        align: tracedraw_core::TextAlign,
+    ) {
         let Some(ShapeKind::Text {
+            spans: old,
+            origin,
+            frame,
+            align: old_align,
+            para,
+            on_path,
+        }) = self.doc().find_shape(id).map(|s| s.kind.clone())
+        else {
+            return;
+        };
+        if align == old_align {
+            self.set_text_spans(id, spans);
+            return;
+        }
+        let spans = tracedraw_core::document::merge_equal_spans(spans);
+        let spans = if spans.is_empty() { old } else { spans };
+        let kind = ShapeKind::Text {
             spans,
+            origin,
+            frame,
+            align,
+            para,
+            on_path,
+        };
+        if let Err(e) = self
+            .engine
+            .run_with_label(&Command::SetShapeKind { shape: id, kind }, "Edit Text")
+        {
+            self.status = e.to_string();
+        }
+    }
+
+    /// The text object `id` gets the characters and formatting `spans`,
+    /// as one undo step ("Edit Text", #2366); nothing when they are the
+    /// same.
+    pub fn set_text_spans(&mut self, id: ShapeId, spans: Vec<TextSpan>) {
+        let Some(ShapeKind::Text {
+            spans: old,
             origin,
             frame,
             align,
@@ -2527,25 +3717,9 @@ impl App {
         else {
             return;
         };
-        let old: Vec<char> = tracedraw_core::spans_text(&spans).chars().collect();
-        let new: Vec<char> = text.chars().collect();
-        if old == new {
+        let spans = tracedraw_core::document::merge_equal_spans(spans);
+        if spans.is_empty() || tracedraw_core::document::merge_equal_spans(old) == spans {
             return;
-        }
-        let mut spans = spans;
-        // Each run of characters removed or added, in place: what stays
-        // keeps its formatting and an addition takes the formatting of
-        // the character before it.
-        let mut pos = 0;
-        for op in char_edits(&old, &new) {
-            match op {
-                CharEdit::Keep(n) => pos += n,
-                CharEdit::Remove(n) => tracedraw_core::spans_delete(&mut spans, pos, pos + n),
-                CharEdit::Add(s) => {
-                    tracedraw_core::spans_insert(&mut spans, pos, &s);
-                    pos += s.chars().count();
-                }
-            }
         }
         let kind = ShapeKind::Text {
             spans,
@@ -2617,10 +3791,29 @@ impl App {
             };
             let new_frame = match frame {
                 Some(_) => None,
-                None => Some(Size::new(
-                    local.width().max(10.0) + 2.0,
-                    local.height().max(5.0) + 2.0,
-                )),
+                None => {
+                    // The frame height must be at least the typographic line
+                    // height (including leading), not just the glyph bounding
+                    // box.  When the frame is shorter than the text flow the
+                    // layout marks the text as overflowed and disables
+                    // vertical alignment, even though a single line fits
+                    // visually.  Compute the line height for the first span.
+                    const MM_PER_PT: f64 = 25.4 / 72.0;
+                    let size_pt = spans.first().map(|s| s.size_pt).unwrap_or(12.0);
+                    let line_mm = match para.leading_unit {
+                        LeadingUnit::PercentCharHeight => {
+                            para.leading_pct / 100.0 * size_pt * 1.2 * MM_PER_PT
+                        }
+                        LeadingUnit::Points => para.leading_pct * MM_PER_PT,
+                        LeadingUnit::PercentPointSize => {
+                            para.leading_pct / 100.0 * size_pt * MM_PER_PT
+                        }
+                    };
+                    Some(Size::new(
+                        local.width().max(10.0) + 2.0,
+                        local.height().max(line_mm).max(5.0) + 2.0,
+                    ))
+                }
             };
             // A first guess from the box, then the first letter's place.
             let guess = match (frame, new_frame) {
@@ -2879,7 +4072,11 @@ impl App {
         if let ShapeKind::Text { para: own, .. } = &mut kind {
             own.columns = para.columns;
             own.gutter = para.gutter;
+            own.column_widths = para.column_widths.clone();
+            own.column_gutters = para.column_gutters.clone();
+            own.columns_right_to_left = para.columns_right_to_left;
             own.fit_to_frame = para.fit_to_frame;
+            own.type_block = para.type_block;
             own.baseline_grid_mm = para.baseline_grid_mm;
             own.vertical_align = para.vertical_align;
             own.vertical = para.vertical;
@@ -2916,6 +4113,125 @@ impl App {
         };
         f(&mut p);
         self.set_paragraph_style(id, p);
+    }
+
+    /// Text > Bullets On/Off (Ctrl+Shift+L, #3593): bullets on or off for
+    /// the paragraphs at the caret of the paragraph text being edited,
+    /// else for every paragraph of the selected paragraph text. On when
+    /// the first of them has none, off when it has them. The bullet
+    /// itself stays as it was set (its character, font, size, indent), so
+    /// a text with a bullet of its own gets it back, and one that never
+    /// had one gets the default bullet. Nothing happens without paragraph
+    /// text.
+    pub fn toggle_bullets(&mut self) {
+        let targets: Vec<Shape> = match &self.text_edit {
+            Some(te) => self
+                .doc()
+                .find_shape(te.shape)
+                .cloned()
+                .into_iter()
+                .collect(),
+            None => self.selected_shapes(),
+        }
+        .into_iter()
+        .filter(|s| matches!(s.kind, ShapeKind::Text { frame: Some(_), .. }))
+        .collect();
+        let Some(first) = targets.first() else {
+            return;
+        };
+        let on = !self
+            .paragraph_style_of(first)
+            .is_some_and(|(_, p)| p.bullets);
+        for s in targets {
+            self.edit_paragraph_style(s.id, |p| p.bullets = on);
+        }
+    }
+
+    /// Text > Increase List Level and Decrease List Level (#3685): the
+    /// paragraphs with bullets at the caret of the paragraph text being
+    /// edited, else every paragraph with bullets of the selected
+    /// paragraph text, go one list level deeper or back up, each from its
+    /// own level. A number takes the next numbering of 1, a, i and a
+    /// symbol the next plain bullet, so the levels show apart.
+    pub fn change_list_level(&mut self, deeper: bool) {
+        let targets: Vec<Shape> = match &self.text_edit {
+            Some(te) => self
+                .doc()
+                .find_shape(te.shape)
+                .cloned()
+                .into_iter()
+                .collect(),
+            None => self.selected_shapes(),
+        }
+        .into_iter()
+        .filter(|s| matches!(s.kind, ShapeKind::Text { frame: Some(_), .. }))
+        .collect();
+        for s in targets {
+            let range = self.paragraph_range(s.id);
+            let mut kind = s.kind.clone();
+            tracedraw_core::paragraphs::edit_paragraph_formats(&mut kind, range, |f| {
+                if f.bullets {
+                    f.bullet.change_level(&mut f.bullet_char, deeper);
+                }
+            });
+            if kind != s.kind {
+                self.run(Command::SetShapeKind { shape: s.id, kind });
+            }
+        }
+    }
+
+    /// The vertical alignment the text property bar shows (#3543): that
+    /// of the first paragraph text in a frame among the text being edited
+    /// or the selected texts; `None` with no such text.
+    pub fn frame_text_vertical_align(&self) -> Option<tracedraw_core::VerticalAlign> {
+        if self.table_edit.is_some() {
+            return self.active_cell_vertical_align();
+        }
+        self.hyphenation_targets().iter().find_map(|id| {
+            match &self.doc().find_shape(*id)?.kind {
+                ShapeKind::Text {
+                    frame: Some(_),
+                    para,
+                    ..
+                } => Some(para.vertical_align),
+                _ => None,
+            }
+        })
+    }
+
+    /// Set the vertical alignment in the frame of the text being edited,
+    /// or of every selected paragraph text, from the text property bar
+    /// (#3543), as the Text docker does for one text. One undo step.
+    pub fn set_frame_text_vertical_align(&mut self, v: tracedraw_core::VerticalAlign) {
+        // Table cells being edited: theirs (#3859).
+        if self.table_edit.is_some() {
+            self.set_cells_vertical_align(v);
+            return;
+        }
+        let mut cmds = Vec::new();
+        for id in self.hyphenation_targets() {
+            let Some(s) = self.doc().find_shape(id) else {
+                continue;
+            };
+            let mut kind = s.kind.clone();
+            if let ShapeKind::Text {
+                frame: Some(_),
+                para,
+                ..
+            } = &mut kind
+            {
+                if para.vertical_align != v {
+                    para.vertical_align = v;
+                    cmds.push(Command::SetShapeKind { shape: id, kind });
+                }
+            }
+        }
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Vertical Alignment", &cmds) {
+            self.status = format!("Vertical Alignment: {e}");
+        }
     }
 
     /// The texts Text > Use Hyphenation acts on: the one being edited,
@@ -2967,11 +4283,12 @@ impl App {
     /// Whether any selected object wraps paragraph text, and the wrap
     /// style of the first one.
     pub fn wrap_state(&self) -> (bool, tracedraw_core::TextWrap) {
-        let shapes = self.selected_shapes();
-        (
-            shapes.iter().any(|s| s.wrap_text),
-            shapes.first().map(|s| s.wrap_style).unwrap_or_default(),
-        )
+        *self.from_selection("wrap_state", |shapes| {
+            (
+                shapes.iter().any(|s| s.wrap_text),
+                shapes.first().map(|s| s.wrap_style).unwrap_or_default(),
+            )
+        })
     }
 
     /// Wrap paragraph text around the selected objects with this style,
@@ -3103,7 +4420,8 @@ impl App {
     /// closed path begins at `at` instead of being centred there (the
     /// Text tool clicked on the path).
     fn text_onto_path(&mut self, path_id: ShapeId, at: Option<Point>, begin: bool) {
-        let Ok(curve) = self.doc().shape(path_id).map(|(_, s)| s.clone()) else {
+        // Nested paths too (#3864), in page space.
+        let Some(curve) = self.doc().shape_on_page(path_id) else {
             return;
         };
         if matches!(curve.kind, ShapeKind::Text { .. }) {
@@ -3122,6 +4440,7 @@ impl App {
             return;
         }
         self.finish_text();
+        self.bar_to_new_text_style();
         let (path, closed) = path_for_text_at(&curve.page_path(), at);
         let (align, offset) = if begin && closed && at.is_some() {
             (tracedraw_core::TextAlign::Left, 0.0)
@@ -3137,6 +4456,7 @@ impl App {
             hyphenate: self.text_hyphenation,
             ..Default::default()
         };
+        let clean_rev = self.engine.revision();
         if let Some(id) = self.new_shape(ShapeKind::Text {
             spans: vec![span],
             origin: Point::ZERO,
@@ -3151,8 +4471,10 @@ impl App {
                 ..Default::default()
             }),
         }) {
+            self.note_text_path_source(id, path_id);
             self.text_edit = Some(crate::app::TextEdit::at_end(id, 0));
             self.select(vec![id]);
+            self.note_fresh_text_edit(id, clean_rev);
         }
     }
 
@@ -3179,39 +4501,77 @@ impl App {
         else {
             return;
         };
-        let Some(kind) = crate::text_path::fit_kind(text, curve, at) else {
+        let Some((kind, transform)) = crate::text_path::fit(text, curve, at) else {
             return;
         };
-        self.run(Command::SetShapeKind {
-            shape: text.id,
+        // Fitted again just as it was: no step that undoes nothing.
+        if kind == text.kind && transform == text.transform {
+            self.selection = vec![text.id];
+            return;
+        }
+        let (text_id, curve_id) = (text.id, curve.id);
+        let before = self.engine.revision();
+        let mut cmds = vec![Command::SetShapeKind {
+            shape: text_id,
             kind,
-        });
-        self.selection = vec![text.id];
+        }];
+        // A squeezed text's squeeze went into its letters (#3485): the
+        // transform keeps the rest.
+        if transform != text.transform {
+            cmds.push(Command::TransformShapes {
+                shapes: vec![text_id],
+                transform: transform * text.transform.inverse(),
+            });
+        }
+        if let Err(e) = self.engine.run_batch("Fit Text to Path", &cmds) {
+            self.status = e.to_string();
+        }
+        // Where the text came from, for Follow Path (#3571).
+        if self.engine.revision() != before {
+            self.note_text_path_source(text_id, curve_id);
+        }
+        self.selection = vec![text_id];
     }
 
-    /// The Text tool clicked on the outline of a path (not a text): a new
-    /// text starts on that path. True when it did.
-    pub fn start_text_on_path_at(&mut self, p: Point) -> bool {
+    /// The path whose outline is at `p` (within 4 screen pixels) that
+    /// the Text tool would start a text on: not a text, a picture or a
+    /// group.
+    pub fn text_tool_path_at(&self, p: Point) -> Option<ShapeId> {
         let tolerance = 4.0 / f64::from(self.view.zoom).max(1e-6);
-        let Some(id) = self.hit_test(p) else {
-            return false;
-        };
-        let Ok((_, s)) = self.doc().shape(id) else {
-            return false;
+        let id = self.hit_test(p)?;
+        let (_, top) = self.doc().shape(id).ok()?;
+        // A path inside a group or a clip frame is reached as it is drawn
+        // (#3864): the group itself is not a path.
+        let s = if matches!(
+            top.kind,
+            ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. }
+        ) {
+            self.leaf_of(id, p)?
+        } else {
+            top.clone()
         };
         if matches!(
             s.kind,
-            ShapeKind::Text { .. } | ShapeKind::Bitmap { .. } | ShapeKind::Group { .. }
+            ShapeKind::Text { .. }
+                | ShapeKind::Bitmap { .. }
+                | ShapeKind::Group { .. }
+                | ShapeKind::ClipFrame { .. }
         ) {
-            return false;
+            return None;
         }
         let path = s.page_path();
         let near = path.segments().any(|seg| {
             kurbo::ParamCurveNearest::nearest(&seg, p, 1e-3).distance_sq <= tolerance * tolerance
         });
-        if !near {
+        near.then_some(s.id)
+    }
+
+    /// The Text tool clicked on the outline of a path (not a text): a new
+    /// text starts on that path. True when it did.
+    pub fn start_text_on_path_at(&mut self, p: Point) -> bool {
+        let Some(id) = self.text_tool_path_at(p) else {
             return false;
-        }
+        };
         self.selection.clear();
         self.text_onto_path(id, Some(p), true);
         true
@@ -3257,7 +4617,53 @@ impl App {
         }
     }
 
+    /// Text > Change Case on the selected texts, all of them in one undo
+    /// step; texts already in that case are left alone, and when none
+    /// changes there is no step to undo. Each text was a step of its own,
+    /// and a text already in the case still gave an Undo that did nothing.
     pub fn change_case(&mut self, mode: CaseMode) {
+        // Characters selected in the text being edited: only those
+        // change (#3762). The whole text changed.
+        if let Some(te) = self.text_edit.clone().filter(|te| te.has_selection()) {
+            let (from, to) = te.selection();
+            let Some(s) = self.doc().find_shape(te.shape).cloned() else {
+                return;
+            };
+            let ShapeKind::Text {
+                mut spans,
+                origin,
+                frame,
+                align,
+                para,
+                on_path,
+            } = s.kind
+            else {
+                return;
+            };
+            let before = tracedraw_core::spans_text(&spans);
+            change_case_in_range(&mut spans, from, to, mode);
+            if tracedraw_core::spans_text(&spans) == before {
+                return;
+            }
+            let len = tracedraw_core::spans_char_count(&spans);
+            self.run(Command::SetShapeKind {
+                shape: s.id,
+                kind: ShapeKind::Text {
+                    spans,
+                    origin,
+                    frame,
+                    align,
+                    para,
+                    on_path,
+                },
+            });
+            if let Some(te) = self.text_edit.as_mut() {
+                te.caret = te.caret.min(len);
+                te.anchor = te.anchor.min(len);
+            }
+            return;
+        }
+        let mut cmds = Vec::new();
         for s in self.text_shapes() {
             let ShapeKind::Text {
                 mut spans,
@@ -3270,10 +4676,15 @@ impl App {
             else {
                 continue;
             };
-            for sp in spans.iter_mut() {
-                sp.text = apply_case(&sp.text, mode);
+            let runs: Vec<&str> = spans.iter().map(|sp| sp.text.as_str()).collect();
+            let changed = apply_case_runs(&runs, mode);
+            if changed.iter().map(String::as_str).eq(runs.iter().copied()) {
+                continue;
             }
-            self.run(Command::SetShapeKind {
+            for (sp, text) in spans.iter_mut().zip(changed) {
+                sp.text = text;
+            }
+            cmds.push(Command::SetShapeKind {
                 shape: s.id,
                 kind: ShapeKind::Text {
                     spans,
@@ -3284,6 +4695,15 @@ impl App {
                     on_path,
                 },
             });
+        }
+        match cmds.len() {
+            0 => {}
+            1 => self.run(cmds.remove(0)),
+            _ => {
+                if let Err(e) = self.run_batch_keeping_lines("Edit Object", &cmds) {
+                    log::warn!("change case: {e}");
+                }
+            }
         }
     }
 
@@ -3446,6 +4866,32 @@ impl App {
     }
 
     pub fn run_script(&mut self, src: &str) {
+        // A script converted from a macro runs on the macros' object
+        // model, as a macro (docs/behavior/vba.md, "Converting macros").
+        if src.trim_start().starts_with(tracedraw_vba::convert::JS_MARKER) {
+            match tracedraw_vba::convert::js_run_name(src) {
+                Some(name) => self.run_macro_js(src, &name, "Scripts".into()),
+                None => self.scripts_output.push(tr("convert.nothing_to_run")),
+            }
+            return;
+        }
+        // A script that asks the user for a value runs on a thread of its
+        // own, which waits for the input box (#4139).
+        if !crate::files::WEB && crate::scripting::vba_run::asks_user(src) {
+            if self.macros.run.is_some() {
+                self.status = tr("macros.already_running");
+                return;
+            }
+            match crate::scripting::vba_run::start_script(self, src, None, None, "Scripts".into())
+            {
+                Ok(run) => {
+                    self.macros.run = Some(run);
+                    self.macros.applied = None;
+                }
+                Err(e) => self.scripts_output.push(format!("Error: {e}")),
+            }
+            return;
+        }
         let result = crate::scripting::run(self, src);
         match result {
             Ok(out) => {
@@ -3462,7 +4908,8 @@ impl App {
     pub fn toggle_recording(&mut self) {
         match self.recording.take() {
             Some(cmds) => {
-                let script = crate::scripting::commands_to_script(&cmds);
+                let views = std::mem::take(&mut self.recorded_lines);
+                let script = crate::scripting::commands_and_views_to_script(&cmds, &views);
                 self.script_source = script;
                 self.show_dockers = true;
                 self.docker_tab = crate::app::DockerTab::Scripts;
@@ -3470,6 +4917,7 @@ impl App {
             }
             None => {
                 self.recording = Some(Vec::new());
+                self.recorded_lines.clear();
                 self.status = tr("status.recording");
             }
         }
@@ -3979,6 +5427,71 @@ impl App {
         self.add_colors_to_palette(i, &colors)
     }
 
+    /// Every colour of the selected objects (fills, outlines, gradient
+    /// stops, at any depth inside groups) changed to the nearest colour
+    /// of palette `i`, one undo step (#3534): a design moved from one
+    /// palette to another. The registration colour stays. False when
+    /// nothing changed.
+    pub fn fit_selection_to_palette(&mut self, i: usize) -> bool {
+        if !self.has_document() || self.selection.is_empty() {
+            return false;
+        }
+        let Some(targets) = self.palettes.get(i).map(|p| {
+            p.colors
+                .iter()
+                .map(|(_, c)| *c)
+                .filter(|c| *c != Color::Registration)
+                .collect::<Vec<_>>()
+        }) else {
+            return false;
+        };
+        if targets.is_empty() {
+            return false;
+        }
+        let nearest = |c: Color| -> Color {
+            targets
+                .iter()
+                .copied()
+                .min_by(|a, b| c.delta_e(*a).total_cmp(&c.delta_e(*b)))
+                .unwrap_or(c)
+        };
+        let used = std::cell::RefCell::new(Vec::<Color>::new());
+        for s in self.selected_shapes() {
+            let mut s = s.clone();
+            tracedraw_core::color_convert::map_shape_colors(&mut s, &|c| {
+                let mut u = used.borrow_mut();
+                if !u.contains(&c) {
+                    u.push(c);
+                }
+                c
+            });
+        }
+        let pairs: Vec<(Color, Color)> = used
+            .into_inner()
+            .into_iter()
+            .filter(|c| *c != Color::Registration)
+            .map(|c| (c, nearest(c)))
+            .filter(|(a, b)| a != b)
+            .collect();
+        if pairs.is_empty() {
+            self.status = tr("palette.fit_selection_none");
+            return false;
+        }
+        let shapes = self.selection.clone();
+        if let Err(e) = self.engine.run_batch(
+            "Fit Colors to Palette",
+            &[Command::ReplaceColors {
+                pairs: pairs.clone(),
+                shapes,
+            }],
+        ) {
+            self.status = e.to_string();
+            return false;
+        }
+        self.status = trf("palette.fit_selection_done", &[("n", &pairs.len().to_string())]);
+        true
+    }
+
     /// Keep the palettes made in TraceDraw (no file behind them) in the
     /// preferences.
     pub fn store_user_palettes(&mut self) {
@@ -4031,16 +5544,17 @@ impl App {
         }
     }
 
-    fn colors_of(shapes: &[Shape], out: &mut Vec<Color>) {
+    /// Every colour of `shapes` (fills, outlines, groups and clip frames
+    /// inside), each once, after those already in `out`.
+    pub(crate) fn colors_of(shapes: &[Shape], out: &mut Vec<Color>) {
         for s in shapes {
-            if let Some(c) = s.fill.preview_color() {
-                if !out.contains(&c) {
-                    out.push(c);
-                }
-            }
+            Self::fill_colors(&s.fill, out);
             if let Some(st) = &s.stroke {
                 if !out.contains(&st.color) {
                     out.push(st.color);
+                }
+                if let Some(f) = &st.fill {
+                    Self::fill_colors(f, out);
                 }
             }
             match &s.kind {
@@ -4050,6 +5564,43 @@ impl App {
                     Self::colors_of(contents, out);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// The colours of one fill, each once: every stop of a gradient, both
+    /// colours of a two-colour pattern or a texture, every node of a mesh;
+    /// only the first one came along, so a gradient's colours never reached
+    /// the document palette (#2698).
+    fn fill_colors(fill: &Fill, out: &mut Vec<Color>) {
+        use tracedraw_core::style::Pattern;
+        fn add(out: &mut Vec<Color>, c: Color) {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        match fill {
+            Fill::Fountain(f) => f.stops.iter().for_each(|s| add(out, s.color)),
+            Fill::Pattern(Pattern::TwoColor { front, back, .. }) => {
+                add(out, *front);
+                add(out, *back);
+            }
+            Fill::Pattern(Pattern::Vector { shapes, .. }) => Self::colors_of(shapes, out),
+            Fill::Texture(t) => {
+                add(out, t.color_a);
+                add(out, t.color_b);
+            }
+            Fill::Mesh(m) => m.nodes.iter().for_each(|n| add(out, n.color)),
+            Fill::Procedural(p) => {
+                add(out, p.foreground);
+                if let Some(b) = p.background {
+                    add(out, b);
+                }
+            }
+            other => {
+                if let Some(c) = other.preview_color() {
+                    add(out, c);
+                }
             }
         }
     }
@@ -4105,8 +5656,37 @@ impl App {
     }
 
     /// Ctrl+click on a palette colour: a tenth of it goes into the uniform
-    /// fill of each selected object.
+    /// fill of each selected object, or into the chosen mesh nodes.
     pub fn mix_into_fill(&mut self, c: Color) {
+        // With the Mesh Fill, Shape or Interactive Fill tool and mesh
+        // nodes chosen, the colour mixes into those nodes, as a plain
+        // click colours them (#2616).
+        if matches!(
+            self.tool,
+            crate::tools::Tool::MeshFill
+                | crate::tools::Tool::Shape
+                | crate::tools::Tool::InteractiveFill
+        ) && self.mix_into_mesh_nodes(c)
+        {
+            return;
+        }
+        // With Interactive Fill and a fountain node picked, the colour
+        // mixes into that node, as a plain click colours it (#3747: it
+        // did nothing).
+        if self.tool == crate::tools::Tool::InteractiveFill {
+            if let Some((f, i)) = self.selected_fill_node() {
+                if let Some(old) = f.stops.get(i).map(|s| s.color) {
+                    self.set_fountain_node(
+                        i,
+                        Some(crate::ui::palette::mix(old, c, 0.1)),
+                        None,
+                        None,
+                        false,
+                    );
+                }
+                return;
+            }
+        }
         let cmds: Vec<Command> = self
             .selected_shapes()
             .iter()
@@ -4122,6 +5702,34 @@ impl App {
             return;
         }
         if let Err(e) = self.engine.run_batch("Fill", &cmds) {
+            self.status = e.to_string();
+        }
+    }
+
+    /// Ctrl+right click on a palette colour: a tenth of `c` mixes into
+    /// the outline colour of each selected object that has an outline,
+    /// as Ctrl+click mixes into the fill (#2132). Each object keeps its
+    /// width, dash and the rest.
+    pub fn mix_into_outline(&mut self, c: Color) {
+        let cmds: Vec<Command> = self
+            .selected_shapes()
+            .iter()
+            .filter_map(|s| {
+                let old = s.stroke.as_ref()?;
+                Some(Command::PatchStroke {
+                    shapes: vec![s.id],
+                    stroke: tracedraw_core::Stroke {
+                        color: crate::ui::palette::mix(old.color, c, 0.1),
+                        ..tracedraw_core::Stroke::default()
+                    },
+                    fields: vec![tracedraw_core::patch::StrokeField::Paint],
+                })
+            })
+            .collect();
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Outline Color", &cmds) {
             self.status = e.to_string();
         }
     }
@@ -4212,43 +5820,213 @@ impl App {
         let Some(step) = self.step_and_repeat_step() else {
             return;
         };
-        let (dx, dy) = (step.x, step.y);
-        let sr = self.step_repeat.clone();
+        let offsets = self.step_repeat.offsets(step);
         let Some(layer) = self.active_layer() else {
             return;
         };
-        let before = self.selection_bounds();
-        let originals = self.selection.clone();
         let mut cmds = Vec::new();
         let mut new_sel = Vec::new();
-        for k in 1..=sr.copies.max(1) {
+        for d in offsets {
+            // Each copy and every object inside it (a group's or a
+            // PowerClip's) take new ids, as Duplicate gives them: the
+            // objects inside kept their originals' ids, so a drawing had
+            // two objects of each id (#3066).
+            let mut round = Vec::new();
             for s in &shapes {
-                let mut c = s.clone();
-                c.id = self.engine.new_shape_id();
-                c.transform_by(Affine::translate((dx * k as f64, dy * k as f64)));
+                let id = self.engine.new_shape_id();
+                let mut c = crate::app::reid_pub(s.clone(), id, &mut self.engine);
+                c.transform_by(Affine::translate(d));
                 new_sel.push(c.id);
-                cmds.push(Command::AddShape { layer, shape: c });
+                round.push(c);
             }
-        }
-        let done = match self.engine.run_batch("Step and Repeat", &cmds) {
-            Ok(_) => true,
-            Err(e) => {
-                self.status = e.to_string();
-                false
-            }
-        };
-        self.selection = new_sel;
-        // Edit > Repeat adds one more copy a step further on.
-        if let (true, Some(before)) = (done, before) {
-            self.note_repeatable_from(
-                crate::app::Repeatable::Copy {
-                    transform: Affine::translate((dx, dy)),
-                    before,
-                },
-                originals,
+            crate::textflow::relink_copies(&shapes, &mut round);
+            cmds.extend(
+                round
+                    .into_iter()
+                    .map(|shape| Command::AddShape { layer, shape }),
             );
         }
+        if let Err(e) = self.engine.run_batch("Step and Repeat", &cmds) {
+            self.status = e.to_string();
+        }
+        self.selection = new_sel;
     }
+}
+
+/// The CMYK inks of `tmp`'s page as [`render_alone_png`] draws it at
+/// `dpi` (`w` x `h` pixels): each process plate drawn as the coverage of
+/// its ink, so a colour given in CMYK keeps its values, as one grey PNG
+/// of the cyan, magenta, yellow and black planes one under the other
+/// (255 full ink, [`tracedraw_core::picture_inks::PictureInks`]), the
+/// coverage of the edges in them as on white paper.
+fn ink_planes(
+    tmp: &tracedraw_core::Document,
+    dpi: f64,
+    anti_alias: bool,
+    w: u32,
+    h: u32,
+) -> Option<image::GrayImage> {
+    let page = tmp.pages.first()?;
+    let mut planes = image::GrayImage::new(w, h.checked_mul(4)?);
+    for k in 0..4u32 {
+        let mut doc = tmp.clone();
+        *doc.pages.first_mut()? =
+            crate::export::plate_page(page, crate::export::Plate::Process(k as usize));
+        let (png, pw, ph) = render_alone_png(&doc, dpi, false, anti_alias)?;
+        if (pw, ph) != (w, h) {
+            return None;
+        }
+        let img = crate::bitmap_fx::decode(&png)?;
+        for (x, y, p) in img.enumerate_pixels() {
+            planes.put_pixel(x, y + k * h, image::Luma([255 - p[0]]));
+        }
+    }
+    Some(planes)
+}
+
+/// The most pixels Convert to Bitmap makes: a larger picture takes a
+/// lower resolution. A CMYK one is worked out from four more renders, one
+/// per ink, and takes fewer; a large sign at the resolution asked for ran
+/// out of memory and closed the program (#4308).
+const CONVERT_MAX_PIXELS: f64 = 120_000_000.0;
+const CONVERT_MAX_PIXELS_CMYK: f64 = 40_000_000.0;
+
+/// The resolution Convert to Bitmap renders `area` (mm) at for `dpi`
+/// asked in `mode`: `dpi`, or lower when the picture would pass the
+/// pixels the mode allows ([`CONVERT_MAX_PIXELS`]).
+fn convert_dpi(area: Rect, dpi: f64, mode: crate::bitmap_modes::ConvertMode) -> f64 {
+    let budget = if mode == crate::bitmap_modes::ConvertMode::Cmyk {
+        CONVERT_MAX_PIXELS_CMYK
+    } else {
+        CONVERT_MAX_PIXELS
+    };
+    let px = |mm: f64, d: f64| (mm * d / 25.4).ceil().max(1.0);
+    let pixels = px(area.width(), dpi) * px(area.height(), dpi);
+    if !pixels.is_finite() || pixels <= budget {
+        return dpi;
+    }
+    // A little under, so the rounding up of each side stays in.
+    let mut d = dpi * (budget / pixels).sqrt() * 0.999;
+    while d > 1e-3 && px(area.width(), d) * px(area.height(), d) > budget {
+        d *= 0.99;
+    }
+    d
+}
+
+/// Most different inks a CMYK bitmap's pixels are worked out from one by
+/// one; past it the pixels go through the profiles and back as a whole.
+const CMYK_PIXEL_INKS: usize = 1 << 16;
+
+/// The pixels and the ink planes (PNGs) of a CMYK bitmap rendered as
+/// `img`, with `planes` from [`ink_planes`]: the inks of each pixel taken
+/// to its full opacity (the planes hold them as on white paper, an edge
+/// pixel half covered at half its ink), and the pixel the colour of its
+/// inks, so a CMYK colour shows as it does as a vector. A picture with
+/// more different inks than [`CMYK_PIXEL_INKS`] shows its pixels through
+/// the profiles and back (`bitmap_fx::through_cmyk`).
+fn cmyk_picture(
+    img: &image::RgbaImage,
+    mut planes: image::GrayImage,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (w, h) = img.dimensions();
+    if planes.dimensions() != (w, h.checked_mul(4)?) {
+        return None;
+    }
+    let mut colors: std::collections::HashMap<[u8; 4], [u8; 3]> = std::collections::HashMap::new();
+    let mut out = img.clone();
+    let mut many = false;
+    for y in 0..h {
+        for x in 0..w {
+            let a = u32::from(img.get_pixel(x, y)[3]);
+            let mut ink = [0u8; 4];
+            for (k, v) in ink.iter_mut().enumerate() {
+                let at = (x, y + k as u32 * h);
+                let on_paper = u32::from(planes.get_pixel(at.0, at.1)[0]);
+                *v = if a == 0 {
+                    0
+                } else {
+                    ((on_paper * 255 + a / 2) / a).min(255) as u8
+                };
+                planes.put_pixel(at.0, at.1, image::Luma([*v]));
+            }
+            if many || a == 0 {
+                continue;
+            }
+            let rgb = match colors.get(&ink) {
+                Some(c) => *c,
+                None if colors.len() >= CMYK_PIXEL_INKS => {
+                    many = true;
+                    continue;
+                }
+                None => {
+                    let f = |v: u8| f32::from(v) / 255.0;
+                    let c = Color::Cmyk {
+                        c: f(ink[0]),
+                        m: f(ink[1]),
+                        y: f(ink[2]),
+                        k: f(ink[3]),
+                    }
+                    .to_rgb8();
+                    colors.insert(ink, c);
+                    c
+                }
+            };
+            let p = out.get_pixel_mut(x, y);
+            p[0] = rgb[0];
+            p[1] = rgb[1];
+            p[2] = rgb[2];
+        }
+    }
+    if many {
+        out = crate::bitmap_fx::through_cmyk(img);
+    }
+    let png = crate::bitmap_fx::encode(&out)?;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    planes.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+    Some((png, buf.into_inner()))
+}
+
+/// The first page of `tmp` ([`App::selection_alone`]) drawn into a PNG
+/// at `dpi`: its bytes and pixel size.
+pub fn render_alone_png(
+    tmp: &tracedraw_core::Document,
+    dpi: f64,
+    transparent: bool,
+    anti_alias: bool,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let page = tmp.pages.first()?;
+    let size = page.size;
+    let (w, h, view) =
+        tracedraw_render::ViewTransform::whole_page(size.width, size.height, dpi / 25.4);
+    let mut pm = tracedraw_render::render_page(
+        tmp,
+        page.id,
+        &tracedraw_render::RenderOptions {
+            width: w,
+            height: h,
+            view,
+            preview: None,
+            wireframe: false,
+            anti_alias,
+            draft: false,
+            focus: None,
+            ..tracedraw_render::RenderOptions::default()
+        },
+    )?;
+    if !transparent {
+        let mut white = tiny_skia_white(w, h);
+        white.draw_pixmap(
+            0,
+            0,
+            pm.as_ref(),
+            &Default::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        pm = white;
+    }
+    let png = pm.encode_png().ok()?;
+    Some((png, w, h))
 }
 
 fn tiny_skia_white(w: u32, h: u32) -> tiny_skia::Pixmap {
@@ -4256,116 +6034,6 @@ fn tiny_skia_white(w: u32, h: u32) -> tiny_skia::Pixmap {
         .unwrap_or_else(|| tiny_skia::Pixmap::new(1, 1).expect("1x1 pixmap"));
     pm.fill(tiny_skia::Color::WHITE);
     pm
-}
-
-/// The path text is fitted to, in page space: its first subpath, and for a
-/// closed one turned to run clockwise (so the letters stand on its
-/// outside) and started at the point nearest to `at` (where the path was
-/// clicked), or at its highest point without one. Returns the path and
-/// whether it is closed.
-pub fn path_for_text_at(path: &BezPath, at: Option<Point>) -> (BezPath, bool) {
-    use kurbo::{ParamCurve, ParamCurveExtrema, ParamCurveNearest, PathSeg};
-    let mut first = BezPath::new();
-    let mut closed = false;
-    for el in path.elements() {
-        match el {
-            tracedraw_core::geometry::PathEl::MoveTo(_) if !first.elements().is_empty() => break,
-            tracedraw_core::geometry::PathEl::ClosePath => {
-                closed = true;
-                break;
-            }
-            e => first.push(*e),
-        }
-    }
-    let mut segs: Vec<PathSeg> = first.segments().collect();
-    if let (Some(a), Some(b)) = (segs.first(), segs.last()) {
-        if (a.start() - b.end()).hypot() < 1e-6 && segs.len() > 1 {
-            closed = true;
-        }
-    }
-    if !closed || segs.is_empty() {
-        return (first, false);
-    }
-    if let (Some(a), Some(b)) = (segs.first(), segs.last()) {
-        if (a.start() - b.end()).hypot() >= 1e-6 {
-            segs.push(PathSeg::Line(tracedraw_core::geometry::Line::new(
-                b.end(),
-                a.start(),
-            )));
-        }
-    }
-    // Shoelace over the flattened outline: positive runs anticlockwise
-    // (y up), whose left side, where letters stand, is the inside.
-    let mut area = 0.0;
-    let mut prev: Option<Point> = None;
-    let mut start: Option<Point> = None;
-    tracedraw_core::geometry::flatten(&first, 0.1, &mut |el| match el {
-        tracedraw_core::geometry::PathEl::MoveTo(p) => {
-            start = Some(p);
-            prev = Some(p);
-        }
-        tracedraw_core::geometry::PathEl::LineTo(p) => {
-            if let Some(q) = prev {
-                area += q.x * p.y - p.x * q.y;
-            }
-            prev = Some(p);
-        }
-        _ => {}
-    });
-    if let (Some(q), Some(p)) = (prev, start) {
-        area += q.x * p.y - p.x * q.y;
-    }
-    if area > 0.0 {
-        segs = segs.iter().rev().map(|s| s.reverse()).collect();
-    }
-    // The start: the point nearest to `at`, or the highest point (the
-    // segment and parameter where y is largest).
-    let mut best = (0usize, 0.0f64, f64::NEG_INFINITY);
-    match at.filter(|p| p.x.is_finite() && p.y.is_finite()) {
-        Some(p) => {
-            for (i, seg) in segs.iter().enumerate() {
-                let n = seg.nearest(p, 1e-6);
-                if -n.distance_sq > best.2 {
-                    best = (i, n.t, -n.distance_sq);
-                }
-            }
-        }
-        None => {
-            for (i, seg) in segs.iter().enumerate() {
-                let mut ts = vec![0.0, 1.0];
-                ts.extend(seg.extrema());
-                for t in ts {
-                    let y = seg.eval(t).y;
-                    if y > best.2 + 1e-9 {
-                        best = (i, t, y);
-                    }
-                }
-            }
-        }
-    }
-    let (k, t, _) = best;
-    let mut order: Vec<PathSeg> = Vec::new();
-    if t < 1.0 - 1e-9 {
-        order.push(segs[k].subsegment(t..1.0));
-    }
-    order.extend(segs[k + 1..].iter().copied());
-    order.extend(segs[..k].iter().copied());
-    if t > 1e-9 {
-        order.push(segs[k].subsegment(0.0..t));
-    }
-    let mut out = BezPath::new();
-    if let Some(s0) = order.first() {
-        out.move_to(s0.start());
-    }
-    for seg in order {
-        match seg {
-            PathSeg::Line(l) => out.line_to(l.p1),
-            PathSeg::Quad(q) => out.quad_to(q.p1, q.p2),
-            PathSeg::Cubic(c) => out.curve_to(c.p1, c.p2, c.p3),
-        }
-    }
-    out.close_path();
-    (out, true)
 }
 
 /// Where text fitted to `path` (its local space) is placed: on a closed
@@ -4393,48 +6061,108 @@ pub fn placement_on(
     (tracedraw_core::TextAlign::Center, total / 2.0)
 }
 
-pub fn apply_case(text: &str, mode: CaseMode) -> String {
-    match mode {
-        CaseMode::Lower => text.to_lowercase(),
-        CaseMode::Upper => text.to_uppercase(),
-        CaseMode::Toggle => text
-            .chars()
-            .map(|c| {
-                if c.is_uppercase() {
-                    c.to_lowercase().collect::<String>()
-                } else {
-                    c.to_uppercase().collect::<String>()
-                }
-            })
-            .collect(),
-        CaseMode::Title => text
-            .split(' ')
-            .map(|w| {
-                let mut cs = w.chars();
-                match cs.next() {
-                    Some(f) => f.to_uppercase().collect::<String>() + &cs.as_str().to_lowercase(),
-                    None => String::new(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        CaseMode::Sentence => {
-            let mut out = String::new();
-            let mut start = true;
-            for c in text.chars() {
-                if start && c.is_alphabetic() {
-                    out.extend(c.to_uppercase());
-                    start = false;
-                } else {
-                    out.extend(c.to_lowercase());
-                }
-                if matches!(c, '.' | '!' | '?' | '\n') {
-                    start = true;
-                }
-            }
-            out
+/// [`apply_case_runs`] for one text.
+#[cfg(test)]
+fn apply_case(text: &str, mode: CaseMode) -> String {
+    apply_case_runs(&[text], mode).pop().unwrap_or_default()
+}
+
+/// Change Case on characters `from..to` of a text's spans, each span
+/// keeping its look; a sentence or a word goes on from one span into
+/// the next (#3270, #3762).
+pub fn change_case_in_range(
+    spans: &mut [tracedraw_core::TextSpan],
+    from: usize,
+    to: usize,
+    mode: CaseMode,
+) {
+    // The part of each span inside the range, as byte ranges.
+    let mut parts = Vec::new();
+    let mut at = 0usize;
+    for (i, s) in spans.iter().enumerate() {
+        let n = s.text.chars().count();
+        let (a, b) = (from.max(at), to.min(at + n));
+        if a < b {
+            let byte = |c: usize| {
+                s.text
+                    .char_indices()
+                    .nth(c - at)
+                    .map(|(k, _)| k)
+                    .unwrap_or(s.text.len())
+            };
+            parts.push((i, byte(a), byte(b)));
+        }
+        at += n;
+    }
+    let runs: Vec<&str> = parts
+        .iter()
+        .map(|&(i, a, b)| spans[i].text.get(a..b).unwrap_or(""))
+        .collect();
+    let changed = apply_case_runs(&runs, mode);
+    for (&(i, a, b), new) in parts.iter().zip(changed).rev() {
+        if let Some(s) = spans.get_mut(i) {
+            s.text.replace_range(a..b, &new);
         }
     }
+}
+
+/// [`apply_case`] for the runs of one text, each in its own look, as one
+/// text: a sentence or a word goes on from one run into the next. Each run
+/// was changed as a text of its own, so a bold word in the middle of a
+/// sentence took a capital in Sentence case ("The big Dog runs."), and in
+/// Title Case a word in two looks took a capital in the middle. A word
+/// starts after any white space (a line break or a tab too, not only a
+/// space).
+pub fn apply_case_runs(runs: &[&str], mode: CaseMode) -> Vec<String> {
+    // Sentence: the next letter starts a sentence. Title: the next
+    // character starts a word.
+    let mut start = true;
+    runs.iter()
+        .map(|text| match mode {
+            CaseMode::Lower => text.to_lowercase(),
+            CaseMode::Upper => text.to_uppercase(),
+            CaseMode::Toggle => text
+                .chars()
+                .map(|c| {
+                    if c.is_uppercase() {
+                        c.to_lowercase().collect::<String>()
+                    } else {
+                        c.to_uppercase().collect::<String>()
+                    }
+                })
+                .collect(),
+            CaseMode::Title => {
+                let mut out = String::new();
+                for c in text.chars() {
+                    if c.is_whitespace() {
+                        out.push(c);
+                        start = true;
+                    } else if start {
+                        out.extend(c.to_uppercase());
+                        start = false;
+                    } else {
+                        out.extend(c.to_lowercase());
+                    }
+                }
+                out
+            }
+            CaseMode::Sentence => {
+                let mut out = String::new();
+                for c in text.chars() {
+                    if start && c.is_alphabetic() {
+                        out.extend(c.to_uppercase());
+                        start = false;
+                    } else {
+                        out.extend(c.to_lowercase());
+                    }
+                    if matches!(c, '.' | '!' | '?' | '\n') {
+                        start = true;
+                    }
+                }
+                out
+            }
+        })
+        .collect()
 }
 
 impl App {
@@ -4493,20 +6221,30 @@ impl App {
             return;
         };
         let path = path_shape.page_path();
-        for s in self.selected_shapes() {
-            if s.id == curve {
+        // The blends of the selection, also one picked by its end object;
+        // a new path starts from its two ends again (#2946).
+        let mut cmds = Vec::new();
+        for (id, _) in self.selected_blends() {
+            if id == curve {
                 continue;
             }
+            let Some(s) = self.doc().find_shape(id) else {
+                continue;
+            };
             let mut effects = s.effects.clone();
             for e in effects.iter_mut() {
-                if let Effect::Blend { path: p, .. } = e {
+                if let Effect::Blend {
+                    path: p, options, ..
+                } = e
+                {
                     *p = Some(path.clone());
+                    options.path_range = None;
                 }
             }
-            self.run(Command::SetEffects {
-                shape: s.id,
-                effects,
-            });
+            cmds.push(Command::SetEffects { shape: id, effects });
+        }
+        if let Err(e) = self.engine.run_batch("Blend Path", &cmds) {
+            self.status = e.to_string();
         }
     }
 
@@ -4556,14 +6294,120 @@ impl App {
         self.selection = vec![id];
     }
 
+    /// Symbols docker > By similarity: every group copying the selected
+    /// group, at any depth of layers, groups and clip frames, becomes an
+    /// instance of one symbol where the group stood; the group's labels
+    /// stay text beside the instance (#2343). One undo step.
+    pub fn symbolize_similar(&mut self) {
+        let shapes = self.selected_shapes();
+        // The sample: a selected group, else a selected instance's
+        // definition, else the selected non-text objects themselves.
+        let graphics: Vec<Shape> = if let Some(g) = shapes
+            .iter()
+            .find(|s| matches!(s.kind, ShapeKind::Group { .. }))
+        {
+            tracedraw_core::symbols::split_group(g)
+                .map(|(gr, _)| gr.into_iter().cloned().collect())
+                .unwrap_or_default()
+        } else if let Some(index) = shapes.iter().find_map(|s| match s.kind {
+            ShapeKind::SymbolInstance { index } => Some(index),
+            _ => None,
+        }) {
+            self.doc()
+                .symbols
+                .get(index)
+                .map(|sym| {
+                    tracedraw_core::symbols::definition_objects(&sym.shape)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            shapes
+                .iter()
+                .filter(|s| !matches!(s.kind, ShapeKind::Text { .. }))
+                .cloned()
+                .collect()
+        };
+        if graphics.is_empty() {
+            self.status = crate::i18n::tr("status.symbolize_needs_group");
+            self.symbolize_report = Some(crate::i18n::tr("status.symbolize_needs_group"));
+            return;
+        }
+        let refs: Vec<&Shape> = graphics.iter().collect();
+        let plan = match tracedraw_core::symbols::plan_graphics(self.doc(), &refs, None) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        if plan.matches.is_empty() {
+            self.status = crate::i18n::tr("status.symbolize_none");
+            self.symbolize_report = Some(crate::i18n::tr("status.symbolize_none"));
+            return;
+        }
+        let cmds = tracedraw_core::symbols::commands(&plan, || self.engine.new_shape_id());
+        if let Err(e) = self.engine.run_batch("Symbolize Similar", &cmds) {
+            self.status = e.to_string();
+            return;
+        }
+        self.symbolize_report = Some(crate::i18n::trf(
+            "status.symbolized",
+            &[
+                ("n", &plan.matches.len().to_string()),
+                ("name", &plan.name),
+            ],
+        ));
+        self.selection.clear();
+    }
+
+    /// Symbols docker: rename symbol `index` (double-click its name).
+    pub fn rename_symbol(&mut self, index: usize, name: String) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.run(Command::SetSymbolName { index, name });
+    }
+
+    /// Symbols docker > Replace: merge symbol `from` into `to`; every
+    /// instance follows and the source definition goes. One undo step.
+    pub fn merge_symbols(&mut self, from: usize, to: usize) {
+        if self.clip_frame_edit.is_some() {
+            self.status = crate::i18n::tr("status.symbol_merge_finish_edit");
+            return;
+        }
+        let (Some(a), Some(b)) = (
+            self.doc().symbols.get(from).map(|s| s.name.clone()),
+            self.doc().symbols.get(to).map(|s| s.name.clone()),
+        ) else {
+            return;
+        };
+        let n = crate::ui::dockers2::symbol_uses(self.doc(), from);
+        self.run(Command::MergeSymbols { from, to });
+        self.symbolize_report = Some(crate::i18n::trf(
+            "status.symbol_merged",
+            &[("n", &n.to_string()), ("from", &a), ("to", &b)],
+        ));
+    }
+
     pub fn insert_symbol_instance(&mut self, index: usize) {
         let Some(layer) = self.active_layer() else {
             return;
         };
         let c = self.page_rect().center();
+        let dc = self
+            .doc()
+            .symbols
+            .get(index)
+            .map(|s| s.shape.visual_bounds_with(&self.doc().symbols).center())
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .unwrap_or(Point::ZERO);
         let id = self.engine.new_shape_id();
         let mut inst = Shape::new(id, ShapeKind::SymbolInstance { index });
-        inst.transform = Affine::translate(c.to_vec2());
+        inst.transform = Affine::translate(c - dc);
         inst.fill = Fill::None;
         inst.stroke = None;
         self.run(Command::AddShape { layer, shape: inst });
@@ -4585,8 +6429,10 @@ impl App {
                     continue;
                 };
                 let layer = layer.id;
-                let mut copy = def.shape.clone();
-                copy.id = self.engine.new_shape_id();
+                // New ids for the objects inside a group definition
+                // too: each instance reverted brought the same ones (#3066).
+                let id = self.engine.new_shape_id();
+                let mut copy = crate::app::reid_pub(def.shape.clone(), id, &mut self.engine);
                 copy.absorb(s.transform);
                 new_sel.push(copy.id);
                 cmds.push(Command::DeleteShapes { shapes: vec![s.id] });
@@ -4602,11 +6448,51 @@ impl App {
     /// The symbol whose objects are being edited (Edit Symbol), when the
     /// edit going on is one.
     pub fn symbol_edit_index(&self) -> Option<usize> {
+        if let Some(se) = &self.symbol_edit {
+            return (se.index < self.doc().symbols.len()).then_some(se.index);
+        }
         let (frame, _) = self.clip_frame_edit.as_ref()?;
         match self.doc().find_shape(*frame)?.kind {
             ShapeKind::SymbolInstance { index } => Some(index),
             _ => None,
         }
+    }
+
+    /// Where the origin of the symbol being edited sits on the clean
+    /// sheet, so the canvas can mark it lightly.
+    pub fn symbol_edit_origin(&self) -> Option<Point> {
+        self.symbol_edit
+            .as_ref()
+            .map(|se| se.placement * Point::ZERO)
+    }
+
+    fn fit_symbol_edit_view(&mut self) {
+        if self.canvas_rect.min.x.is_finite()
+            && self.canvas_rect.min.y.is_finite()
+            && self.canvas_rect.width() > 1.0
+            && self.canvas_rect.height() > 1.0
+        {
+            if let Some(b) = self.selection_bounds() {
+                let pad_x = (b.width() * 0.25).max(2.0);
+                let pad_y = (b.height() * 0.25).max(2.0);
+                self.view.fit(b.inflate(pad_x, pad_y), self.canvas_rect);
+            }
+        }
+    }
+
+    fn restore_symbol_edit_view(&mut self, se: &SymbolEdit) {
+        self.view.zoom = se.return_zoom;
+        self.view.origin = se.return_origin;
+        let sel: Vec<ShapeId> = match se.instance {
+            Some(id) if self.doc().find_shape(id).is_some() => vec![id],
+            _ => se
+                .return_selection
+                .iter()
+                .copied()
+                .filter(|id| self.doc().find_shape(*id).is_some())
+                .collect(),
+        };
+        self.select(sel);
     }
 
     /// The one symbol instance selected, for Edit Symbol.
@@ -4617,45 +6503,77 @@ impl App {
         }
     }
 
-    /// Edit Symbol from the Symbols docker: the first instance of symbol
-    /// `index` on the page is edited, a new one placed at the page centre
-    /// when the page has none.
+    /// Edit Symbol from the Symbols docker: open symbol `index`'s
+    /// definition upright at 1:1 on a clean sheet without placing a new
+    /// instance on the page. Finish writes the edited objects back into
+    /// the definition so every instance follows; Cancel discards them.
     pub fn edit_symbol(&mut self, index: usize) {
-        if index >= self.doc().symbols.len() {
+        if self.clip_frame_edit.is_some() {
             return;
         }
-        fn find(shapes: &[Shape], index: usize) -> Option<ShapeId> {
-            shapes.iter().find_map(|s| match &s.kind {
-                ShapeKind::SymbolInstance { index: i } if *i == index => Some(s.id),
-                ShapeKind::Group { children } => find(children, index),
-                ShapeKind::ClipFrame { contents, .. } => find(contents, index),
-                _ => None,
-            })
-        }
-        let on_page = self
+        self.finish_text();
+        let Some(def) = self.doc().symbols.get(index).map(|s| s.shape.clone()) else {
+            return;
+        };
+        let layer = self.active_layer().or_else(|| {
+            self.doc()
+                .page(self.page)
+                .ok()
+                .and_then(|p| p.layers.iter().rev().find(|l| !l.locked).map(|l| l.id))
+        });
+        let Some(layer) = layer else {
+            return;
+        };
+        let dc = def.visual_bounds_with(&self.doc().symbols).center();
+        let c = self.page_rect().center();
+        let shift = if dc.x.is_finite() && dc.y.is_finite() {
+            c - dc
+        } else {
+            tracedraw_core::geometry::Vec2::ZERO
+        };
+        let placement = Affine::translate(shift);
+        let outside: std::collections::HashSet<ShapeId> = self
             .page_layers()
             .iter()
-            .find_map(|l| find(&l.shapes, index));
-        let instance = match on_page {
-            Some(id) => id,
-            None => {
-                self.insert_symbol_instance(index);
-                match self.selected_symbol_instance() {
-                    Some(id) => id,
-                    None => return,
-                }
-            }
+            .flat_map(|l| &l.shapes)
+            .map(|s| s.id)
+            .collect();
+        let return_zoom = self.view.zoom;
+        let return_origin = self.view.origin;
+        let return_selection = self.selection.clone();
+        let engine = &mut self.engine;
+        let mut copy = def.with_fresh_ids(&mut || engine.new_shape_id());
+        copy.transform_by(placement);
+        let first = copy.id;
+        let before = self.engine.last_step_id();
+        if let Err(e) = self
+            .engine
+            .run_batch("Edit Symbol", &[Command::AddShape { layer, shape: copy }])
+        {
+            self.status = e.to_string();
+            return;
+        }
+        let se = SymbolEdit {
+            index,
+            instance: None,
+            placement,
+            return_zoom,
+            return_origin,
+            return_selection,
         };
-        self.edit_symbol_instance(instance);
+        self.mark_symbol_edit_step(before, ShapeId(0), &outside, true, se.clone());
+        self.clip_frame_edit = Some((ShapeId(0), outside));
+        self.symbol_edit = Some(se);
+        self.select(vec![first]);
+        self.fit_symbol_edit_view();
+        self.status = tr("status.editing_symbol");
     }
 
     /// Edit Symbol (#1980): the objects of the symbol shown by `instance`
-    /// come onto the page over it, as the instance places them, to be
-    /// edited like any object while the rest of the page fades. Finish
-    /// (the bar, the menu, Esc with nothing selected, a Ctrl+click off
-    /// them) makes them the symbol's objects again, so every instance
-    /// shows the change. The edit uses the clip frame contents edit
-    /// with the instance as its frame, so undo inside it keeps to it.
+    /// open on a clean sheet where the instance places them, while the
+    /// rest of the drawing is hidden. Finish (the bar, the menu, Esc with
+    /// nothing selected, a Ctrl+click off them) makes them the symbol's
+    /// objects again, so every instance shows the change.
     pub fn edit_symbol_instance(&mut self, instance: ShapeId) {
         if self.clip_frame_edit.is_some() {
             return;
@@ -4676,10 +6594,15 @@ impl App {
             return;
         };
         let layer = layer.id;
-        // An instance squeezed flat cannot give its objects back.
+        // An instance squeezed flat cannot give its objects back through
+        // its matrix: edit the definition upright instead.
         if !invertible(inst.transform) {
+            self.edit_symbol(index);
             return;
         }
+        let placement = inst.transform;
+        let return_zoom = self.view.zoom;
+        let return_origin = self.view.origin;
         let outside: std::collections::HashSet<ShapeId> = self
             .page_layers()
             .iter()
@@ -4689,7 +6612,7 @@ impl App {
             .collect();
         let engine = &mut self.engine;
         let mut copy = def.with_fresh_ids(&mut || engine.new_shape_id());
-        copy.transform_by(inst.transform);
+        copy.transform_by(placement);
         let first = copy.id;
         let before = self.engine.last_step_id();
         if let Err(e) = self
@@ -4699,34 +6622,53 @@ impl App {
             self.status = e.to_string();
             return;
         }
-        self.mark_clip_edit_step(before, instance, &outside, true);
+        let se = SymbolEdit {
+            index,
+            instance: Some(instance),
+            placement,
+            return_zoom,
+            return_origin,
+            return_selection: vec![instance],
+        };
+        self.mark_symbol_edit_step(before, instance, &outside, true, se.clone());
         self.clip_frame_edit = Some((instance, outside));
+        self.symbol_edit = Some(se);
         self.select(vec![first]);
+        self.fit_symbol_edit_view();
         self.status = tr("status.editing_symbol");
     }
 
     /// The end of Edit Symbol: `contents` (page objects, in their order)
-    /// become the objects of symbol `index`, placed back by the inverse
-    /// of `instance`'s transform, and leave the page; one undo step. A
-    /// symbol left with no objects keeps the ones it had. Contents that
+    /// become the objects of symbol `se.index`, placed back by the
+    /// inverse of the edit placement, and leave the page; one undo step.
+    /// A symbol left with no objects keeps the ones it had. Contents that
     /// hold an instance of the symbol itself keep the edit going, with
     /// a message.
     fn finish_symbol_edit(
         &mut self,
-        instance: ShapeId,
-        index: usize,
+        frame: ShapeId,
+        se: SymbolEdit,
         contents: Vec<ShapeId>,
         outside: std::collections::HashSet<ShapeId>,
     ) {
-        let Some(t) = self.doc().shape_on_page(instance).map(|s| s.transform) else {
-            return;
+        let t = match se.instance {
+            Some(inst) => match self.doc().shape_on_page(inst).map(|s| s.transform) {
+                Some(t) => t,
+                None => {
+                    self.restore_symbol_edit_view(&se);
+                    self.status = String::new();
+                    return;
+                }
+            },
+            None => se.placement,
         };
         let mut parts: Vec<Shape> = contents
             .iter()
             .filter_map(|id| self.doc().find_shape(*id).cloned())
             .collect();
-        if parts.is_empty() || !invertible(t) {
-            self.select(vec![instance]);
+        if parts.is_empty() || !invertible(t) || se.index >= self.doc().symbols.len() {
+            self.restore_symbol_edit_view(&se);
+            self.status = String::new();
             return;
         }
         let mut def = if parts.len() == 1 {
@@ -4739,7 +6681,10 @@ impl App {
         def.transform_by(t.inverse());
         def.id = ShapeId(0);
         let cmds = [
-            Command::SetSymbolShape { index, shape: def },
+            Command::SetSymbolShape {
+                index: se.index,
+                shape: def,
+            },
             Command::DeleteShapes { shapes: contents },
         ];
         let before = self.engine.last_step_id();
@@ -4749,12 +6694,74 @@ impl App {
                 e => e.to_string(),
             };
             // Still editing: the objects are all there to be put right.
-            self.clip_frame_edit = Some((instance, outside));
+            self.clip_frame_edit = Some((frame, outside));
+            self.symbol_edit = Some(se);
             return;
         }
-        self.mark_clip_edit_step(before, instance, &outside, false);
-        self.select(vec![instance]);
+        self.mark_symbol_edit_step(before, frame, &outside, false, se.clone());
+        self.restore_symbol_edit_view(&se);
         self.status = String::new();
+    }
+}
+
+impl App {
+    /// Cancel beside Finish (#3437): the objects put on the clean sheet
+    /// to edit the symbol go away and the symbol keeps the objects it
+    /// had; one undo step, after which undo goes back into the edit.
+    pub fn cancel_symbol_edit(&mut self) {
+        if self.symbol_edit_index().is_none() {
+            return;
+        }
+        let contents = self.clip_edit_contents();
+        let Some((frame, outside)) = self.clip_frame_edit.take() else {
+            return;
+        };
+        let se = self.symbol_edit.take().unwrap_or(SymbolEdit {
+            index: 0,
+            instance: (frame != ShapeId(0)).then_some(frame),
+            placement: Affine::IDENTITY,
+            return_zoom: self.view.zoom,
+            return_origin: self.view.origin,
+            return_selection: if frame != ShapeId(0) {
+                vec![frame]
+            } else {
+                Vec::new()
+            },
+        });
+        let before = self.engine.last_step_id();
+        if !contents.is_empty() {
+            if let Err(e) = self.engine.run_batch(
+                "Cancel Editing Symbol",
+                &[Command::DeleteShapes { shapes: contents }],
+            ) {
+                self.status = e.to_string();
+                self.clip_frame_edit = Some((frame, outside));
+                self.symbol_edit = Some(se);
+                return;
+            }
+        }
+        self.mark_symbol_edit_step(before, frame, &outside, false, se.clone());
+        self.restore_symbol_edit_view(&se);
+        self.status = String::new();
+    }
+
+    /// The Symbols docker's Duplicate (#3437): a new symbol drawing the
+    /// same objects as symbol `index` (copies of them, with ids of their
+    /// own), named after it, with no instance placed; one undo step.
+    pub fn duplicate_symbol(&mut self, index: usize) {
+        let Some(sym) = self.doc().symbols.get(index).cloned() else {
+            return;
+        };
+        let engine = &mut self.engine;
+        let mut shape = sym.shape.with_fresh_ids(&mut || engine.new_shape_id());
+        shape.id = ShapeId(0);
+        let name = trf("docker.symbol_copy_name", &[("name", &sym.name)]);
+        let _ = self.engine.run_with_label(
+            &Command::AddSymbol {
+                symbol: tracedraw_core::Symbol { name, shape },
+            },
+            "Duplicate Symbol",
+        );
     }
 }
 
@@ -4779,6 +6786,12 @@ impl App {
     /// are neither installed nor carried by a drawing (Font Manager,
     /// missing-font substitution notice).
     pub fn check_missing_fonts(&mut self) {
+        // Fonts still being installed are not missing: the check runs
+        // again once they are in (`poll_font_installs`).
+        if !self.font_installs.is_empty() {
+            self.missing_fonts.clear();
+            return;
+        }
         let missing: Vec<String> = self
             .doc()
             .font_families_used()
@@ -4823,9 +6836,349 @@ pub use crate::fit_path::{
     FitRotation, FitSpacing, FitSpin,
 };
 
+/// The command that gives bitmap `s` the pixels `png` (same size), its
+/// place and live effects kept. `None` for another kind of object.
+fn bitmap_with_png(s: &Shape, png: Vec<u8>) -> Option<Command> {
+    let ShapeKind::Bitmap {
+        rect,
+        width_px,
+        height_px,
+        fx,
+        ..
+    } = &s.kind
+    else {
+        return None;
+    };
+    Some(Command::SetShapeKind {
+        shape: s.id,
+        kind: ShapeKind::Bitmap {
+            rect: *rect,
+            width_px: *width_px,
+            height_px: *height_px,
+            png: png.into(),
+            fx: fx.clone(),
+        },
+    })
+}
+
+/// The area the outlines of `s` (placed on the page by `parent`) cover,
+/// as the renderer draws them: out to their reach from the path (half
+/// the width, all of it outside or inside, the widest node of a
+/// variable width, scaled with the object when they scale with it),
+/// their mitred corners and their arrowheads; those of a group's objects
+/// and of a clip frame's frame too. `None` without an outline (#2369).
+fn outline_area(s: &Shape, parent: Affine) -> Option<Rect> {
+    if !s.visible {
+        return None;
+    }
+    let to_page = parent * s.transform;
+    match &s.kind {
+        ShapeKind::Group { children } => children
+            .iter()
+            .filter_map(|c| outline_area(c, to_page))
+            .reduce(|a, b| a.union(b)),
+        ShapeKind::ClipFrame { frame, .. } => outline_area(frame, to_page),
+        _ => {
+            let st = s.stroke.as_ref()?;
+            let reach = crate::interaction::outline_reach(s, to_page);
+            let mut placed = s.clone();
+            placed.transform = to_page;
+            let path = placed.page_path();
+            let finite = |r: &Rect| {
+                r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()
+            };
+            let mut area = placed.bounds().inflate(reach, reach);
+            if reach > 0.0 {
+                // The same reach on both sides of the path, with the
+                // outline's joins: a mitred corner reaches further.
+                let mut band = st.clone();
+                band.width = 2.0 * reach;
+                band.widths.clear();
+                band.dash.clear();
+                band.position = tracedraw_core::OutlinePosition::Center;
+                let b = tracedraw_core::shaping::stroke_area(&path, &band).bounding_box();
+                if finite(&b) && b.area() > 0.0 {
+                    area = area.union(b);
+                }
+            }
+            for head in tracedraw_core::style::arrowhead_paths(&path, st) {
+                let b = head.bounding_box();
+                if finite(&b) {
+                    area = area.union(b);
+                }
+            }
+            finite(&area).then_some(area)
+        }
+    }
+}
+
+/// How far past its visual bounds `s` or an object in it draws, mm: its
+/// widest outer shadow (offset and feathering), glow or Gaussian blur.
+fn effects_reach(s: &Shape) -> f64 {
+    use tracedraw_core::live::Effect;
+    let own = s
+        .effects
+        .iter()
+        .map(|e| match e {
+            Effect::OuterShadow { offset, blur, .. } => blur.abs() + offset.hypot(),
+            Effect::Glow { blur, .. } => blur.abs(),
+            Effect::GaussianBlur { radius, pins } => tracedraw_core::live::blur_reach(*radius, pins),
+            // Whole dots reach half a cell past the edge.
+            Effect::Halftone { size, .. } => size.abs(),
+            _ => 0.0,
+        })
+        .filter(|r| r.is_finite())
+        .fold(0.0f64, f64::max);
+    let inner = match &s.kind {
+        ShapeKind::Group { children } => children.iter().map(effects_reach).fold(0.0, f64::max),
+        _ => 0.0,
+    };
+    own.max(inner)
+}
+
+/// The area the drop shadows of `s` (inside `parent`) and of the objects
+/// in it cover, in page space: the shadow's box grown by its feathering.
+/// `None` when nothing in it casts a shadow.
+fn shadow_reach(s: &Shape, parent: Affine) -> Option<Rect> {
+    if !s.visible {
+        return None;
+    }
+    let to_page = parent * s.transform;
+    let own = s.shadow.filter(|sh| sh.opacity > 0.0).and_then(|sh| {
+        let mut placed = s.clone();
+        placed.transform = to_page;
+        let r = sh.bounds(placed.bounds());
+        (r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()).then_some(r)
+    });
+    let inner = match &s.kind {
+        ShapeKind::Group { children } => children
+            .iter()
+            .filter_map(|c| shadow_reach(c, to_page))
+            .reduce(|a, b| a.union(b)),
+        ShapeKind::ClipFrame { frame, .. } => shadow_reach(frame, to_page),
+        _ => None,
+    };
+    match (own, inner) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The object data key holding the scale an object reads 100% at
+/// (#2761): its transform's horizontal and vertical scale factors when
+/// the property bar's 100% button was pressed, as "sx sy".
+pub const SCALE_BASE_KEY: &str = "scale.base";
+
+/// How far an object's transformation stretches it each way, as factors
+/// (1 = the size it was drawn at); None when degenerate.
+fn transform_scale(s: &tracedraw_core::document::Shape) -> Option<(f64, f64)> {
+    let [a, b, c, d, _, _] = s.transform.as_coeffs();
+    let (sx, sy) = (a.hypot(b), c.hypot(d));
+    (sx.is_finite() && sy.is_finite() && sx > 1e-8 && sy > 1e-8).then_some((sx, sy))
+}
+
+/// The scale an object was made 100% at (#2761), from its data.
+fn scale_base(s: &tracedraw_core::document::Shape) -> Option<(f64, f64)> {
+    let (_, v) = s.data.iter().find(|(k, _)| k == SCALE_BASE_KEY)?;
+    let mut it = v.split_whitespace().map(|n| n.parse::<f64>().ok());
+    let (bx, by) = (it.next()??, it.next()??);
+    (bx.is_finite() && by.is_finite() && bx > 1e-8 && by > 1e-8).then_some((bx, by))
+}
+
+/// A group made by Merge Shapes: a group whose live Grow Outline merges
+/// its objects into one outline.
+pub fn is_merge_group(s: &Shape) -> bool {
+    matches!(s.kind, ShapeKind::Group { .. })
+        && s.effects
+            .iter()
+            .any(|e| matches!(e, Effect::OffsetPath { merge: true, .. }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::Tool;
+
+    /// #3622, #3621: uniform transparency on and off, and the document
+    /// palette's eyedropper, run as menu commands (so a shortcut can run
+    /// them), each one undo step.
+    #[test]
+    fn transparency_and_palette_sampling_run_as_commands() {
+        let ctx = crate::theme::ui_context();
+        // A command run inside a frame, as a shortcut runs it.
+        let run = |app: &mut App, key: &str| {
+            let mut ran = false;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ran = crate::ui::menus::run_command(app, ui.ctx(), key);
+            });
+            out.textures_delta.clear();
+            ran
+        };
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![id]);
+        let opacity = |app: &App| app.doc().find_shape(id).map(|s| s.opacity);
+        assert!(run(&mut app, "menu.object.transparency_apply"));
+        assert_eq!(opacity(&app), Some(0.5), "50% at first");
+        assert!(run(&mut app, "menu.object.transparency_remove"));
+        assert_eq!(opacity(&app), Some(1.0));
+        app.undo();
+        assert_eq!(opacity(&app), Some(0.5));
+        // The amount last used in the docker.
+        app.transparency_default.amount = 30.0;
+        app.apply_uniform_transparency();
+        assert!((opacity(&app).unwrap() - 0.7).abs() < 1e-9);
+        // The palette's eyedropper starts and stops as its button does.
+        assert!(!app.pending_palette_sample);
+        assert!(run(&mut app, "menu.window.palette_sample"));
+        assert!(app.pending_palette_sample);
+        run(&mut app, "menu.window.palette_sample");
+        assert!(!app.pending_palette_sample);
+    }
+
+    /// Object > Flatten Transparency: a see-through blue square over a
+    /// red one becomes an opaque purple bitmap in its place; the red one
+    /// stays; one undo step.
+    #[test]
+    fn flatten_transparency_bakes_what_lies_beneath() {
+        let mut app = App::headless();
+        let square = |app: &mut App, c: tracedraw_core::Color| {
+            let id = app
+                .new_shape(ShapeKind::Rect {
+                    rect: kurbo::Rect::new(0.0, 0.0, 10.0, 10.0),
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("rect");
+            app.run(Command::SetFill {
+                shapes: vec![id],
+                fill: Fill::Solid(c),
+            });
+            app.run(Command::SetStroke {
+                shapes: vec![id],
+                stroke: None,
+            });
+            id
+        };
+        let red = square(&mut app, tracedraw_core::Color::rgb8(255, 0, 0));
+        let blue = square(&mut app, tracedraw_core::Color::rgb8(0, 0, 255));
+        app.select(vec![blue]);
+        app.transparency_default.amount = 50.0;
+        app.apply_uniform_transparency();
+        app.flatten_transparency();
+        let [bid] = app.selection[..] else {
+            panic!("{:?}", app.selection);
+        };
+        let b = app.doc().find_shape(bid).expect("bitmap").clone();
+        assert!(app.doc().find_shape(blue).is_none());
+        assert!(app.doc().find_shape(red).is_some());
+        assert_eq!(b.opacity, 1.0);
+        let ShapeKind::Bitmap { png, .. } = &b.kind else {
+            panic!("{:?}", b.kind);
+        };
+        let img = crate::bitmap_fx::decode(png).expect("png");
+        let (w, h) = img.dimensions();
+        let c = img.get_pixel(w / 2, h / 2).0;
+        assert!(
+            c[0] > 100 && c[0] < 160 && c[1] < 20 && c[2] > 100 && c[2] < 160,
+            "{c:?}"
+        );
+        assert_eq!(c[3], 255);
+        app.undo();
+        assert!(app.doc().find_shape(blue).is_some());
+    }
+
+    /// #3543: the text property bar's vertical alignment sets it in the
+    /// frame of every selected paragraph text in one undo step; artistic
+    /// text has none to show.
+    #[test]
+    fn the_text_bar_sets_the_vertical_alignment_of_paragraph_text() {
+        use tracedraw_core::VerticalAlign;
+        let mut app = App::headless();
+        let text = |app: &mut App, frame: Option<tracedraw_core::Size>| {
+            app.new_shape(ShapeKind::Text {
+                spans: vec![tracedraw_core::TextSpan::new("lorem ipsum", "DejaVu Sans", 10.0)],
+                origin: kurbo::Point::new(20.0, 150.0),
+                frame,
+                align: tracedraw_core::TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text")
+        };
+        let artistic = text(&mut app, None);
+        app.select(vec![artistic]);
+        assert_eq!(app.frame_text_vertical_align(), None);
+        let a = text(&mut app, Some(tracedraw_core::Size::new(100.0, 60.0)));
+        let b = text(&mut app, Some(tracedraw_core::Size::new(80.0, 40.0)));
+        app.select(vec![artistic, a, b]);
+        assert_eq!(app.frame_text_vertical_align(), Some(VerticalAlign::Top));
+        let steps = app.engine.history_labels().0.len();
+        app.set_frame_text_vertical_align(VerticalAlign::Bottom);
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        let valign = |app: &App, id| match &app.doc().find_shape(id).expect("text").kind {
+            ShapeKind::Text { para, .. } => para.vertical_align,
+            _ => unreachable!(),
+        };
+        assert_eq!((valign(&app, a), valign(&app, b)), (VerticalAlign::Bottom, VerticalAlign::Bottom));
+        assert_eq!(app.frame_text_vertical_align(), Some(VerticalAlign::Bottom));
+        app.undo();
+        assert_eq!(valign(&app, a), VerticalAlign::Top);
+    }
+
+    /// A palette bar changes the selected objects' colours to its nearest
+    /// ones, inside groups too, one undo step; other objects keep theirs
+    /// (#3534).
+    #[test]
+    fn the_selection_moves_to_the_nearest_colours_of_a_palette() {
+        let mut app = App::headless();
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(x, 0.0, x + 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let a = rect(&mut app, 0.0);
+        let b = rect(&mut app, 20.0);
+        let c = rect(&mut app, 40.0);
+        app.select(vec![a]);
+        app.apply_fill(Fill::Solid(Color::rgb8(250, 10, 10)));
+        app.select(vec![b]);
+        app.apply_fill(Fill::Solid(Color::rgb8(10, 10, 240)));
+        app.select(vec![c]);
+        app.apply_fill(Fill::Solid(Color::rgb8(250, 10, 10)));
+        app.select(vec![a, b]);
+        app.group_selection();
+        let red = Color::rgb8(255, 0, 0);
+        let blue = Color::rgb8(0, 0, 255);
+        app.palettes.push(crate::palette::Palette {
+            name: "Two".into(),
+            key: "",
+            colors: vec![("Red".into(), red), ("Blue".into(), blue)],
+            builtin: false,
+            path: None,
+        });
+        let i = app.palettes.len() - 1;
+        let steps = app.engine.history_labels().0.len();
+        assert!(app.fit_selection_to_palette(i));
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        let fill = |app: &App, id| app.doc().find_shape(id).expect("shape").fill.clone();
+        assert_eq!(fill(&app, a), Fill::Solid(red));
+        assert_eq!(fill(&app, b), Fill::Solid(blue));
+        assert_eq!(fill(&app, c), Fill::Solid(Color::rgb8(250, 10, 10)));
+        // Already in the palette: nothing to change.
+        assert!(!app.fit_selection_to_palette(i));
+        app.undo();
+        assert_eq!(fill(&app, a), Fill::Solid(Color::rgb8(250, 10, 10)));
+    }
 
     fn symbol_of(app: &mut App, rect: kurbo::Rect) -> ShapeId {
         let a = app
@@ -4845,6 +7198,249 @@ mod tests {
             ShapeKind::SymbolInstance { index } => index,
             ref k => panic!("{k:?}"),
         }
+    }
+
+    /// #2693: the property bar's scale fields show how far one object is
+    /// stretched from the size it was drawn at, through further scaling
+    /// and a turn; several objects show 100%. They stayed at 100%.
+    #[test]
+    fn the_scale_fields_show_how_far_an_object_is_scaled() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![id]);
+        assert_eq!(app.scale_shown(), (100.0, 100.0));
+        app.transform_selection(Affine::scale_non_uniform(3.0, 2.0));
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        assert!(
+            near(app.scale_shown(), (300.0, 200.0)),
+            "{:?}",
+            app.scale_shown()
+        );
+        // Typing 150% where 300% shows halves the width.
+        let (now, _) = app.scale_shown();
+        app.transform_selection(Affine::scale_non_uniform(150.0 / now, 1.0));
+        assert!(
+            near(app.scale_shown(), (150.0, 200.0)),
+            "{:?}",
+            app.scale_shown()
+        );
+        app.transform_selection(Affine::rotate(0.5));
+        assert!(near(app.scale_shown(), (150.0, 200.0)), "a turn keeps it");
+        let other = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(100.0, 10.0, 120.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![id, other]);
+        assert_eq!(app.scale_shown(), (100.0, 100.0));
+    }
+
+    /// Adding the selection's colours to the document palette takes every
+    /// stop of a gradient, not only the first one, each colour once
+    /// (#2698).
+    #[test]
+    fn a_gradients_stops_all_go_into_the_document_palette() {
+        use tracedraw_core::style::Stop;
+        let mut app = App::headless();
+        let (red, green, blue) = (
+            Color::rgb8(200, 10, 10),
+            Color::rgb8(10, 200, 10),
+            Color::rgb8(10, 10, 200),
+        );
+        let mut grad = Fill::linear(red, blue, 0.0);
+        if let Fill::Fountain(f) = &mut grad {
+            f.stops.insert(1, Stop::new(0.5, green));
+        }
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(x, 0.0, x + 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let g = rect(&mut app, 0.0);
+        let u = rect(&mut app, 20.0);
+        app.run(Command::SetFill {
+            shapes: vec![g],
+            fill: grad,
+        });
+        app.run(Command::SetFill {
+            shapes: vec![u],
+            fill: Fill::Solid(green),
+        });
+        app.run(Command::SetStroke {
+            shapes: vec![g, u],
+            stroke: None,
+        });
+        app.run(Command::SetDocumentPalette { colors: Vec::new() });
+        app.select(vec![g, u]);
+        app.palette_from_selection();
+        assert_eq!(app.doc().palette, vec![red, green, blue]);
+    }
+
+    /// Extract Contents keeps the frame a clip frame, empty, in one undo
+    /// step: it gave back the plain object, so the frame took no more
+    /// drops (#2703).
+    #[test]
+    fn extracting_the_contents_leaves_an_empty_clip_frame() {
+        let mut app = App::headless();
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(x, 0.0, x + 30.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let frame = rect(&mut app, 0.0);
+        let inner = rect(&mut app, 5.0);
+        app.place_inside(vec![inner], frame);
+        let clip = app.doc().top_level_of(inner).expect("clip");
+        assert!(!app.clip_frame_is_empty(clip));
+        let steps = app.engine.history_labels().0.len();
+        app.select(vec![clip]);
+        app.extract_clip_contents();
+        assert!(app.clip_frame_is_empty(clip), "still a clip frame, empty");
+        assert_eq!(app.doc().top_level_of(inner), Some(inner), "out");
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+    }
+
+    /// Turning a PowerClip whose contents are not locked to it is one
+    /// Undo: the contents put back where they were joined the turn as a
+    /// step of their own, so one Undo left the frame turned and the
+    /// contents turned with it.
+    #[test]
+    fn transforming_an_unlocked_clip_frame_is_one_undo() {
+        let mut app = App::headless();
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(x, 0.0, x + 30.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let frame = rect(&mut app, 0.0);
+        let inner = rect(&mut app, 5.0);
+        app.place_inside(vec![inner], frame);
+        let clip = app.doc().top_level_of(inner).expect("clip");
+        app.select(vec![clip]);
+        app.toggle_clip_frame_lock();
+        assert!(!app.clip_frame_locked(clip));
+        let inner_at = |app: &App| {
+            let p = app.doc().shape_on_page(inner).expect("inner").page_path();
+            p.elements()
+                .iter()
+                .map(|e| format!("{e:.6?}"))
+                .collect::<Vec<_>>()
+        };
+        let before = app.doc().to_json().unwrap();
+        let still = inner_at(&app);
+        let steps = app.engine.history_labels().0.len();
+        app.transform_selection(Affine::rotate(0.5));
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        assert_eq!(inner_at(&app), still, "the contents stay where they are");
+        app.undo();
+        assert_eq!(app.doc().to_json().unwrap(), before, "one Undo: as before");
+        app.redo();
+        assert_eq!(inner_at(&app), still);
+        assert_ne!(app.doc().to_json().unwrap(), before);
+    }
+
+    /// #2761: the 100% button makes the size an object has now read
+    /// 100% in the scale fields; later scaling reads from it, one Undo
+    /// brings the old reading back, and an object at its drawn size
+    /// keeps no base.
+    #[test]
+    fn the_current_size_can_be_made_100_percent() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![id]);
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        app.transform_selection(Affine::scale_non_uniform(2.5, 0.5));
+        assert!(near(app.scale_shown(), (250.0, 50.0)));
+        app.set_scale_as_100();
+        assert!(
+            near(app.scale_shown(), (100.0, 100.0)),
+            "{:?}",
+            app.scale_shown()
+        );
+        app.transform_selection(Affine::scale_non_uniform(2.0, 3.0));
+        assert!(
+            near(app.scale_shown(), (200.0, 300.0)),
+            "{:?}",
+            app.scale_shown()
+        );
+        app.transform_selection(Affine::rotate(0.7));
+        assert!(near(app.scale_shown(), (200.0, 300.0)), "a turn keeps it");
+        app.undo();
+        app.undo();
+        app.undo();
+        assert!(
+            near(app.scale_shown(), (250.0, 50.0)),
+            "{:?}",
+            app.scale_shown()
+        );
+        // Back at the drawn size, 100% leaves no base behind.
+        app.transform_selection(Affine::scale_non_uniform(1.0 / 2.5, 2.0));
+        app.set_scale_as_100();
+        let shape = app.selected_shapes()[0].clone();
+        assert!(shape.data.iter().all(|(k, _)| k != SCALE_BASE_KEY));
+        assert!(near(app.scale_shown(), (100.0, 100.0)));
+    }
+
+    /// A page is resized about its centre: an object in the middle of
+    /// the page stays in the middle, on every page resized, and one undo
+    /// brings back both the size and the place (#2356).
+    #[test]
+    fn a_page_is_resized_about_its_centre() {
+        use tracedraw_core::geometry::Size;
+        let mut app = App::headless();
+        let first = app.page;
+        let old = app.page_size();
+        let (cx, cy) = (old.width / 2.0, old.height / 2.0);
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(cx - 10.0, cy - 5.0, cx + 10.0, cy + 5.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.insert_page(true);
+        let second = app.page;
+        let size = Size::new(old.width + 100.0, old.height - 40.0);
+        app.resize_pages_about_centre(&[first, second], size, "Page Size");
+        assert_eq!(app.doc().page(first).expect("page").size, size);
+        assert_eq!(app.doc().page(second).expect("page").size, size);
+        app.select(vec![id]);
+        let c = app.selection_bounds().expect("bounds").center();
+        assert!((c.x - size.width / 2.0).abs() < 1e-6, "{c:?}");
+        assert!((c.y - size.height / 2.0).abs() < 1e-6, "{c:?}");
+        // One step back: the size and the object as they were.
+        app.undo();
+        assert_eq!(app.doc().page(first).expect("page").size, old);
+        app.select(vec![id]);
+        let c = app.selection_bounds().expect("bounds").center();
+        assert!((c.x - cx).abs() < 1e-6 && (c.y - cy).abs() < 1e-6, "{c:?}");
+        // The same size again changes nothing and makes no undo step.
+        assert!(app.resize_page_cmds(first, old).is_empty());
     }
 
     /// The Repeat Copies values stay as typed: after an Apply (its copies
@@ -4956,6 +7552,187 @@ mod tests {
         assert_eq!(app.status, tr("status.symbol_holds_itself"));
     }
 
+    /// #3437: a selected instance is outlined by its symbol's objects,
+    /// not a 10 x 10 placeholder, and a group holding one is picked over
+    /// them; Cancel beside Finish leaves the symbol as it was; Duplicate
+    /// adds a copy of the symbol, named after it, with no instance.
+    #[test]
+    fn symbol_instances_outline_their_objects_cancel_and_duplicate() {
+        let mut app = App::headless();
+        let a = symbol_of(&mut app, kurbo::Rect::new(40.0, 50.0, 100.0, 80.0));
+        app.select(vec![a]);
+        let lines = app.selected_outlines();
+        let xs: Vec<f64> = lines.iter().flatten().map(|p| p.x).collect();
+        let ys: Vec<f64> = lines.iter().flatten().map(|p| p.y).collect();
+        let lo = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            (lo(&xs) - 40.0).abs() < 1e-6 && (hi(&xs) - 100.0).abs() < 1e-6,
+            "{xs:?}"
+        );
+        assert!(
+            (lo(&ys) - 50.0).abs() < 1e-6 && (hi(&ys) - 80.0).abs() < 1e-6,
+            "{ys:?}"
+        );
+        // Grouped with a small square far from it: the group's box takes
+        // in the symbol's objects, and a click on them picks the group.
+        let other = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(150.0, 150.0, 155.0, 155.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![a, other]);
+        app.group_selection();
+        let g = app.selection[0];
+        let s = app.doc().find_shape(g).cloned().expect("group");
+        let b = app.visual_bounds(&s);
+        assert!(
+            (b.x0 - 40.0).abs() < 1e-6 && (b.y0 - 50.0).abs() < 1e-6,
+            "{b:?}"
+        );
+        assert_eq!(app.hit_test(Point::new(98.0, 78.0)), Some(g));
+        app.undo();
+        // Cancel: the objects put on the page go, the symbol is as it was.
+        let before = app.doc().symbols[0].clone();
+        app.edit_symbol_instance(a);
+        let copy = app.selection[0];
+        app.run(Command::TransformShapes {
+            shapes: vec![copy],
+            transform: Affine::scale(2.0),
+        });
+        app.cancel_symbol_edit();
+        assert!(app.clip_frame_edit.is_none());
+        assert!(app.doc().find_shape(copy).is_none());
+        assert_eq!(app.doc().symbols[0], before);
+        assert_eq!(app.selection, vec![a]);
+        // Undo goes back into the edit, the objects as they were left.
+        app.undo();
+        assert_eq!(app.symbol_edit_index(), Some(0));
+        assert!(app.doc().find_shape(copy).is_some());
+        app.cancel_symbol_edit();
+        // Duplicate: a second symbol drawing the same, no instance placed.
+        let count = |app: &App| {
+            app.doc()
+                .all_layers()
+                .map(|l| l.shapes.len())
+                .sum::<usize>()
+        };
+        let shapes = count(&app);
+        app.duplicate_symbol(0);
+        assert_eq!(app.doc().symbols.len(), 2);
+        assert_eq!(
+            app.doc().symbols[1].name,
+            trf("docker.symbol_copy_name", &[("name", &before.name)])
+        );
+        assert_eq!(
+            app.doc().symbols[1].shape.page_path(),
+            app.doc().symbols[0].shape.page_path()
+        );
+        assert_eq!(count(&app), shapes);
+        // #3249: the Symbols docker draws a picture of each symbol, once.
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::ui::dockers2::show(&mut app, ui, crate::app::DockerTab::Symbols);
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(app.symbol_thumbs.renders, 2);
+        app.undo();
+        assert_eq!(app.doc().symbols.len(), 1);
+    }
+
+    /// Editing a symbol from the Symbols panel opens it upright on a
+    /// clean sheet (focus visibility 0) without adding a permanent
+    /// instance to a page that has none, restores the view and selection
+    /// on Finish and Cancel, and centres inserted off-origin (.cdr)
+    /// definitions on the page.
+    #[test]
+    fn editing_a_symbol_from_the_panel_uses_a_clean_sheet_without_adding_an_instance() {
+        let mut app = App::headless();
+        app.canvas_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        // A symbol whose definition sits away from the origin, as .cdr
+        // definitions do, with no instance on the page.
+        let mut def = Shape::new(
+            ShapeId(0),
+            ShapeKind::Rect {
+                rect: kurbo::Rect::new(105.0, 148.5, 135.0, 168.5),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        def.fill = Fill::Solid(Color::rgb8(200, 30, 30));
+        def.stroke = None;
+        app.run(Command::AddSymbol {
+            symbol: tracedraw_core::Symbol {
+                name: "Badge".into(),
+                shape: def,
+            },
+        });
+        let bystander = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(10.0, 10.0, 20.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("bystander");
+        app.select(vec![bystander]);
+        let start_zoom = app.view.zoom;
+        let start_origin = app.view.origin;
+        let count_shapes =
+            |app: &App| -> usize { app.doc().all_layers().map(|l| l.shapes.len()).sum() };
+        assert_eq!(count_shapes(&app), 1);
+
+        app.edit_symbol(0);
+        assert_eq!(app.symbol_edit_index(), Some(0));
+        // Visibility 0 hides the bystander and the page background.
+        let (focused, vis) = app.render_focus().expect("clean sheet focus");
+        assert_eq!(vis, 0.0);
+        assert_eq!(focused.len(), 1);
+        assert!(app.outside_clip_edit(bystander));
+        let edited = focused[0];
+        // Widened from 30 mm to 60 mm on the clean sheet.
+        let eb = app.doc().find_shape(edited).expect("edited").bounds();
+        app.run(Command::TransformShapes {
+            shapes: vec![edited],
+            transform: Affine::translate((eb.x0, 0.0))
+                * Affine::scale_non_uniform(2.0, 1.0)
+                * Affine::translate((-eb.x0, 0.0)),
+        });
+        app.finish_clip_frame_edit();
+        assert!(app.clip_frame_edit.is_none());
+        assert_eq!(app.symbol_edit_index(), None);
+        // No stray symbol instance was added to the page.
+        assert_eq!(count_shapes(&app), 1);
+        assert_eq!(app.selection, vec![bystander]);
+        assert!((app.view.zoom - start_zoom).abs() < 1e-5);
+        assert!((app.view.origin - start_origin).length() < 1e-4);
+        assert!((app.doc().symbols[0].shape.bounds().width() - 60.0).abs() < 1e-6);
+
+        // Undo steps back into the clean-sheet edit, then out to the
+        // untouched symbol.
+        app.undo();
+        assert_eq!(app.symbol_edit_index(), Some(0));
+        app.undo();
+        app.undo();
+        assert_eq!(app.symbol_edit_index(), None);
+        assert_eq!(count_shapes(&app), 1);
+        assert!((app.doc().symbols[0].shape.bounds().width() - 30.0).abs() < 1e-6);
+
+        // Insert places the off-origin symbol at the page centre.
+        app.insert_symbol_instance(0);
+        let placed = app.selection[0];
+        let inst_shape = app.doc().find_shape(placed).cloned().expect("placed");
+        let ib = app.visual_bounds(&inst_shape);
+        let pc = app.page_rect().center();
+        assert!(
+            (ib.center().x - pc.x).abs() < 1e-6 && (ib.center().y - pc.y).abs() < 1e-6,
+            "{ib:?} vs {pc:?}"
+        );
+    }
+
     /// New Symbol is one step to undo: the symbol goes with its instance.
     #[test]
     fn undoing_new_symbol_removes_the_symbol() {
@@ -5006,7 +7783,7 @@ mod tests {
     /// the pages get nothing of their own.
     #[test]
     fn a_page_number_on_the_master_layer_numbers_every_page() {
-        let mut app = App::headless();
+        let mut app = crate::ui::objects_docker::tests::without_desktop();
         app.add_page();
         app.add_page();
         crate::ui::objects_docker::new_master_layer(&mut app, tracedraw_core::MasterScope::All);
@@ -5039,12 +7816,443 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_page_number_on_a_range_layer_uses_only_its_page_positions() {
+        let mut app = crate::ui::objects_docker::tests::without_desktop();
+        for _ in 0..3 {
+            app.add_page();
+        }
+        app.goto_page(1);
+        app.run(Command::AddRangeLayer {
+            name: "Chapter footer".into(),
+            page_range: tracedraw_core::PageRanges::parse("2-3").expect("range"),
+        });
+        let layer = app.doc().master.last().expect("range layer").id;
+        app.picked_layer = Some(layer);
+        app.insert_page_number(PageNumberWhere::Active);
+        assert_eq!(app.doc().layer(layer).expect("layer").shapes.len(), 1);
+        let shown: Vec<Option<String>> = app
+            .doc()
+            .pages
+            .iter()
+            .map(|page| {
+                app.doc()
+                    .layers_drawn_for_page(page.id)
+                    .expect("drawn layers")
+                    .iter()
+                    .flat_map(|layer| &layer.shapes)
+                    .find_map(|shape| match &shape.kind {
+                        ShapeKind::Text { spans, .. } => {
+                            Some(tracedraw_core::document::spans_text(spans))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        assert_eq!(shown, [None, Some("2".into()), Some("3".into()), None]);
+    }
+
+    fn app_with_first_page_range() -> (App, tracedraw_core::LayerId) {
+        let mut app = crate::ui::objects_docker::tests::without_desktop();
+        app.add_page();
+        app.goto_page(0);
+        app.run(Command::AddRangeLayer {
+            name: "Chapter header".into(),
+            page_range: tracedraw_core::PageRanges::parse("1").expect("range"),
+        });
+        let layer = app.doc().master.last().expect("range layer").id;
+        app.picked_layer = Some(layer);
+        (app, layer)
+    }
+
+    #[test]
+    fn changing_a_range_command_clears_editing_state_on_an_excluded_page() {
+        let (mut app, layer) = app_with_first_page_range();
+        let shape = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(5.0, 5.0, 20.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("range object");
+        app.select(vec![shape]);
+        app.run(Command::SetLayerPageRange {
+            layer,
+            page_range: tracedraw_core::PageRanges::parse("2"),
+        });
+        assert!(app.selection.is_empty());
+        assert_ne!(app.picked_layer, Some(layer));
+        assert!(app.doc().find_shape(shape).is_some());
+        assert!(!app.doc().layer(layer).expect("layer").applies_to(0));
+        app.undo();
+        assert!(app
+            .doc()
+            .layer(layer)
+            .expect("restored layer")
+            .applies_to(0));
+        app.picked_layer = Some(layer);
+        app.focus_on(shape);
+        app.select(vec![shape]);
+        app.redo();
+        assert!(app.selection.is_empty());
+        assert!(app.focus.is_empty());
+        assert_ne!(app.picked_layer, Some(layer));
+        app.undo();
+        app.picked_layer = Some(layer);
+        app.select(vec![shape]);
+        app.run(Command::InsertPage {
+            at: 0,
+            name: None,
+            size: app.page_size(),
+            layer: None,
+            shapes: Vec::new(),
+        });
+        assert_eq!(app.page_index(), 1);
+        assert!(app.selection.is_empty());
+        assert_ne!(app.picked_layer, Some(layer));
+        assert!(app.doc().find_shape(shape).is_some());
+    }
+
+    #[test]
+    fn a_hidden_range_header_finishes_text_editing_and_composition() {
+        let (mut app, layer) = app_with_first_page_range();
+        let shape = app.page_number_text(0, app.page_size());
+        let text = shape.id;
+        app.run(Command::AddShape { layer, shape });
+        app.begin_text_edit(text);
+        assert!(app.text_edit.is_some());
+        app.ime_preedit = "pending composition".into();
+        app.run(Command::SetLayerPageRange {
+            layer,
+            page_range: tracedraw_core::PageRanges::parse("2"),
+        });
+        assert!(app.text_edit.is_none());
+        assert!(app.ime_preedit.is_empty());
+        assert!(app.doc().find_shape(text).is_some());
+    }
+
+    #[test]
+    fn range_page_navigation_finishes_hidden_text_editing() {
+        for multipage in [false, true] {
+            let (mut app, layer) = app_with_first_page_range();
+            app.start_text(Point::new(20.0, 20.0), None);
+            app.insert_text("Header");
+            let text = app.text_edit.as_ref().expect("header editor").shape;
+            app.ime_preedit = "pending composition".into();
+            if multipage {
+                app.multipage = true;
+                app.multipage_activate(app.doc().pages[1].id);
+            } else {
+                app.goto_page(1);
+            }
+            assert_eq!(app.page_index(), 1);
+            assert!(app.text_edit.is_none(), "hidden header editor, {multipage}");
+            assert!(app.ime_preedit.is_empty());
+            assert_ne!(app.picked_layer, Some(layer));
+            let header = app.doc().find_shape(text).expect("saved header").clone();
+            app.insert_text("Hidden edit");
+            assert_eq!(app.doc().find_shape(text), Some(&header));
+            app.start_text(Point::new(30.0, 30.0), None);
+            app.insert_text("Body");
+            let body = app.text_edit.as_ref().expect("body editor").shape;
+            assert_eq!(
+                app.doc().locate(body).expect("body layer").0,
+                app.doc().pages[1].layers[0].id
+            );
+        }
+    }
+
+    #[test]
+    fn range_page_navigation_finishes_curves_and_cancels_crops() {
+        for multipage in [false, true] {
+            let (mut app, layer) = app_with_first_page_range();
+            app.tool = Tool::Bezier;
+            app.curve = Some(crate::app::CurveInProgress {
+                nodes: vec![
+                    (Point::new(5.0, 10.0), None),
+                    (Point::new(30.0, 10.0), None),
+                ],
+                smooth: true,
+                ..Default::default()
+            });
+            app.multipage = multipage;
+            app.goto_page(1);
+            assert!(app.curve.is_none(), "hidden curve, {multipage}");
+            assert_eq!(app.doc().layer(layer).expect("range").shapes.len(), 1);
+            assert!(app
+                .doc()
+                .pages
+                .iter()
+                .all(|page| { page.layers.iter().all(|layer| layer.shapes.is_empty()) }));
+            app.goto_page(0);
+            app.picked_layer = Some(layer);
+            let shape = app.doc().layer(layer).expect("range").shapes[0].clone();
+            app.select(vec![shape.id]);
+            app.crop_area = Some(Rect::new(0.0, 0.0, 10.0, 10.0));
+            app.goto_page(1);
+            assert!(app.crop_area.is_none(), "hidden crop, {multipage}");
+            assert!(app.crop_drag.is_none());
+            assert_eq!(app.doc().find_shape(shape.id), Some(&shape));
+        }
+    }
+
+    #[test]
+    fn range_page_navigation_keeps_editing_on_an_applicable_page() {
+        let (mut app, layer) = app_with_first_page_range();
+        app.run(Command::SetLayerPageRange {
+            layer,
+            page_range: tracedraw_core::PageRanges::parse("1-2"),
+        });
+        app.start_text(Point::new(20.0, 20.0), None);
+        app.insert_text("Shared header");
+        let text = app.text_edit.as_ref().expect("shared editor").shape;
+        app.goto_page(usize::MAX);
+        assert_eq!(app.page_index(), 0);
+        assert_eq!(app.text_edit.as_ref().expect("editor").shape, text);
+        app.goto_page(1);
+        assert_eq!(app.text_edit.as_ref().expect("editor").shape, text);
+    }
+
+    #[test]
+    fn a_range_change_finishes_a_pending_curve_on_its_original_layer() {
+        let (mut app, layer) = app_with_first_page_range();
+        app.tool = Tool::Bezier;
+        app.curve = Some(crate::app::CurveInProgress {
+            nodes: vec![
+                (Point::new(5.0, 10.0), None),
+                (Point::new(30.0, 10.0), None),
+            ],
+            smooth: true,
+            ..Default::default()
+        });
+        app.run(Command::SetLayerPageRange {
+            layer,
+            page_range: tracedraw_core::PageRanges::parse("2"),
+        });
+        assert!(app.curve.is_none());
+        assert_eq!(app.doc().layer(layer).expect("range layer").shapes.len(), 1);
+        assert!(app
+            .doc()
+            .pages
+            .iter()
+            .all(|page| page.layers.iter().all(|l| l.shapes.is_empty())));
+        app.undo();
+        assert!(app
+            .doc()
+            .layer(layer)
+            .expect("restored range")
+            .applies_to(0));
+        assert_eq!(app.doc().layer(layer).expect("saved curve").shapes.len(), 1);
+    }
+
+    #[test]
+    fn a_hidden_range_table_stops_receiving_cell_input() {
+        let (mut app, layer) = app_with_first_page_range();
+        let table = tracedraw_core::Table::new(Rect::new(10.0, 10.0, 100.0, 40.0), 2, 2, None);
+        let id = app
+            .new_shape(ShapeKind::Table(table))
+            .expect("header table");
+        app.select(vec![id]);
+        app.table_edit = Some(crate::table::TableEdit::new(id, vec![(0, 0)], 0));
+        app.tool = Tool::Table;
+        app.cell_insert("Kept");
+        let before = app.doc().find_shape(id).expect("table").kind.clone();
+        app.run(Command::SetLayerPageRange {
+            layer,
+            page_range: tracedraw_core::PageRanges::parse("2"),
+        });
+        assert!(app.table_edit.is_none());
+        app.cell_insert("Leak");
+        assert_eq!(app.doc().find_shape(id).expect("kept table").kind, before);
+    }
+
+    #[test]
+    fn a_range_curve_history_stays_out_of_edit_mode_on_excluded_pages() {
+        let (mut app, layer) = app_with_first_page_range();
+        app.tool = Tool::Bezier;
+        app.curve = Some(crate::app::CurveInProgress {
+            smooth: true,
+            ..Default::default()
+        });
+        // Record the anchor steps the tool would record while drawing.
+        // Three undos should traverse the curve, not remove the test page.
+        for point in [
+            Point::new(5.0, 10.0),
+            Point::new(20.0, 10.0),
+            Point::new(30.0, 20.0),
+            Point::new(40.0, 15.0),
+        ] {
+            app.curve_step();
+            app.curve.as_mut().expect("curve").nodes.push((point, None));
+        }
+        let before = app.engine.history_labels().0.len();
+        app.finish_curve();
+        assert_eq!(app.engine.history_labels().0.len(), before + 3);
+        assert_eq!(app.doc().layer(layer).expect("curve layer").shapes.len(), 1);
+        app.goto_page(1);
+        let excluded_page = app.page;
+        for _ in 0..3 {
+            app.undo();
+            assert_eq!(app.page, excluded_page);
+            assert!(app.curve.is_none());
+            assert!(app.selection.is_empty());
+        }
+        while app.engine.redo_label().is_some() {
+            app.redo();
+            assert_eq!(app.page, excluded_page);
+            assert!(app.curve.is_none());
+            assert!(app.selection.is_empty());
+        }
+        assert_eq!(
+            app.doc().layer(layer).expect("restored curve").shapes.len(),
+            1
+        );
+        assert!(app
+            .doc()
+            .pages
+            .iter()
+            .all(|page| page.layers.iter().all(|l| l.shapes.is_empty())));
+    }
+
+    #[test]
+    fn hiding_a_range_cancels_a_crop_instead_of_cropping_the_page() {
+        let (mut app, layer) = app_with_first_page_range();
+        let kind = ShapeKind::Rect {
+            rect: Rect::new(5.0, 5.0, 25.0, 20.0),
+            radius: 0.0,
+            corners: None,
+        };
+        let shared = app.new_shape(kind.clone()).expect("range object");
+        let own_layer = app.doc().pages[0].layers[0].id;
+        app.picked_layer = Some(own_layer);
+        let ordinary = app.new_shape(kind).expect("ordinary object");
+        let before = app
+            .doc()
+            .find_shape(ordinary)
+            .expect("ordinary object")
+            .clone();
+        app.picked_layer = Some(layer);
+        app.select(vec![shared]);
+        app.tool = Tool::Crop;
+        app.crop_area = Some(Rect::new(10.0, 10.0, 20.0, 20.0));
+        app.run(Command::SetLayerPageRange {
+            layer,
+            page_range: tracedraw_core::PageRanges::parse("2"),
+        });
+        assert!(app.crop_area.is_none());
+        app.apply_crop();
+        assert_eq!(app.doc().find_shape(ordinary), Some(&before));
+    }
+
+    #[test]
+    fn hiding_a_range_finishes_symmetry_editing_before_new_objects() {
+        let (mut app, layer) = app_with_first_page_range();
+        let kind = ShapeKind::Rect {
+            rect: Rect::new(5.0, 5.0, 25.0, 20.0),
+            radius: 0.0,
+            corners: None,
+        };
+        let shape = app.new_shape(kind.clone()).expect("range object");
+        app.select(vec![shape]);
+        app.create_symmetry();
+        assert!(app.symmetry_edit.is_some());
+        app.run(Command::SetLayerPageRange {
+            layer,
+            page_range: tracedraw_core::PageRanges::parse("2"),
+        });
+        assert!(app.symmetry_edit.is_none());
+        assert!(app.selection.is_empty());
+        let ordinary = app.new_shape(kind).expect("ordinary object");
+        assert_eq!(
+            app.doc().locate(ordinary).expect("page layer").0,
+            app.doc().pages[0].layers[0].id
+        );
+    }
+
+    /// Numbering that begins on page 3 leaves the two covers without a
+    /// number and shows 1 on page 3, both for a field on a master layer
+    /// and for numbers put on each page; the setting is saved with the
+    /// field (#2127).
+    #[test]
+    fn page_numbering_can_begin_after_the_covers() {
+        let mut app = crate::ui::objects_docker::tests::without_desktop();
+        for _ in 0..3 {
+            app.add_page();
+        }
+        app.page_numbers.first_page = 3;
+        app.insert_page_number(PageNumberWhere::All);
+        let doc = app.doc().clone();
+        let shown: Vec<Option<String>> = doc
+            .pages
+            .iter()
+            .map(|p| {
+                let layers = doc.layers_drawn_for_page(p.id).expect("layers");
+                layers
+                    .iter()
+                    .flat_map(|l| l.shapes.iter())
+                    .find_map(|s| match &s.kind {
+                        ShapeKind::Text { spans, .. } => {
+                            Some(tracedraw_core::document::spans_text(spans))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        assert_eq!(shown, [None, None, Some("1".into()), Some("2".into())]);
+        let json = doc.to_json().expect("save");
+        let back = tracedraw_core::Document::from_json(&json).expect("open");
+        assert_eq!(
+            back.master[0].shapes[0]
+                .page_number
+                .as_ref()
+                .map(|f| f.first_page),
+            Some(3)
+        );
+
+        // On each page of its own: none on the covers.
+        let mut app = crate::ui::objects_docker::tests::without_desktop();
+        for _ in 0..3 {
+            app.add_page();
+        }
+        app.page_numbers.first_page = 3;
+        app.page_numbers.start_at = 5;
+        app.page = app.doc().pages[0].id;
+        app.insert_page_number(PageNumberWhere::Active);
+        assert!(app.doc().pages[0]
+            .layers
+            .iter()
+            .all(|l| l.shapes.is_empty()));
+        let page = app.doc().pages.len() - 1;
+        app.page = app.doc().pages[page].id;
+        app.insert_page_number(PageNumberWhere::Active);
+        let texts: Vec<String> = app.doc().pages[page]
+            .layers
+            .iter()
+            .flat_map(|l| l.shapes.iter())
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some(tracedraw_core::document::spans_text(spans)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["6"]);
+    }
+
+    /// A field saved before the first page could be chosen numbers from
+    /// page 1.
+    #[test]
+    fn an_older_page_number_field_numbers_from_page_one() {
+        let f: tracedraw_core::document::PageNumberField =
+            serde_json::from_str(r#"{"start_at":1,"style":0}"#).expect("field");
+        assert_eq!(f.first_page, 1);
+        assert_eq!(f.label(0), "1");
+    }
+
     /// Insert Page Number on odd pages with no master layer active makes
     /// a master layer showing on the odd pages, in front, holding one
     /// field; one undo takes both away (#1709).
     #[test]
     fn page_numbers_for_odd_pages_go_on_a_master_layer_of_their_own() {
-        let mut app = App::headless();
+        let mut app = crate::ui::objects_docker::tests::without_desktop();
         app.add_page();
         app.add_page();
         assert!(app.doc().master.is_empty());
@@ -5188,6 +8396,7 @@ mod tests {
         assert!(app.last_trace.is_none());
         app.select(vec![bmp]);
         app.quick_trace();
+        app.wait_for_trace();
         let (preset, settings) = app.last_trace.clone().expect("remembered");
         assert_eq!(preset, app.settings.tracing.quick_preset);
         let count = |app: &App| {
@@ -5200,6 +8409,7 @@ mod tests {
         let after_first = count(&app);
         app.select(vec![bmp]);
         app.repeat_last_trace();
+        app.wait_for_trace();
         assert!(count(&app) > after_first, "traced again");
         app.open_last_trace_settings();
         match &app.dialog {
@@ -5209,6 +8419,62 @@ mod tests {
             }
             _ => panic!("the Trace dialog"),
         }
+    }
+
+    /// A trace lies exactly over its bitmap, wherever the bitmap is on
+    /// the page (#2926): the group covers the bitmap's rectangle, and a
+    /// square of the picture is traced where the picture shows it, to a
+    /// fiftieth of a pixel.
+    #[test]
+    fn a_trace_lies_exactly_over_its_bitmap() {
+        use tracedraw_core::geometry::Shape as _;
+        let mut app = App::headless();
+        let img = image::RgbaImage::from_fn(300, 300, |x, y| {
+            if (200..260).contains(&x) && (40..100).contains(&y) {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([255, 255, 255, 255])
+            }
+        });
+        let bmp = app.place_image(img, Some("Square".into())).expect("bitmap");
+        app.select(vec![bmp]);
+        app.nudge(tracedraw_core::geometry::Vec2::new(13.7, -4.2));
+        let rect = app.doc().shape(bmp).expect("the bitmap").1.bounds();
+        let mut settings = crate::trace::Preset::Logo.settings();
+        settings.remove = crate::trace::Remove::None;
+        app.select(vec![bmp]);
+        app.trace_bitmaps(&settings);
+        let group = app.selection[0];
+        assert_ne!(group, bmp);
+        let (_, traced) = app.doc().shape(group).expect("the trace");
+        let px = rect.width() / 300.0;
+        let near = |a: f64, b: f64| (a - b).abs() < 0.02 * px;
+        let all = traced.bounds();
+        assert!(
+            near(all.x0, rect.x0)
+                && near(all.y0, rect.y0)
+                && near(all.x1, rect.x1)
+                && near(all.y1, rect.y1),
+            "{all:?} over {rect:?}"
+        );
+        let ShapeKind::Group { children } = &traced.kind else {
+            panic!("a group");
+        };
+        let square = children
+            .iter()
+            .find(|c| matches!(&c.fill, Fill::Solid(k) if k.to_rgb8() == [0, 0, 0]))
+            .expect("the black square");
+        let ShapeKind::Path { path, .. } = &square.kind else {
+            panic!("a curve");
+        };
+        let b = (traced.transform * path.clone()).bounding_box();
+        assert!(
+            near(b.x0, rect.x0 + 200.0 * px)
+                && near(b.x1, rect.x0 + 260.0 * px)
+                && near(b.y1, rect.y1 - 40.0 * px)
+                && near(b.y0, rect.y1 - 100.0 * px),
+            "{b:?} in {rect:?}"
+        );
     }
 
     #[test]
@@ -5258,6 +8524,13 @@ mod tests {
             )
         });
         assert!(fitted);
+        // Fitted again to the same path, just as it is: no step that
+        // undoes nothing.
+        let steps = app.engine.history_labels().0.len();
+        app.selection = vec![text, path];
+        app.fit_text_to_path();
+        assert_eq!(app.engine.history_labels().0.len(), steps);
+        assert_eq!(app.selection, vec![text]);
     }
 
     use kurbo::ParamCurve as _;
@@ -5334,6 +8607,68 @@ mod tests {
         assert!(b.height() < 10.0, "{b:?}");
     }
 
+    /// #3255: the Pick tool's mirrors on a circle and the text fitted to
+    /// it mirror the text's path, not its letters: top to bottom the text
+    /// on the top's outside comes to the bottom's inside, reading left to
+    /// right as Bottom centre puts it, in one undo step.
+    #[test]
+    fn mirroring_a_fitted_text_with_its_circle_keeps_it_readable() {
+        tracedraw_text::install();
+        let mut app = App::headless();
+        let e = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: tracedraw_core::geometry::Rect::new(40.0, 100.0, 140.0, 200.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.start_text(Point::new(60.0, 260.0), None);
+        app.text_insert("Abdullah");
+        app.finish_text();
+        let t = app.selection[0];
+        app.selection = vec![t, e];
+        app.begin_fit_text_to_path();
+        let before = fitted(&app, t);
+        app.selection = vec![e, t];
+        app.mirror(false);
+        assert_eq!(app.engine.undo_label(), Some("Mirror"));
+        assert_eq!(app.selection, vec![e, t]);
+        let after = fitted(&app, t);
+        assert_ne!(after.path, before.path);
+        assert_eq!(after.mirrors(), before.mirrors());
+        let bounds = |app: &App| {
+            let s = app.doc().shape(t).expect("text").1.clone();
+            app.visual_bounds(&s)
+        };
+        let fonts = !tracedraw_text::fonts().families().is_empty();
+        if fonts {
+            // Inside the bottom, centred.
+            let b = bounds(&app);
+            assert!((b.center().x - 90.0).abs() < 1.0, "{b:?}");
+            assert!(b.y0 > 99.0 && b.y1 < 125.0, "{b:?}");
+            // Bottom centre puts it just so: it reads left to right.
+            app.selection = vec![t];
+            app.place_fitted_text_round(true);
+            let c = bounds(&app);
+            assert!(
+                (c.x0 - b.x0).abs() < 1.0 && (c.y0 - b.y0).abs() < 1.0 && (c.x1 - b.x1).abs() < 1.0,
+                "{b:?} {c:?}"
+            );
+            app.undo();
+            app.selection = vec![e, t];
+        }
+        // Left to right it stays inside the bottom, centred.
+        app.mirror(true);
+        if fonts {
+            let b = bounds(&app);
+            assert!((b.center().x - 90.0).abs() < 1.0, "{b:?}");
+            assert!(b.y0 > 99.0 && b.y1 < 125.0, "{b:?}");
+        }
+        // Two undos give the text back as it was fitted.
+        app.undo();
+        app.undo();
+        assert_eq!(fitted(&app, t).path, before.path);
+    }
+
     #[test]
     fn text_on_a_straight_line_stands_on_it_from_the_start() {
         tracedraw_text::install();
@@ -5366,6 +8701,39 @@ mod tests {
         assert!(b.height() < 8.0 && b.width() > b.height(), "{b:?}");
     }
 
+    /// #3864: the Text tool over the outline of a path inside a group
+    /// offered nothing; it starts a text on that path as on a loose one.
+    #[test]
+    fn the_text_tool_starts_text_on_a_path_inside_a_group() {
+        let mut app = App::headless();
+        let e = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: tracedraw_core::geometry::Rect::new(40.0, 100.0, 140.0, 160.0),
+                arc: None,
+            })
+            .expect("ellipse");
+        let r = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(200.0, 100.0, 260.0, 160.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![e, r]);
+        app.group_selection();
+        assert!(app.doc().shape(e).is_err(), "grouped");
+        app.selection.clear();
+        app.set_tool(crate::tools::Tool::Text);
+        assert_eq!(app.text_tool_path_at(Point::new(90.0, 160.0)), Some(e));
+        assert_eq!(app.text_tool_path_at(Point::new(90.0, 130.0)), None);
+        assert!(app.start_text_on_path_at(Point::new(90.0, 160.0)));
+        let t = app.selection[0];
+        assert!(app.text_edit.is_some());
+        let tp = fitted(&app, t);
+        let start = tp.path.segments().next().expect("segment").start();
+        assert!((start.y - 160.0).abs() < 0.05, "{start:?}");
+    }
+
     #[test]
     fn the_text_tool_on_a_paths_outline_starts_text_on_it() {
         let mut app = App::headless();
@@ -5375,9 +8743,24 @@ mod tests {
                 arc: None,
             })
             .expect("ellipse");
-        let _ = e;
         // Inside, far from the outline: not on the path.
         app.selection.clear();
+        // Over the outline the Text tool shows the path and says a click
+        // types along it (#3255); inside it does not.
+        app.set_tool(crate::tools::Tool::Text);
+        assert_eq!(app.text_tool_path_at(Point::new(90.0, 160.0)), Some(e));
+        assert_eq!(app.text_tool_path_at(Point::new(90.0, 130.0)), None);
+        app.pointer_page = Some(Point::new(90.0, 160.0));
+        assert_eq!(
+            crate::ui::status::tool_hint(&app),
+            crate::i18n::tr("status_hint.text_on_path")
+        );
+        app.pointer_page = Some(Point::new(90.0, 130.0));
+        assert_eq!(
+            crate::ui::status::tool_hint(&app),
+            crate::i18n::tr("status_hint.text")
+        );
+        app.pointer_page = None;
         assert!(!app.start_text_on_path_at(Point::new(90.0, 130.0)));
         // On the outline at the top.
         assert!(app.start_text_on_path_at(Point::new(90.0, 160.0)));
@@ -5523,6 +8906,154 @@ mod tests {
         assert_eq!(apply_case("aBc", CaseMode::Toggle), "AbC");
     }
 
+    /// The runs of a text, each in its own look, change case as one text:
+    /// a bold word in the middle of a sentence stays small in Sentence
+    /// case, a word in two looks takes one capital in Title Case, and a
+    /// word after a line break takes its capital too. Each run was a
+    /// sentence of its own: "The big Dog Runs."
+    #[test]
+    fn the_runs_of_a_text_change_case_as_one_text() {
+        let mut app = App::headless();
+        let mut bold = TextSpan::new("dog", "Arial", 12.0);
+        bold.bold = true;
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![
+                    TextSpan::new("the big ", "Arial", 12.0),
+                    bold,
+                    TextSpan::new(" ru", "Arial", 12.0),
+                    TextSpan::new("ns.\nsecond line", "Arial", 12.0),
+                ],
+                origin: tracedraw_core::Point::new(10.0, 10.0),
+                frame: None,
+                align: tracedraw_core::TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        let texts = |app: &App| match &app.doc().find_shape(id).expect("text").kind {
+            ShapeKind::Text { spans, .. } => spans.iter().map(|s| s.text.clone()).collect(),
+            _ => Vec::new(),
+        };
+        for (mode, want) in [
+            (
+                CaseMode::Sentence,
+                ["The big ", "dog", " ru", "ns.\nSecond line"],
+            ),
+            (
+                CaseMode::Title,
+                ["The Big ", "Dog", " Ru", "ns.\nSecond Line"],
+            ),
+            (
+                CaseMode::Upper,
+                ["THE BIG ", "DOG", " RU", "NS.\nSECOND LINE"],
+            ),
+        ] {
+            app.select(vec![id]);
+            app.change_case(mode);
+            assert_eq!(texts(&app), want, "{mode:?}");
+            app.undo();
+        }
+    }
+
+    /// #3762: with characters selected in the text being edited, Change
+    /// Case changes only those; the whole text changed.
+    #[test]
+    fn change_case_with_a_text_selection_changes_only_the_selection() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new("one two three\nfour", "Arial", 12.0)],
+                origin: tracedraw_core::Point::new(10.0, 10.0),
+                frame: None,
+                align: tracedraw_core::TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        let text = |app: &App| match &app.doc().find_shape(id).expect("text").kind {
+            ShapeKind::Text { spans, .. } => tracedraw_core::spans_text(spans),
+            _ => String::new(),
+        };
+        let mut te = crate::text_editing::TextEdit::at_end(id, 18);
+        te.anchor = 4;
+        te.caret = 7;
+        app.text_edit = Some(te);
+        app.change_case(CaseMode::Upper);
+        assert_eq!(text(&app), "one TWO three\nfour");
+        app.undo();
+        assert_eq!(text(&app), "one two three\nfour");
+        // Without a selection the whole text changes, as before.
+        app.text_edit = Some(crate::text_editing::TextEdit::at_end(id, 18));
+        app.select(vec![id]);
+        app.change_case(CaseMode::Upper);
+        assert_eq!(text(&app), "ONE TWO THREE\nFOUR");
+    }
+
+    /// Change Case on several texts is one undo step, and a text already
+    /// in that case gives no step: each text was a step of its own, and
+    /// Upper on capitals left an Undo that did nothing.
+    #[test]
+    fn change_case_is_one_step_and_no_step_when_nothing_changes() {
+        let mut app = App::headless();
+        let text = |app: &mut App, s: &str, y: f64| {
+            app.new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new(s, "Arial", 12.0)],
+                origin: tracedraw_core::Point::new(10.0, y),
+                frame: None,
+                align: tracedraw_core::TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text")
+        };
+        let a = text(&mut app, "one", 10.0);
+        let b = text(&mut app, "two", 30.0);
+        let c = text(&mut app, "THREE", 50.0);
+        let steps = |app: &App| app.engine.history_labels().0.len();
+        let words = |app: &App| -> Vec<String> {
+            [a, b, c]
+                .iter()
+                .map(|id| match &app.doc().find_shape(*id).expect("text").kind {
+                    ShapeKind::Text { spans, .. } => spans[0].text.clone(),
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        app.select(vec![a, b, c]);
+        let n = steps(&app);
+        app.change_case(CaseMode::Upper);
+        assert_eq!(words(&app), ["ONE", "TWO", "THREE"]);
+        assert_eq!(steps(&app), n + 1, "one step for every text");
+        app.change_case(CaseMode::Upper);
+        assert_eq!(steps(&app), n + 1, "nothing changed, no step");
+        app.undo();
+        assert_eq!(words(&app), ["one", "two", "THREE"]);
+        app.select(vec![c]);
+        let n = steps(&app);
+        app.change_case(CaseMode::Upper);
+        assert_eq!(steps(&app), n);
+    }
+
+    /// #4308: a large sign converted to a CMYK bitmap at 300 dpi takes a
+    /// lower resolution that stays within what the mode can make, and a
+    /// small object keeps the resolution asked.
+    #[test]
+    fn convert_to_bitmap_keeps_a_large_picture_within_memory() {
+        use crate::bitmap_modes::ConvertMode;
+        let px = |r: Rect, d: f64| (r.width() * d / 25.4).ceil() * (r.height() * d / 25.4).ceil();
+        let small = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(convert_dpi(small, 300.0, ConvertMode::Cmyk), 300.0);
+        assert_eq!(convert_dpi(small, 300.0, ConvertMode::Rgb), 300.0);
+        let sign = Rect::new(0.0, 0.0, 4000.0, 2500.0);
+        let cmyk = convert_dpi(sign, 300.0, ConvertMode::Cmyk);
+        assert!(cmyk < 300.0 && cmyk > 30.0, "{cmyk}");
+        assert!(px(sign, cmyk) <= CONVERT_MAX_PIXELS_CMYK);
+        assert!(px(sign, cmyk) > CONVERT_MAX_PIXELS_CMYK * 0.95);
+        let rgb = convert_dpi(sign, 300.0, ConvertMode::Rgb);
+        assert!(rgb > cmyk && px(sign, rgb) <= CONVERT_MAX_PIXELS);
+    }
+
     /// #2220: a ring with a shadow converted to a bitmap went to the top
     /// of the layer, so its shadow covered the text that was above it.
     /// The picture takes the place of the topmost object it was made of.
@@ -5569,6 +9100,93 @@ mod tests {
         // One undo step gives the objects back in their places.
         app.undo();
         assert_eq!(order(&app), vec![below, pic, middle, above]);
+    }
+
+    /// Convert to Bitmap of an object with a drop shadow takes the whole
+    /// shadow: the picture was cut at the object's box, so the shadow's
+    /// part beyond it ended in a straight edge (#2351).
+    #[test]
+    fn convert_to_bitmap_keeps_the_whole_drop_shadow() {
+        let mut app = App::headless();
+        for id in app.selectable_ids() {
+            app.select(vec![id]);
+            app.delete_selection();
+        }
+        let circle = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.run(Command::SetFill {
+            shapes: vec![circle],
+            fill: Fill::Solid(Color::rgb8(220, 0, 30)),
+        });
+        let shadow = tracedraw_core::Shadow {
+            offset: tracedraw_core::geometry::Vec2::new(6.0, -6.0),
+            opacity: 0.8,
+            blur: 2.0,
+            ..Default::default()
+        };
+        app.run(Command::SetShadow {
+            shapes: vec![circle],
+            shadow: Some(shadow),
+        });
+        let object = app.doc().find_shape(circle).expect("circle").bounds();
+        let reach = shadow.bounds(object);
+        // The circle's own outline reaches past its path too (#2369).
+        let line = crate::interaction::outline_reach(
+            app.doc().find_shape(circle).expect("circle"),
+            Affine::IDENTITY,
+        );
+        app.select(vec![circle]);
+        // The size the dialog shows is that of this area.
+        let told = app.convert_to_bitmap_area().expect("area");
+        app.convert_to_bitmap(150.0, true);
+        let pic = app.selection[0];
+        let s = app.doc().find_shape(pic).expect("picture");
+        let ShapeKind::Bitmap {
+            rect,
+            width_px,
+            height_px,
+            png,
+            ..
+        } = &s.kind
+        else {
+            panic!("a bitmap");
+        };
+        let want = object.inflate(line, line).union(reach);
+        assert_eq!(
+            (
+                (told.width() / 25.4 * 150.0).ceil() as u32,
+                (told.height() / 25.4 * 150.0).ceil() as u32
+            ),
+            (*width_px, *height_px),
+            "the dialog tells the size of the bitmap made"
+        );
+        assert!(
+            (rect.x0 - want.x0).abs() < 1e-6
+                && (rect.y0 - want.y0).abs() < 1e-6
+                && (rect.x1 - want.x1).abs() < 1e-6
+                && (rect.y1 - want.y1).abs() < 1e-6,
+            "the picture covers {rect:?}, the object and its shadow {want:?}"
+        );
+        // The shadow shows past the object's box: below and right of it
+        // (y up), half way across the shadow's offset, there is ink.
+        let img = crate::bitmap_fx::decode(png).expect("png");
+        assert_eq!((img.width(), img.height()), (*width_px, *height_px));
+        let px = |x: f64, y: f64| {
+            let u = ((x - rect.x0) / rect.width() * *width_px as f64) as u32;
+            let v = ((rect.y1 - y) / rect.height() * *height_px as f64) as u32;
+            img.get_pixel(u.min(width_px - 1), v.min(height_px - 1))[3]
+        };
+        assert!(px(41.5, 20.0) > 40, "shadow right of the box");
+        assert!(px(20.0, -1.5) > 40, "shadow below the box");
+        assert_eq!(
+            px(rect.x0 + 0.1, rect.y1 - 0.1),
+            0,
+            "nothing in the far corner"
+        );
     }
 
     #[test]
@@ -5702,8 +9320,375 @@ mod tests {
         let (c, r) = (middle(&cmyk), middle(&rgb));
         assert_eq!(r, image::Rgba([0, 255, 0, 255]));
         assert_ne!(c, r, "the pixels go through the inks");
+        // The colour the green prints as (from the inks the bitmap keeps,
+        // in 8 bits each, #2381): the green through the inks and back.
         let expected = crate::bitmap_fx::through_cmyk(&image::RgbaImage::from_pixel(1, 1, r));
-        assert_eq!(c, *expected.get_pixel(0, 0));
+        let e = expected.get_pixel(0, 0);
+        for i in 0..4 {
+            assert!(
+                (i32::from(c[i]) - i32::from(e[i])).abs() <= 3,
+                "{c:?} {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn black_and_white_with_a_transparent_background_stays_one_bit() {
+        // #3204: Black and White with Transparent background ticked gave a
+        // grey PNG with alpha, which other programs open as grayscale.
+        use crate::bitmap_modes::{ConvertMode, ConvertOptions};
+        let o = ConvertOptions {
+            dpi: 72.0,
+            mode: ConvertMode::BlackWhite,
+            transparent: true,
+            ..Default::default()
+        };
+        assert!(!o.keeps_transparency());
+        assert!(ConvertOptions {
+            mode: ConvertMode::Grayscale,
+            ..o
+        }
+        .keeps_transparency());
+        let mut app = App::headless();
+        // An ellipse leaves its box's corners empty.
+        let id = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                arc: None,
+            })
+            .expect("ellipse");
+        app.run(Command::SetFill {
+            shapes: vec![id],
+            fill: Fill::Solid(Color::rgb8(0, 0, 0)),
+        });
+        app.select(vec![id]);
+        app.convert_to_bitmap_with(&o);
+        let s = app.selected_shapes().into_iter().next().expect("bitmap");
+        let ShapeKind::Bitmap { png, .. } = &s.kind else {
+            panic!("not a bitmap");
+        };
+        // IHDR: bit depth 1, colour type 0 (grey, no alpha).
+        assert_eq!((png[24], png[25]), (1, 0));
+        let img = crate::bitmap_fx::decode(png).expect("png");
+        assert_eq!(*img.get_pixel(0, 0), image::Rgba([255, 255, 255, 255]));
+        let mid = img.get_pixel(img.width() / 2, img.height() / 2);
+        assert_eq!(*mid, image::Rgba([0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn image_mode_grayscale_converts_the_bitmap() {
+        // #2330: Image > Mode > Grayscale (8-bit) only turned the pixels
+        // grey; the bitmap stayed RGB in the status bar and the Mode menu.
+        use crate::bitmap_fx::ColorMode;
+        let mut app = App::headless();
+        let img =
+            image::RgbaImage::from_fn(8, 4, |x, _| image::Rgba([(x * 30) as u8, 200, 40, 255]));
+        let png = crate::bitmap_fx::encode(&img).expect("png");
+        let id = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 8.0, 4.0),
+                width_px: 8,
+                height_px: 4,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("bitmap");
+        app.select(vec![id]);
+        let mode = |app: &App| {
+            let s = app.doc().find_shape(id).expect("bitmap");
+            let ShapeKind::Bitmap { png, .. } = &s.kind else {
+                panic!("a bitmap");
+            };
+            crate::bitmap_fx::mode_of(s.cmyk_bitmap, png)
+        };
+        assert_eq!(mode(&app), ColorMode::Rgb);
+        app.set_bitmap_mode(ColorMode::Grayscale);
+        assert_eq!(mode(&app), ColorMode::Grayscale);
+        let info = crate::ui::status::object_info(&app);
+        assert!(info.contains(&tr("convert_colors.gray")), "{info}");
+        let s = app.doc().find_shape(id).expect("bitmap");
+        let ShapeKind::Bitmap { png, .. } = &s.kind else {
+            panic!("a bitmap");
+        };
+        let p = *crate::bitmap_fx::decode(png)
+            .expect("pixels")
+            .get_pixel(3, 1);
+        assert!(p[0] == p[1] && p[1] == p[2], "{p:?}");
+        // One undo step back to RGB.
+        app.undo();
+        assert_eq!(mode(&app), ColorMode::Rgb);
+        // A CMYK bitmap turns grayscale too, no longer CMYK; RGB again
+        // stores three channels.
+        app.set_bitmap_mode(ColorMode::Cmyk);
+        assert_eq!(mode(&app), ColorMode::Cmyk);
+        app.set_bitmap_mode(ColorMode::Grayscale);
+        assert_eq!(mode(&app), ColorMode::Grayscale);
+        app.set_bitmap_mode(ColorMode::Rgb);
+        assert_eq!(mode(&app), ColorMode::Rgb);
+        let info = crate::ui::status::object_info(&app);
+        assert!(info.contains(&tr("convert_colors.rgb")), "{info}");
+    }
+
+    #[test]
+    fn image_mode_black_and_white_stores_a_one_bit_bitmap() {
+        // #2922: Image > Mode > Black and White (Halftone) left an RGB
+        // picture; it is a 1-bit bitmap now, named so on the status line
+        // and ticked in the Mode menu, and one undo step.
+        use crate::bitmap_fx::ColorMode;
+        let mut app = App::headless();
+        let img = image::RgbaImage::from_fn(120, 40, |x, _| {
+            let v = (x * 2) as u8;
+            image::Rgba([v, v, v, 255])
+        });
+        let png = crate::bitmap_fx::encode(&img).expect("png");
+        let id = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 120.0 * 25.4 / 300.0, 40.0 * 25.4 / 300.0),
+                width_px: 120,
+                height_px: 40,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("bitmap");
+        app.select(vec![id]);
+        let png_of = |app: &App| {
+            let s = app.doc().find_shape(id).expect("bitmap");
+            let ShapeKind::Bitmap { png, .. } = &s.kind else {
+                panic!("a bitmap");
+            };
+            (s.cmyk_bitmap, png.to_vec())
+        };
+        let (cmyk, before) = png_of(&app);
+        assert_eq!(crate::bitmap_fx::mode_of(cmyk, &before), ColorMode::Rgb);
+        app.black_and_white_bitmaps(&crate::bitmap_modes::BwSettings {
+            lpi: 35.0,
+            ..Default::default()
+        });
+        let (cmyk, after) = png_of(&app);
+        assert_eq!(
+            crate::bitmap_fx::mode_of(cmyk, &after),
+            ColorMode::BlackWhite
+        );
+        assert!(crate::bitmap_fx::png_is_black_white(&after));
+        let out = crate::bitmap_fx::decode(&after).expect("decodes");
+        assert_eq!(out.dimensions(), (120, 40));
+        assert!(out
+            .pixels()
+            .all(|p| p[0] == p[1] && p[1] == p[2] && (p[0] == 0 || p[0] == 255)));
+        let info = crate::ui::status::object_info(&app);
+        assert!(info.contains(&tr("dialog.convert_mode_bw")), "{info}");
+        app.undo();
+        assert_eq!(png_of(&app).1, before, "one undo step");
+    }
+
+    #[test]
+    fn image_mode_lab_and_indexed_convert_the_bitmap() {
+        // #2605: Image > Mode > Lab Color left the bitmap RGB; #2607:
+        // Indexed (8-bit) gave back an RGB bitmap, not one with a palette.
+        use crate::bitmap_fx::ColorMode;
+        let mut app = App::headless();
+        let img = image::RgbaImage::from_fn(16, 8, |x, y| {
+            image::Rgba([
+                (x * 15) as u8,
+                (y * 30) as u8,
+                90,
+                if x == 0 { 0 } else { 255 },
+            ])
+        });
+        let png = crate::bitmap_fx::encode(&img).expect("png");
+        let id = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 16.0, 8.0),
+                width_px: 16,
+                height_px: 8,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("bitmap");
+        app.select(vec![id]);
+        let png_of = |app: &App| {
+            let s = app.doc().find_shape(id).expect("bitmap");
+            let ShapeKind::Bitmap { png, .. } = &s.kind else {
+                panic!("a bitmap");
+            };
+            (s.cmyk_bitmap, png.to_vec())
+        };
+        let mode = |app: &App| {
+            let (cmyk, png) = png_of(app);
+            crate::bitmap_fx::mode_of(cmyk, &png)
+        };
+        app.set_bitmap_mode(ColorMode::Lab);
+        assert_eq!(mode(&app), ColorMode::Lab);
+        let info = crate::ui::status::object_info(&app);
+        assert!(info.contains(&tr("convert_colors.lab")), "{info}");
+        // The pixels survive the trip through Lab within rounding.
+        let lab = crate::bitmap_fx::decode(&png_of(&app).1).expect("pixels");
+        for (a, b) in lab.pixels().zip(img.pixels()) {
+            assert_eq!(a[3], b[3]);
+            for i in 0..3 {
+                assert!(
+                    (i32::from(a[i]) - i32::from(b[i])).abs() <= 1,
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        app.undo();
+        assert_eq!(mode(&app), ColorMode::Rgb);
+        // A CMYK bitmap made Lab is no longer CMYK.
+        app.set_bitmap_mode(ColorMode::Cmyk);
+        app.set_bitmap_mode(ColorMode::Lab);
+        assert_eq!(mode(&app), ColorMode::Lab, "no longer CMYK");
+        app.undo();
+        assert_eq!(mode(&app), ColorMode::Cmyk);
+        app.undo();
+        assert_eq!(mode(&app), ColorMode::Rgb);
+
+        // Indexed: a PNG with a palette (colour type 3), see-through
+        // pixels kept, every colour one of the palette's.
+        let settings = crate::bitmap_modes::PalettedSettings::default();
+        app.paletted_bitmaps(&settings);
+        assert_eq!(mode(&app), ColorMode::Paletted);
+        let (_, png) = png_of(&app);
+        assert!(crate::bitmap_fx::png_is_paletted(&png));
+        let info = crate::ui::status::object_info(&app);
+        assert!(info.contains(&tr("dialog.convert_mode_paletted")), "{info}");
+        let want = crate::bitmap_modes::paletted(&img, &settings);
+        let got = crate::bitmap_fx::decode(&png).expect("pixels");
+        for (g, w) in got.pixels().zip(want.pixels()) {
+            if w[3] == 0 {
+                assert_eq!(g[3], 0);
+            } else {
+                assert_eq!(g, w);
+            }
+        }
+        // RGB again stores three channels and no palette.
+        app.set_bitmap_mode(ColorMode::Rgb);
+        assert_eq!(mode(&app), ColorMode::Rgb);
+        assert!(!crate::bitmap_fx::png_is_paletted(&png_of(&app).1));
+        app.set_bitmap_mode(ColorMode::Lab);
+        app.set_bitmap_mode(ColorMode::Rgb);
+        assert!(!crate::bitmap_fx::png_is_lab(&png_of(&app).1));
+    }
+
+    #[test]
+    fn convert_to_bitmap_keeps_the_whole_thick_outline() {
+        // #2369: a circle with a thick outline came out cut at the
+        // circle's own box, the outer half of the outline gone.
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(10.0, 10.0, 30.0, 30.0),
+                arc: None,
+            })
+            .expect("circle");
+        let mut st = Stroke::new(Color::rgb8(0, 0, 0), 4.0);
+        st.scale_with_object = false;
+        app.run(Command::SetStroke {
+            shapes: vec![id],
+            stroke: Some(st.clone()),
+        });
+        app.select(vec![id]);
+        app.convert_to_bitmap(72.0, true);
+        let s = app.selected_shapes().into_iter().next().expect("bitmap");
+        let ShapeKind::Bitmap { png, .. } = &s.kind else {
+            panic!("not a bitmap");
+        };
+        let b = s.bounds();
+        // 2 mm of outline each way past the 20 mm circle.
+        assert!((b.width() - 24.0).abs() < 0.5, "{b:?}");
+        assert!((b.height() - 24.0).abs() < 0.5, "{b:?}");
+        assert!(
+            (b.x0 - 8.0).abs() < 0.5 && (b.y0 - 8.0).abs() < 0.5,
+            "{b:?}"
+        );
+        // The outline's outer edge is inside the picture: its edge pixels
+        // in the middle of each side are ink, not cut.
+        let img = crate::bitmap_fx::decode(png).expect("png");
+        let (w, h) = (img.width(), img.height());
+        for (x, y) in [(w / 2, 1), (w / 2, h - 2), (1, h / 2), (w - 2, h / 2)] {
+            assert!(img.get_pixel(x, y)[3] > 0, "ink at ({x}, {y})");
+        }
+        // An outline outside the path reaches its whole width out.
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 20.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rectangle");
+        st.position = tracedraw_core::OutlinePosition::Outside;
+        app.run(Command::SetStroke {
+            shapes: vec![id],
+            stroke: Some(st),
+        });
+        app.select(vec![id]);
+        app.convert_to_bitmap(72.0, true);
+        let b = app.selected_shapes()[0].bounds();
+        assert!((b.width() - 28.0).abs() < 0.5, "{b:?}");
+        assert!((b.height() - 18.0).abs() < 0.5, "{b:?}");
+    }
+
+    #[test]
+    fn convert_to_cmyk_bitmap_keeps_the_cmyk_values() {
+        // #2381: a red of C0 M100 Y100 K0 converted to a CMYK bitmap read
+        // C2 M99 Y96, the inks taken back from the screen pixels.
+        use crate::bitmap_modes::{ConvertMode, ConvertOptions};
+        for (c, m, y, k) in [(0.0, 1.0, 1.0, 0.0), (0.2, 0.5, 0.0, 0.3)] {
+            let mut app = App::headless();
+            let id = app
+                .new_shape(ShapeKind::Rect {
+                    rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("rectangle");
+            app.run(Command::SetFill {
+                shapes: vec![id],
+                fill: Fill::Solid(Color::Cmyk { c, m, y, k }),
+            });
+            app.select(vec![id]);
+            app.convert_to_bitmap_with(&ConvertOptions {
+                dpi: 72.0,
+                mode: ConvertMode::Cmyk,
+                transparent: false,
+                ..Default::default()
+            });
+            let s = app.selected_shapes().into_iter().next().expect("bitmap");
+            assert!(s.cmyk_bitmap);
+            let ShapeKind::Bitmap { png, .. } = &s.kind else {
+                panic!("not a bitmap");
+            };
+            let inks = s.picture_inks.as_deref().expect("the inks kept");
+            assert!(inks.fits(png.as_slice()));
+            // It shows as the vector did: the pixels the colour of the
+            // inks.
+            let img = crate::bitmap_fx::decode(png).expect("pixels");
+            let px = img.get_pixel(img.width() / 2, img.height() / 2);
+            let want = Color::Cmyk { c, m, y, k }.to_rgb8();
+            for i in 0..3 {
+                assert!(
+                    (i32::from(px[i]) - i32::from(want[i])).abs() <= 2,
+                    "{px:?} {want:?}"
+                );
+            }
+            let got = app.sample_color_at(Point::new(10.0, 10.0), false);
+            let Some(Color::Cmyk {
+                c: gc,
+                m: gm,
+                y: gy,
+                k: gk,
+            }) = got
+            else {
+                panic!("{got:?}");
+            };
+            for (a, b) in [(gc, c), (gm, m), (gy, y), (gk, k)] {
+                assert!(
+                    (a - b).abs() <= 1.0 / 255.0 + 1e-6,
+                    "{got:?} for {c} {m} {y} {k}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -6416,7 +10401,7 @@ mod clip_frame_tests {
 #[cfg(test)]
 mod symmetry_tests {
     use crate::app::App;
-    use tracedraw_core::geometry::Rect;
+    use tracedraw_core::geometry::{Rect, Shape as _};
     use tracedraw_core::live::Effect;
     use tracedraw_core::{ShapeId, ShapeKind};
 
@@ -6442,6 +10427,122 @@ mod symmetry_tests {
             Some(ShapeKind::Group { children }) => children.iter().map(|c| c.id).collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// Area Fill in a copy of a symmetry fills the same area on the
+    /// original, inside the symmetry, so every copy shows it filled, in
+    /// one undo step; in editing or not (#2998: only the area clicked was
+    /// filled).
+    #[test]
+    fn area_fill_in_a_symmetry_fills_every_copy() {
+        for editing in [true, false] {
+            let mut app = App::headless();
+            let a = rect(&mut app, Rect::new(10.0, 10.0, 30.0, 30.0));
+            app.run(tracedraw_core::Command::SetFill {
+                shapes: vec![a],
+                fill: tracedraw_core::Fill::None,
+            });
+            app.run(tracedraw_core::Command::SetStroke {
+                shapes: vec![a],
+                stroke: Some(tracedraw_core::Stroke::new(tracedraw_core::Color::BLACK, 0.2)),
+            });
+            app.select(vec![a]);
+            // The line at x = 30: the copy spans 30..50.
+            app.create_symmetry();
+            if !editing {
+                app.finish_symmetry_edit();
+            }
+            app.area_fill_mode = 1;
+            let depth = app.engine.history_labels().0.len();
+            app.area_fill_at(tracedraw_core::geometry::Point::new(40.0, 20.0));
+            assert_eq!(app.engine.history_labels().0.len(), depth + 1, "one step");
+            let sym = app
+                .doc()
+                .all_layers()
+                .flat_map(|l| &l.shapes)
+                .find(|s| s.effects.iter().any(|e| matches!(e, Effect::Symmetry { .. })))
+                .cloned()
+                .expect("the symmetry");
+            let ShapeKind::Group { children } = &sym.kind else {
+                panic!("a group: {:?}", sym.kind);
+            };
+            assert_eq!(children.len(), 2, "editing {editing}");
+            let filled = &children[1];
+            let b = filled.bounds();
+            assert!(
+                (b.x0 - 10.0).abs() < 0.5 && (b.x1 - 30.0).abs() < 0.5,
+                "on the original: {b:?}"
+            );
+            assert!(matches!(filled.fill, tracedraw_core::Fill::Solid(_)));
+            // Its mirror fills the copy clicked.
+            let ev = tracedraw_core::live::evaluate(&sym);
+            let copy = ev.above.iter().any(|m| {
+                let ShapeKind::Group { children } = &m.kind else {
+                    return false;
+                };
+                children.iter().any(|c| {
+                    let mb = (m.transform * c.transform * c.local_path()).bounding_box();
+                    matches!(c.fill, tracedraw_core::Fill::Solid(_))
+                        && (mb.x0 - 30.0).abs() < 0.5
+                        && (mb.x1 - 50.0).abs() < 0.5
+                })
+            });
+            assert!(copy, "editing {editing}");
+            let none_there = app
+                .doc()
+                .all_layers()
+                .flat_map(|l| &l.shapes)
+                .all(|s| s.bounds().x0 < 29.0);
+            assert!(none_there, "no area left on the copy");
+        }
+    }
+
+    /// Create New Symmetry with nothing selected: an empty symmetry about
+    /// the page's middle, in editing; what is drawn joins it and is
+    /// mirrored; finished empty it goes (#2995: an object had to be
+    /// selected first).
+    #[test]
+    fn a_new_symmetry_starts_empty_with_nothing_selected() {
+        let mut app = App::headless();
+        app.select(Vec::new());
+        let depth = app.engine.history_labels().0.len();
+        app.create_symmetry();
+        assert_eq!(app.engine.history_labels().0.len(), depth + 1, "one step");
+        let g = app.symmetry_edit.expect("editing the new symmetry");
+        assert!(has_symmetry(&app, g));
+        assert!(members(&app, g).is_empty());
+        let page = app.page_rect();
+        let (_, centre, angle, _) = app.edited_symmetry().expect("symmetry");
+        assert!((centre - page.center()).hypot() < 1e-9, "{centre:?}");
+        assert!((angle - 90.0).abs() < 1e-9);
+        // Drawn now: it joins the symmetry and its mirror is drawn.
+        let a = rect(&mut app, Rect::new(10.0, 10.0, 30.0, 30.0));
+        let g = app.symmetry_edit.expect("still editing");
+        assert_eq!(members(&app, g), vec![a]);
+        let sym = app.doc().find_shape(g).cloned().expect("group");
+        let ev = tracedraw_core::live::evaluate(&sym);
+        let mirrored = ev.above.iter().chain(ev.below.iter()).any(|m| {
+            let b = m.bounds();
+            (b.x1 - (2.0 * page.center().x - 10.0)).abs() < 0.01
+        });
+        assert!(mirrored, "{:?}", ev.above);
+        app.finish_symmetry_edit();
+        assert!(app.doc().find_shape(g).is_some());
+        // Started and finished with nothing drawn: nothing stays.
+        let groups = |app: &App| {
+            app.doc()
+                .all_layers()
+                .flat_map(|l| &l.shapes)
+                .filter(|s| matches!(s.kind, ShapeKind::Group { .. }))
+                .count()
+        };
+        let before = groups(&app);
+        app.select(Vec::new());
+        app.create_symmetry();
+        assert_eq!(groups(&app), before + 1);
+        app.finish_symmetry_edit();
+        assert_eq!(groups(&app), before);
+        assert!(app.selection.is_empty());
     }
 
     /// Several objects become one symmetry group in one step, each still
@@ -6675,6 +10776,28 @@ mod fit_page_tests {
     }
 }
 
+/// `spans` take the characters `text`: each run of characters removed or
+/// added is changed in place, so what stays keeps its formatting and an
+/// addition takes the formatting of the character before it.
+pub(crate) fn retext_keeping_styles(spans: &mut Vec<TextSpan>, text: &str) {
+    let old: Vec<char> = tracedraw_core::spans_text(spans).chars().collect();
+    let new: Vec<char> = text.chars().collect();
+    if old == new {
+        return;
+    }
+    let mut pos = 0;
+    for op in char_edits(&old, &new) {
+        match op {
+            CharEdit::Keep(n) => pos += n,
+            CharEdit::Remove(n) => tracedraw_core::spans_delete(spans, pos, pos + n),
+            CharEdit::Add(s) => {
+                tracedraw_core::spans_insert(spans, pos, &s);
+                pos += s.chars().count();
+            }
+        }
+    }
+}
+
 /// One step of turning one text into another (see [`char_edits`]).
 #[derive(Debug, Clone, PartialEq)]
 enum CharEdit {
@@ -6807,7 +10930,20 @@ mod text_dialog_tests {
             .expect("text");
         app.select(vec![id]);
         app.open_edit_text_dialog();
-        let Dialog::EditText { shape, text } = &app.dialog else {
+        assert!(app.show_dockers, "the properties docker is shown");
+        assert_eq!(
+            app.docker_tab,
+            crate::app::DockerTab::Properties,
+            "the docker follows the text being edited"
+        );
+        assert!(
+            !app.settings
+                .properties_closed
+                .iter()
+                .any(|s| s == "character"),
+            "the character section is open"
+        );
+        let Dialog::EditText { shape, text, .. } = &app.dialog else {
             panic!("no dialog: {:?}", std::mem::discriminant(&app.dialog));
         };
         assert_eq!((*shape, text.as_str()), (id, "Hello world"));
@@ -6851,5 +10987,62 @@ mod text_dialog_tests {
             out.textures_delta.clear();
         }
         assert!(matches!(app.dialog, Dialog::EditText { .. }));
+        // The box keeps each character's formatting and sets new
+        // formatting on a part (#2366): "world!" made italic and 30 pt.
+        let Dialog::EditText { spans, .. } = &app.dialog else {
+            panic!("no dialog");
+        };
+        assert_eq!(spans.len(), 2);
+        assert!(spans[0].bold && !spans[1].bold);
+        let mut spans = spans.clone();
+        tracedraw_core::spans_apply(&mut spans, 10, 16, |s| {
+            s.italic = true;
+            s.size_pt = 30.0;
+        });
+        crate::ops2::retext_keeping_styles(&mut spans, "Hello big world!?");
+        app.set_text_spans(id, spans);
+        let ShapeKind::Text { spans, .. } = app.doc().find_shape(id).expect("text").kind.clone()
+        else {
+            panic!("text");
+        };
+        let styled: Vec<(String, bool, bool, f64)> = spans
+            .iter()
+            .map(|s| (s.text.clone(), s.bold, s.italic, s.size_pt))
+            .collect();
+        assert_eq!(
+            styled,
+            vec![
+                ("Hello big ".to_string(), true, false, 20.0),
+                ("world!?".to_string(), false, true, 30.0)
+            ]
+        );
+        assert_eq!(app.engine.undo_label(), Some("Edit Text"));
+
+        // The character formatting controls of Edit Text applied to a span.
+        let mut spans = spans.clone();
+        tracedraw_core::spans_apply(&mut spans, 0, 5, |s| {
+            s.outline = Some(tracedraw_core::Stroke::new(
+                tracedraw_core::Color::rgb8(0, 0, 255),
+                0.4,
+            ));
+            s.tracking_pct = 10.0;
+            s.width_pct = 110.0;
+            s.position = tracedraw_core::TextPosition::Superscript;
+            s.all_caps = true;
+            s.background = Some(tracedraw_core::Fill::Solid(tracedraw_core::Color::rgb8(
+                255, 255, 0,
+            )));
+        });
+        app.set_text_spans(id, spans);
+        let ShapeKind::Text { spans, .. } = app.doc().find_shape(id).expect("text").kind.clone()
+        else {
+            panic!("text");
+        };
+        assert_eq!(spans[0].outline.as_ref().map(|o| o.width), Some(0.4));
+        assert_eq!(spans[0].tracking_pct, 10.0);
+        assert_eq!(spans[0].width_pct, 110.0);
+        assert_eq!(spans[0].position, tracedraw_core::TextPosition::Superscript);
+        assert!(spans[0].all_caps);
+        assert!(spans[0].background.is_some());
     }
 }

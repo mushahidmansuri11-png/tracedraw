@@ -13,7 +13,8 @@ use tracedraw_core::painterly::{Painterly, PainterlyBrush};
 use tracedraw_core::{Color, Command, Fill, Shape, ShapeId, ShapeKind, Stroke};
 
 /// The tool's brush and size for new strokes.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PainterlySettings {
     pub brush: Painterly,
     /// Brush size (the outline width), mm.
@@ -28,6 +29,10 @@ impl Default for PainterlySettings {
         }
     }
 }
+
+/// How wide a brushstroke drawn with a pen is at no pressure, as a share
+/// of the brush size (#883).
+pub const PEN_FLOOR: f64 = 0.15;
 
 /// i18n keys of the picker's groups.
 pub const GROUPS: [&str; 3] = [
@@ -79,7 +84,19 @@ impl App {
             },
         );
         shape.fill = Fill::None;
-        shape.stroke = Some(self.painterly_stroke(None, id));
+        let mut stroke = self.painterly_stroke(None, id);
+        // Drawn with a pen: the brush follows its pressure along the
+        // stroke (#883); the mouse keeps it even.
+        if let Some(pen) = self
+            .pen_pressures(points)
+            .and_then(|pr| crate::pen::PressureProfile::new(points, pr))
+        {
+            stroke.widths =
+                pen.width_nodes(crate::pen::FREEHAND_NODES, stroke.width, PEN_FLOOR, &|_| {
+                    1.0
+                });
+        }
+        shape.stroke = Some(stroke);
         shape.name = Some(tr("painterly.object_name"));
         self.run(Command::AddShape { layer, shape });
         self.selection = vec![id];
@@ -102,6 +119,20 @@ impl App {
                 stroke.painterly.as_mut(),
             ) {
                 new.seed = old.seed;
+                // A pen's pressure stays with the stroke, scaled to the
+                // new size (#883).
+                if let Some(base) = s.stroke.as_ref().filter(|b| b.width > 1e-9) {
+                    let k = stroke.width / base.width;
+                    stroke.widths = base
+                        .widths
+                        .iter()
+                        .map(|n| tracedraw_core::style::WidthNode {
+                            at: n.at,
+                            left: n.left * k,
+                            right: n.right * k,
+                        })
+                        .collect();
+                }
             }
             self.run(Command::SetStroke {
                 shapes: vec![s.id],
@@ -205,7 +236,7 @@ pub fn painterly_bar(app: &mut App, ui: &mut egui::Ui) {
     crate::ui::propbar::sep(ui);
     let has = app.selection_has_brushstroke();
     if ui
-        .add_enabled(has, egui::Button::new(tr("painterly.clear")))
+        .add_enabled(has, crate::ui::btn_icons::Ib::new("painterly.clear"))
         .clicked()
     {
         app.clear_brushstroke();

@@ -14,6 +14,7 @@
 //! nothing selected it sets the fill of new objects. See
 //! docs/behavior/gradient-fill.md.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::fill_tool::{fountain_handles, moved_nodes, FountainHandle};
 use crate::i18n::tr;
@@ -374,14 +375,16 @@ fn uniform(ui: &mut Ui, st: &mut EditFillState) {
                 crate::ui::color_picker::model_list(ui, egui::Id::new("edit_fill_model"), c);
             });
             let mut m = c.convert_to(crate::ui::color_picker::edit_model(*c));
-            if crate::ui::color_docker::sliders(ui, &mut m) {
+            // HEX shows the code alone, in the field under (#2606).
+            let hex =
+                crate::ui::color_picker::shows_hex(ui.ctx(), egui::Id::new("edit_fill_model"), *c);
+            if !hex && crate::ui::color_docker::sliders(ui, &mut m) {
                 *c = m;
             }
-            ui.label(
-                egui::RichText::new(c.to_hex())
-                    .monospace()
-                    .color(Tokens::text_dim()),
-            );
+            // The code shown can be typed over or pasted (#2606).
+            if crate::ui::color_picker::hex_field(ui, egui::Id::new("edit_fill_hex"), c) {
+                st.hue = crate::ui::color_picker::viewer_point(*c).0;
+            }
         });
     });
 }
@@ -865,6 +868,12 @@ fn band(ui: &mut Ui, f: &mut Fountain, node: &mut usize) {
     } else if resp.drag_started() || resp.clicked() {
         if let Some(i) = at.and_then(hit) {
             *node = i;
+            // Alt and a drag: the node is copied and the copy moves.
+            if resp.drag_started() && ui.input(|i| i.modifiers.alt) {
+                if let Some(j) = duplicate_node(f, i) {
+                    *node = j;
+                }
+            }
         }
     }
     if resp.dragged() {
@@ -874,7 +883,7 @@ fn band(ui: &mut Ui, f: &mut Fountain, node: &mut usize) {
     }
     ui.horizontal(|ui| {
         if ui
-            .button(tr("edit_fill.reverse"))
+            .ibutton("edit_fill.reverse")
             .rich_tip(tr("edit_fill.reverse_tip"))
             .clicked()
         {
@@ -909,6 +918,17 @@ pub fn add_node(f: &mut Fountain, t: f64) -> Option<usize> {
         },
     );
     Some(i)
+}
+
+/// Copy node `i` to the same place, as a node between the ends (a copy
+/// of the end goes just before it); the copy's index. Pulled apart, the
+/// two make a band of one colour; set against a neighbour, a hard edge.
+pub fn duplicate_node(f: &mut Fountain, i: usize) -> Option<usize> {
+    let n = f.stops.len();
+    let s = *f.stops.get(i)?;
+    let j = if i + 1 == n { i } else { i + 1 };
+    f.stops.insert(j, s);
+    Some(j)
 }
 
 /// Move node `i` to `t`, kept between its neighbours (the ends stay).
@@ -1073,7 +1093,7 @@ fn transform(ui: &mut Ui, f: &mut Fountain, b: GRect) {
     if f.handles.is_some() {
         // Nodes placed with Interactive Fill: back to the angle and centre.
         if ui
-            .button(tr("edit_fill.reset_nodes"))
+            .ibutton("edit_fill.reset_nodes")
             .rich_tip(tr("edit_fill.reset_nodes_tip"))
             .clicked()
         {

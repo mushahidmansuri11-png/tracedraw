@@ -3,6 +3,7 @@
 //! deformations (smear, twirl, smooth). All work on flattened polylines
 //! and return new paths; the results are baked, not kept live.
 
+use crate::geometry::Shape as _;
 use crate::geometry::{BezPath, PathEl, Point, Vec2};
 
 /// Resample the first subpath of a path into `n` evenly spaced points.
@@ -82,36 +83,32 @@ pub fn blend(a: &BezPath, b: &BezPath, steps: usize, samples: usize) -> Vec<BezP
 /// [`blend`] with the steps at the places `ts` (0 is `a`, 1 is `b`).
 pub fn blend_at(a: &BezPath, b: &BezPath, ts: &[f64], samples: usize) -> Vec<BezPath> {
     // Outlines of several parts (letters, shapes with holes) morph part by
-    // part: the n-th part of one into the n-th part of the other, in
-    // order; a part without a partner grows from, or shrinks to, a point
-    // at its own centre. One polygon through every part would join them
-    // into a tangle.
-    let parts = |p: &BezPath| -> Vec<BezPath> {
-        subpaths(p)
-            .into_iter()
-            .map(|(sp, _)| sp)
-            .filter(|sp| sp.elements().len() > 1)
-            .collect()
-    };
-    let (ka, kb) = (parts(a), parts(b));
-    if ka.len() > 1 || kb.len() > 1 {
-        let n = ka.len().max(kb.len());
+    // part: see [`part_pairs`]. One polygon through every part would join
+    // them into a tangle.
+    if let Some(pairs) = part_pairs(a, b) {
         let per = (samples / 2).clamp(24, 96);
         let mut out = vec![BezPath::new(); ts.len()];
-        for i in 0..n {
-            let (x, y) = match (ka.get(i), kb.get(i)) {
-                (Some(x), Some(y)) => (x.clone(), y.clone()),
-                (Some(x), None) => (x.clone(), point_path(x)),
-                (None, Some(y)) => (point_path(y), y.clone()),
-                (None, None) => continue,
-            };
+        for (x, y, hole) in pairs {
             for (k, step) in blend_one(&x, &y, ts, per).into_iter().enumerate() {
                 if let Some(o) = out.get_mut(k) {
+                    // Outer outlines all wind one way and holes the other:
+                    // grown parts that overlap join and holes stay open.
+                    let step = if (step.area() < 0.0) != hole {
+                        step.reverse_subpaths()
+                    } else {
+                        step
+                    };
                     o.extend(step.elements().iter().copied());
                 }
             }
         }
-        return out;
+        // Parts grown over each other joined into one outline, so the
+        // steps fill by the even-odd rule as curves do and their outlines
+        // do not cross inside them.
+        return out
+            .iter()
+            .map(crate::shaping::nonzero_as_even_odd)
+            .collect();
     }
     blend_one(a, b, ts, samples)
 }
@@ -541,6 +538,114 @@ fn point_path(p: &BezPath) -> BezPath {
     out
 }
 
+/// The closed parts of an outline (open lines of one node left out),
+/// each with whether it is a hole: inside an odd number of the others.
+fn outline_parts(p: &BezPath) -> Vec<(BezPath, bool)> {
+    let parts: Vec<BezPath> = subpaths(p)
+        .into_iter()
+        .map(|(sp, _)| sp)
+        .filter(|sp| sp.elements().len() > 1)
+        .collect();
+    let first = |sp: &BezPath| match sp.elements().first() {
+        Some(PathEl::MoveTo(q)) => Some(*q),
+        _ => None,
+    };
+    (0..parts.len())
+        .map(|i| {
+            let depth = first(&parts[i]).map_or(0, |q| {
+                parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, o)| *j != i && o.winding(q) != 0)
+                    .count()
+            });
+            (parts[i].clone(), depth % 2 == 1)
+        })
+        .collect()
+}
+
+/// The outline in `outers` (by index) that holds `hole`: the smallest
+/// one around its first node.
+fn holder(outers: &[BezPath], hole: &BezPath) -> Option<usize> {
+    let Some(PathEl::MoveTo(q)) = hole.elements().first() else {
+        return None;
+    };
+    outers
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.winding(*q) != 0)
+        .min_by(|x, y| {
+            x.1.area()
+                .abs()
+                .partial_cmp(&y.1.area().abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+}
+
+/// The pairs of parts two outlines of several parts (letters, shapes
+/// with holes) morph between, each with whether it is a hole, or `None`
+/// when both are of one part. The outer outlines pair in order; when
+/// one side has a single outer outline and the other several (a
+/// rectangle into the outlines of a word), the single one morphs into
+/// each of them, so the first steps are the rectangle and the word
+/// grows out of it letter by letter. Otherwise an outer outline
+/// without a partner grows from, or shrinks to, a point at its own
+/// centre. The holes of two paired outlines pair in order, and a hole
+/// without a partner opens from, or closes to, a point at its own
+/// centre, so a rectangle blended into a letter with a counter (A, O)
+/// keeps the counter open in the steps near the letter.
+fn part_pairs(a: &BezPath, b: &BezPath) -> Option<Vec<(BezPath, BezPath, bool)>> {
+    let (pa, pb) = (outline_parts(a), outline_parts(b));
+    if pa.len() <= 1 && pb.len() <= 1 {
+        return None;
+    }
+    let split = |parts: Vec<(BezPath, bool)>| {
+        let (holes, outers): (Vec<_>, Vec<_>) = parts.into_iter().partition(|(_, h)| *h);
+        let outers: Vec<BezPath> = outers.into_iter().map(|(o, _)| o).collect();
+        let mut held = vec![Vec::new(); outers.len()];
+        let mut loose = Vec::new();
+        for (h, _) in holes {
+            match holder(&outers, &h) {
+                Some(i) => held[i].push(h),
+                None => loose.push(h),
+            }
+        }
+        (outers, held, loose)
+    };
+    let (oa, ha, la) = split(pa);
+    let (ob, hb, lb) = split(pb);
+    // Which outer outline of `a` pairs with which of `b`.
+    let index: Vec<(Option<usize>, Option<usize>)> = if oa.len() == 1 && ob.len() > 1 {
+        (0..ob.len()).map(|j| (Some(0), Some(j))).collect()
+    } else if ob.len() == 1 && oa.len() > 1 {
+        (0..oa.len()).map(|i| (Some(i), Some(0))).collect()
+    } else {
+        (0..oa.len().max(ob.len()))
+            .map(|i| ((i < oa.len()).then_some(i), (i < ob.len()).then_some(i)))
+            .collect()
+    };
+    let none = Vec::new();
+    let mut out = Vec::new();
+    let mut pair = |x: Option<&BezPath>, y: Option<&BezPath>, hole: bool| match (x, y) {
+        (Some(x), Some(y)) => out.push((x.clone(), y.clone(), hole)),
+        (Some(x), None) => out.push((x.clone(), point_path(x), hole)),
+        (None, Some(y)) => out.push((point_path(y), y.clone(), hole)),
+        (None, None) => {}
+    };
+    for (i, j) in index {
+        pair(i.map(|i| &oa[i]), j.map(|j| &ob[j]), false);
+        let (xh, yh) = (i.map_or(&none, |i| &ha[i]), j.map_or(&none, |j| &hb[j]));
+        for k in 0..xh.len().max(yh.len()) {
+            pair(xh.get(k), yh.get(k), true);
+        }
+    }
+    for k in 0..la.len().max(lb.len()) {
+        pair(la.get(k), lb.get(k), true);
+    }
+    Some(out)
+}
+
 /// The most nodes a step of a blend paired by shape may have (both
 /// outlines' nodes together); with more, the steps are polygons through
 /// points spread along the outlines, so huge outlines keep blends light.
@@ -715,6 +820,16 @@ fn shape_paired_nodes(
         // Reversed, the run still starts at the first node.
         rb[1..].reverse();
     }
+    // Two polygons of as many corners (a rectangle and a rectangle of
+    // other proportions) pair corner for corner, b started at the corner
+    // that best fits a's first, so every step keeps the corners: paired
+    // by share of length they would cut each other's sides (#3223).
+    if sa.len() == sb.len() && sa.iter().chain(&sb).all(|s| s.line) {
+        if let Some(k) = corner_shift(&sa, &sb) {
+            sb.rotate_left(k);
+            return Some((sa, sb));
+        }
+    }
     // Each run about its centre, at unit size.
     let normal = |r: &[Point]| -> Option<Vec<Vec2>> {
         let n = r.len() as f64;
@@ -811,6 +926,30 @@ fn shape_paired_nodes(
     let sa = cut_at(&sa, &ma, &cut_a);
     let sb = cut_at(&sb, &mb, &cut_b);
     (sa.len() == sb.len()).then_some((sa, sb))
+}
+
+/// How far to turn `b`'s corners (the starts of its segments) so they
+/// best fit `a`'s, both taken about their own centre at unit size.
+/// `None` when either has no size.
+fn corner_shift(a: &[Seg], b: &[Seg]) -> Option<usize> {
+    let normal = |s: &[Seg]| -> Option<Vec<Vec2>> {
+        let n = s.len() as f64;
+        let c = Point::new(
+            s.iter().map(|g| g.p0.x).sum::<f64>() / n,
+            s.iter().map(|g| g.p0.y).sum::<f64>() / n,
+        );
+        let size = (s.iter().map(|g| (g.p0 - c).hypot2()).sum::<f64>() / n).sqrt();
+        (size.is_finite() && size > 1e-12).then(|| s.iter().map(|g| (g.p0 - c) / size).collect())
+    };
+    let (na, nb) = (normal(a)?, normal(b)?);
+    let m = na.len();
+    (0..m)
+        .map(|k| {
+            let cost: f64 = (0..m).map(|i| (na[i] - nb[(i + k) % m]).hypot2()).sum();
+            (k, cost)
+        })
+        .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(k, _)| k)
 }
 
 /// Parallel extrusion: side faces from each edge toward `depth` offset.
@@ -1031,6 +1170,9 @@ const SMUDGE_CORE: f64 = 0.5;
 /// an eighth of the radius shifts neighbouring points by at most three
 /// eighths of their distance: the outline never folds over itself.
 const SMUDGE_STEP: f64 = 0.125;
+/// How far behind the nib's centre, as a share of its radius, Smudge's
+/// push eases out (#2546).
+const SMUDGE_BEHIND: f64 = 0.1;
 /// How many small moves one call makes at most (a move longer than
 /// that many steps is made in longer ones).
 const SMUDGE_MAX_STEPS: usize = 2048;
@@ -1053,6 +1195,29 @@ const SMUDGE_MAX_STEPS: usize = 2048;
 /// behind the centre and a slow one, smoothed at every event, hardly
 /// moved the outline (#2228).
 pub fn smudge(path: &BezPath, from: Point, to: Point, radius: f64, pressure: f64) -> BezPath {
+    smudge_way(path, from, to, radius, pressure, false)
+}
+
+/// Smudge on the way back: a move of a stroke that turns back against
+/// the way it went out (see [`smudge`]). The outline the stroke drew
+/// out is behind the nib's centre now, and it comes back with the nib:
+/// the nib carries the outline on both sides of its centre, so pushing
+/// an edge out and dragging back over the same path in one stroke
+/// brings it back near where it was (#2710). The outline behind the
+/// nib at the start of a stroke still stays (#2546): only the way back
+/// carries it.
+pub fn smudge_back(path: &BezPath, from: Point, to: Point, radius: f64, pressure: f64) -> BezPath {
+    smudge_way(path, from, to, radius, pressure, true)
+}
+
+fn smudge_way(
+    path: &BezPath,
+    from: Point,
+    to: Point,
+    radius: f64,
+    pressure: f64,
+    back: bool,
+) -> BezPath {
     let delta = to - from;
     let len = delta.hypot();
     let usable = from.is_finite()
@@ -1080,11 +1245,27 @@ pub fn smudge(path: &BezPath, from: Point, to: Point, radius: f64, pressure: f64
             u * u * (3.0 - 2.0 * u)
         }
     };
+    // The nib pushes what lies before it: the outline behind its centre
+    // stays where it is, easing in over a tenth of the radius, so a stroke
+    // from inside a shape draws its edge out and one from outside dents
+    // it, and the rest of the object is not dragged along (#2546).
+    let dir = delta / len;
+    let ahead = |along: f64| -> f64 {
+        let fade = radius * SMUDGE_BEHIND;
+        if back || along >= 0.0 {
+            1.0
+        } else if along <= -fade {
+            0.0
+        } else {
+            let u = (along + fade) / fade;
+            u * u * (3.0 - 2.0 * u)
+        }
+    };
     // The stretch the nib passes over: a circle round the middle of the
     // move that holds the nib at both ends.
     let middle = from.midpoint(to);
     brush_runs(path, middle, radius + len / 2.0, |run, closed| {
-        let mut pts = densify(run, max_len);
+        let mut pts = sampled(run, max_len);
         for k in 0..steps {
             // The sides of the tongue stretch as its end goes on: keep
             // their points close, every few moves.
@@ -1092,34 +1273,151 @@ pub fn smudge(path: &BezPath, from: Point, to: Point, radius: f64, pressure: f64
                 pts = spaced(&pts, max_len);
             }
             let c = from + step * k as f64;
+            // The front that pushes goes as far as the pressure lets the
+            // outline follow.
+            let front = from + step * (k as f64 * pressure);
             let reach = kurbo::Rect::from_points(c, c).inflate(radius, radius);
             for q in &mut pts {
-                if reach.contains(*q) {
-                    let w = carried((*q - c).hypot());
+                if reach.contains(q.at) {
+                    let w = carried((q.at - c).hypot()) * ahead((q.at - front).dot(dir));
                     if w > 0.0 {
-                        *q += step * (w * pressure);
+                        q.at += step * (w * pressure);
+                        q.moved = true;
                     }
                 }
             }
         }
-        fewer_curves(&crate::geometry::smooth_path(&pts, closed))
+        rebuild_moved(run, &pts, closed)
     })
 }
 
+/// A point of a stretch Smudge works on: where it is, where it lay on
+/// the stretch (segment and parameter, for the points sampled from it),
+/// and whether the nib moved it.
+#[derive(Clone, Copy)]
+struct Carried {
+    at: Point,
+    on: Option<(usize, f64)>,
+    moved: bool,
+}
+
+/// Points along `run`'s segments no more than about `max_len` apart,
+/// each with the segment and parameter it lies at, the end included.
+fn sampled(run: &BezPath, max_len: f64) -> Vec<Carried> {
+    use kurbo::{ParamCurve as _, ParamCurveArclen as _};
+    let segs: Vec<kurbo::PathSeg> = run.segments().collect();
+    let mut out = Vec::new();
+    for (i, seg) in segs.iter().enumerate() {
+        let len = seg.arclen(0.01);
+        let n = if len.is_finite() {
+            ((len / max_len.max(0.05)).ceil() as usize).clamp(1, 4096)
+        } else {
+            1
+        };
+        for k in 0..n {
+            let t = k as f64 / n as f64;
+            out.push(Carried {
+                at: seg.eval(t),
+                on: Some((i, t)),
+                moved: false,
+            });
+        }
+    }
+    if let Some(last) = segs.last() {
+        out.push(Carried {
+            at: last.end(),
+            on: Some((segs.len() - 1, 1.0)),
+            moved: false,
+        });
+    }
+    out
+}
+
+/// `run` with only the stretch of `pts` the nib moved drawn again as
+/// smooth curves: the outline before the first point it moved and after
+/// the last stays exactly as it was. Smoothing and refitting the whole
+/// stretch at every pointer event let the outline beside the nib creep
+/// and wobble, the more the slower the stroke (#2546).
+fn rebuild_moved(run: &BezPath, pts: &[Carried], closed: bool) -> BezPath {
+    use kurbo::ParamCurve as _;
+    let all = |pts: &[Carried]| pts.iter().map(|q| q.at).collect::<Vec<_>>();
+    let (Some(first), Some(last)) = (
+        pts.iter().position(|q| q.moved),
+        pts.iter().rposition(|q| q.moved),
+    ) else {
+        return run.clone();
+    };
+    // The points the curve is held at: the last sampled point before the
+    // moved stretch and the first after it.
+    let a = (0..first)
+        .rev()
+        .find(|&i| pts.get(i).is_some_and(|q| q.on.is_some()));
+    let b = (last + 1..pts.len()).find(|&i| pts.get(i).is_some_and(|q| q.on.is_some()));
+    let (Some(a), Some(b)) = (a, b) else {
+        // The nib moved an end of the stretch: it is all drawn again.
+        return fewer_curves(&crate::geometry::smooth_path(&all(pts), closed));
+    };
+    let segs: Vec<kurbo::PathSeg> = run.segments().collect();
+    let (Some((ia, ta)), Some((ib, tb))) =
+        (pts.get(a).and_then(|q| q.on), pts.get(b).and_then(|q| q.on))
+    else {
+        return run.clone();
+    };
+    let mut out = BezPath::new();
+    let Some(start) = segs.first().map(|s| s.start()) else {
+        return run.clone();
+    };
+    out.move_to(start);
+    for seg in segs.iter().take(ia) {
+        out.push(seg.as_path_el());
+    }
+    if ta > 0.0 {
+        if let Some(seg) = segs.get(ia) {
+            out.push(seg.subsegment(0.0..ta).as_path_el());
+        }
+    }
+    let middle = fewer_curves(&crate::geometry::smooth_path(&all(&pts[a..=b]), false));
+    out.extend(
+        middle
+            .elements()
+            .iter()
+            .filter(|e| !matches!(e, PathEl::MoveTo(_)))
+            .copied(),
+    );
+    if tb < 1.0 {
+        if let Some(seg) = segs.get(ib) {
+            out.push(seg.subsegment(tb..1.0).as_path_el());
+        }
+    }
+    for seg in segs.iter().skip(ib + 1) {
+        out.push(seg.as_path_el());
+    }
+    if closed {
+        out.close_path();
+    }
+    out
+}
+
 /// `pts` with points put in so that no two neighbours are more than
-/// `max_len` apart.
-fn spaced(pts: &[Point], max_len: f64) -> Vec<Point> {
+/// `max_len` apart (the new ones lie on no segment of the stretch and
+/// count as moved when either neighbour was).
+fn spaced(pts: &[Carried], max_len: f64) -> Vec<Carried> {
     let max_len = max_len.max(0.05);
     let mut out = Vec::with_capacity(pts.len());
     for w in pts.windows(2) {
-        let len = (w[1] - w[0]).hypot();
+        let len = (w[1].at - w[0].at).hypot();
         let n = if len.is_finite() {
             ((len / max_len).ceil() as usize).clamp(1, 4096)
         } else {
             1
         };
-        for k in 0..n {
-            out.push(w[0].lerp(w[1], k as f64 / n as f64));
+        out.push(w[0]);
+        for k in 1..n {
+            out.push(Carried {
+                at: w[0].at.lerp(w[1].at, k as f64 / n as f64),
+                on: None,
+                moved: w[0].moved || w[1].moved,
+            });
         }
     }
     if let Some(l) = pts.last() {
@@ -1129,8 +1427,14 @@ fn spaced(pts: &[Point], max_len: f64) -> Vec<Point> {
 }
 
 /// Rotate points within `radius` of `at` by up to `angle` (Twirl tool).
+/// The stretch in reach is measured into points a sixth of the nib apart
+/// for a small turn and closer the more it turns, `radius / 6 / (1 +
+/// |angle|)`, so neighbours stay about as far apart once turned: a hold
+/// that twirls the outline round several times (#2640) still comes back
+/// as a smooth spiral, not a few points joined round the centre.
 pub fn twirl(path: &BezPath, at: Point, angle: f64, radius: f64) -> BezPath {
-    brush_each(path, at, radius, radius / 6.0, false, |pts, _| {
+    let spacing = radius / 6.0 / (1.0 + angle.abs().min(TWIRL_MAX_ANGLE));
+    brush_each(path, at, radius, spacing, false, |pts, _| {
         pts.into_iter()
             .map(|p| {
                 let v = p - at;
@@ -1145,6 +1449,10 @@ pub fn twirl(path: &BezPath, at: Point, angle: f64, radius: f64) -> BezPath {
             .collect()
     })
 }
+
+/// The turn (radians) past which [`twirl`] measures its points no
+/// closer: about twelve turns.
+const TWIRL_MAX_ANGLE: f64 = 75.0;
 
 /// Smooth tool: the stretch of the curve within the nib's reach is
 /// measured into close points (half a millimetre apart), each eased
@@ -1314,6 +1622,39 @@ pub fn roughen_stroke(
     amount: f64,
     spacing: f64,
 ) -> BezPath {
+    roughen_stroke_edge(base, centers, radius, amount, spacing, RoughEdge::Jagged)
+}
+
+/// The edge the Roughen tool makes where the nib goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum RoughEdge {
+    /// Spikes in and out at random, joined by straight lines.
+    #[default]
+    Jagged,
+    /// Sharp points sticking out of the shape, every other point pushed
+    /// out and the ones between left on the outline.
+    Thorns,
+    /// Points pulled into the shape with round lobes between them that
+    /// come back out to the outline, as the edge of a petal or a doily.
+    Petals,
+    /// Soft waves in and out at random, the outline staying smooth.
+    Crumple,
+}
+
+/// [`roughen_stroke`] with the edge `edge`: Jagged as there; Thorns and
+/// Petals push away from and into the shape (a closed subpath's inside,
+/// else away from the nib's centre), Thorns at every other point with
+/// straight lines, Petals at every point with lobes as tall as the push
+/// between them; Crumple pushes in or out at random like Jagged with
+/// the outline going smoothly through the pushed points.
+pub fn roughen_stroke_edge(
+    base: &BezPath,
+    centers: &[Point],
+    radius: f64,
+    amount: f64,
+    spacing: f64,
+    edge: RoughEdge,
+) -> BezPath {
     use crate::geometry::Shape as _;
     use kurbo::{ParamCurve as _, ParamCurveArclen as _, ParamCurveDeriv as _, PathSeg};
     let spacing = if spacing.is_finite() {
@@ -1358,6 +1699,14 @@ pub fn roughen_stroke(
         }
         best
     };
+    // The nearest nib's centre to a place.
+    let nearest = |p: Point| -> Point {
+        centers
+            .iter()
+            .copied()
+            .min_by(|a, b| (p - *a).hypot2().total_cmp(&(p - *b).hypot2()))
+            .unwrap_or(p)
+    };
     // Whether a place lies within a nib of the box `b`.
     let near = |b: kurbo::Rect| -> bool {
         let (x0, y0) = cell_of(Point::new(b.x0 - radius, b.y0 - radius));
@@ -1381,72 +1730,135 @@ pub fn roughen_stroke(
             seg.eval((t + 1e-4).min(1.0)) - seg.eval((t - 1e-4).max(0.0))
         }
     };
-    let mut out = BezPath::new();
+    // The subpaths in their order, each with whether the stroke made it
+    // jagged (closed ones only).
+    let mut pieces: Vec<(BezPath, bool)> = Vec::new();
     for (sub, closed) in subpaths(base) {
-        if !meets(sub.bounding_box()) {
-            out.extend(sub.elements().iter().copied());
+        // A closed piece no bigger than the spikes (the bits a crossed
+        // outline leaves when it is cleaned up, below) is left as it is:
+        // spikes as tall as itself only shattered it into more such bits
+        // every stroke.
+        let b = sub.bounding_box();
+        let tiny = closed && b.width().max(b.height()) < amount.abs();
+        if tiny || !meets(b) {
+            pieces.push((sub, false));
             continue;
         }
         let Some(start) = sub.elements().iter().find_map(|e| match e {
             PathEl::MoveTo(p) => Some(*p),
             _ => None,
         }) else {
-            out.extend(sub.elements().iter().copied());
+            pieces.push((sub, false));
             continue;
         };
         let mut els: Vec<PathEl> = vec![PathEl::MoveTo(start)];
+        // The way the outline runs at a place, taken between the places
+        // before and after it that lie `span` away in a straight line
+        // rather than at the place itself: on an outline a stroke has
+        // already made jagged, the local direction swings with every
+        // spike, and pushes along those swung normals crossed the outline
+        // over itself, which the fill then showed as white slivers over
+        // the object (#2229).
+        let span = spacing.max(amount.abs()) * 2.0;
+        let way = Polyline::of(&sub, closed);
         // Arc length from the subpath's start: where the segment starts
         // and where the next point falls.
         let mut s0 = 0.0;
         let mut next = spacing;
+        // The last pushed point, its lobe's pull and the outline's way
+        // there, while a run of pushed points goes on.
+        let mut prev: Option<(Point, Vec2, Vec2)> = None;
         for seg in sub.segments() {
             let len = seg.arclen(0.01);
             let near = meets(seg.bounding_box()) && near(seg.bounding_box());
-            // The points on this segment: (t, place, pushed).
-            let mut pts: Vec<(f64, Point, bool)> = Vec::new();
+            // The points on this segment: (t, place, pushed, a Petals
+            // lobe's pull out, the way the outline ran there).
+            let mut pts: Vec<(f64, Point, bool, Vec2, Vec2)> = Vec::new();
             while next < s0 + len - 1e-9 {
                 if near {
                     let t = seg.inv_arclen(next - s0, 0.01).clamp(0.0, 1.0);
                     let p = seg.eval(t);
                     let w = weight(p);
-                    let tan = tangent(&seg, t);
+                    let tan = way
+                        .direction(next, span)
+                        .unwrap_or_else(|| tangent(&seg, t));
                     let l = tan.hypot();
                     if w > 0.0 && l > 1e-12 {
                         let normal = Vec2::new(-tan.y / l, tan.x / l);
                         // A number from -1 to 1 that depends on the place only.
                         let h = ((p.x * 12.9898 + p.y * 78.233).sin() * 43758.5453).fract();
                         let r = 2.0 * h.abs() - 1.0;
-                        pts.push((t, p + normal * (r * amount * w), true));
+                        // Away from the shape: out of a closed subpath,
+                        // else away from the nib's centre.
+                        let out = if closed {
+                            let probe = p + normal * (amount.abs() * 0.01).max(1e-4);
+                            if sub.winding(probe) != 0 {
+                                -normal
+                            } else {
+                                normal
+                            }
+                        } else if normal.dot(p - nearest(p)) < 0.0 {
+                            -normal
+                        } else {
+                            normal
+                        };
+                        let odd = (next / spacing).round() as i64 % 2 != 0;
+                        let push = match edge {
+                            RoughEdge::Jagged => normal * (r * amount * w),
+                            RoughEdge::Thorns if odd => out * (amount * w),
+                            RoughEdge::Thorns => Vec2::ZERO,
+                            RoughEdge::Petals => -out * (amount * w),
+                            RoughEdge::Crumple => normal * (r * amount * w),
+                        };
+                        let bulge = out * (amount * w / 0.75);
+                        pts.push((t, p + push, true, bulge, tan / l));
                     } else {
-                        pts.push((t, p, false));
+                        pts.push((t, p, false, Vec2::ZERO, Vec2::ZERO));
                     }
                 }
                 next += spacing;
             }
             s0 += len;
-            if !pts.iter().any(|(_, _, pushed)| *pushed) {
+            if !pts.iter().any(|(_, _, pushed, _, _)| *pushed) {
                 els.push(seg.as_path_el());
+                // A Petals or Crumple run ends at an unpushed stretch.
+                prev = None;
                 continue;
             }
             // Unpushed points keep the segment exactly between them;
-            // from and to a pushed point the outline runs straight.
+            // from and to a pushed point the outline runs straight
+            // (Jagged, Thorns), or, from one pushed point to the next, in
+            // a lobe (Petals) or smoothly (Crumple).
             let mut exact_from = Some(0.0);
             let (mut prev_t, mut prev_pushed) = (0.0, false);
-            for (t, p, pushed) in pts
-                .into_iter()
-                .chain(std::iter::once((1.0, seg.end(), false)))
-            {
+            for (t, p, pushed, bulge, way) in pts.into_iter().chain(std::iter::once((
+                1.0,
+                seg.end(),
+                false,
+                Vec2::ZERO,
+                Vec2::ZERO,
+            ))) {
                 if pushed || prev_pushed {
                     if let Some(t0) = exact_from.take() {
                         if prev_t > t0 + 1e-12 {
                             els.push(seg.subsegment(t0..prev_t).as_path_el());
                         }
                     }
-                    els.push(PathEl::LineTo(p));
+                    match (edge, prev.filter(|_| pushed)) {
+                        (RoughEdge::Petals, Some((q, qb, _))) => {
+                            els.push(PathEl::CurveTo(q + qb, p + bulge, p));
+                        }
+                        (RoughEdge::Crumple, Some((q, _, qw))) => {
+                            let d = (p - q).hypot() / 3.0;
+                            els.push(PathEl::CurveTo(q + qw * d, p - way * d, p));
+                        }
+                        _ => els.push(PathEl::LineTo(p)),
+                    }
                     if !pushed {
                         exact_from = Some(t);
                     }
                 }
+                prev = pushed.then_some((p, bulge, way));
                 prev_t = t;
                 prev_pushed = pushed;
             }
@@ -1465,9 +1877,274 @@ pub fn roughen_stroke(
             }
             els.push(PathEl::ClosePath);
         }
-        out.extend(els);
+        let made = BezPath::from_vec(els);
+        let jagged = closed && made != sub;
+        pieces.push((made, jagged));
+    }
+    // Spikes pushed in on a tight bend, or a stroke over an outline an
+    // earlier one made jagged, can still cross the outline over itself
+    // or over another of its subpaths; the even-odd fill showed each
+    // overlap, and each gap the crossed outline closed round, as a hole:
+    // the white slivers of #2229. Then each subpath that crosses itself
+    // is replaced by everything inside its outer edge, and the subpaths
+    // are put together by the even-odd rule as before, so every spike
+    // stays filled and holes made of other subpaths stay holes. The
+    // closed subpaths the jagged ones may run into (their boxes meet)
+    // are put together with them.
+    let rough_box = pieces
+        .iter()
+        .filter(|(_, jagged)| *jagged)
+        .map(|(p, _)| p.bounding_box())
+        .reduce(|a, b| a.union(b));
+    let in_group = |p: &BezPath, jagged: bool| -> bool {
+        if jagged {
+            return true;
+        }
+        let Some(r) = rough_box else {
+            return false;
+        };
+        let closed = p.elements().last() == Some(&PathEl::ClosePath);
+        let b = p.bounding_box();
+        closed && b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1
+    };
+    let group: Vec<usize> = (0..pieces.len())
+        .filter(|&i| in_group(&pieces[i].0, pieces[i].1))
+        .collect();
+    let tangled = rough_box.is_some() && {
+        let all: Vec<PathEl> = group
+            .iter()
+            .flat_map(|&i| pieces[i].0.elements().iter().copied())
+            .collect();
+        crosses_itself(&BezPath::from_vec(all))
+    };
+    let mut out = BezPath::new();
+    if tangled {
+        let mut areas = BezPath::new();
+        for &i in &group {
+            let r = &pieces[i].0;
+            let area = if crosses_itself(r) {
+                crate::shaping::outer_cover(r, spacing * spacing)
+            } else {
+                r.clone()
+            };
+            areas.extend(area.elements().iter().copied());
+        }
+        let joined = crate::shaping::overlay_with(
+            &areas,
+            &BezPath::new(),
+            crate::shaping::Op::Weld,
+            crate::shaping::FillRule::EvenOdd,
+        );
+        // In the place of the first of them.
+        for (i, (p, _)) in pieces.iter().enumerate() {
+            if Some(&i) == group.first() {
+                out.extend(joined.elements().iter().copied());
+            } else if !group.contains(&i) {
+                out.extend(p.elements().iter().copied());
+            }
+        }
+    } else {
+        for (p, _) in &pieces {
+            out.extend(p.elements().iter().copied());
+        }
     }
     out
+}
+
+/// Whether the outlines of a path cross: any of its pieces, flattened,
+/// meet anywhere but where one runs into the next.
+fn crosses_itself(path: &BezPath) -> bool {
+    // The flattened pieces, each with the next and previous of its own
+    // subpath.
+    let mut segs: Vec<(Point, Point)> = Vec::new();
+    let mut chain: Vec<(usize, usize)> = Vec::new(); // (first, last) piece of each subpath
+    let mut pts: Vec<Point> = Vec::new();
+    let mut flush = |pts: &mut Vec<Point>, segs: &mut Vec<(Point, Point)>| {
+        pts.dedup_by(|a, b| (*a - *b).hypot() < 1e-9);
+        if pts.len() >= 2 {
+            let first = segs.len();
+            for w in pts.windows(2) {
+                segs.push((w[0], w[1]));
+            }
+            chain.push((first, segs.len() - 1));
+        }
+        pts.clear();
+    };
+    kurbo::flatten(path.elements().iter().copied(), 0.01, &mut |el| match el {
+        PathEl::MoveTo(p) => {
+            flush(&mut pts, &mut segs);
+            pts.push(p);
+        }
+        PathEl::LineTo(p) => pts.push(p),
+        PathEl::ClosePath => {
+            if let Some(a) = pts.first().copied() {
+                pts.push(a);
+            }
+            flush(&mut pts, &mut segs);
+        }
+        _ => {}
+    });
+    flush(&mut pts, &mut segs);
+    let mut sub_of = vec![0usize; segs.len()];
+    for (k, (f, l)) in chain.iter().enumerate() {
+        for s in sub_of.iter_mut().take(l + 1).skip(*f) {
+            *s = k;
+        }
+    }
+    let next_to = |i: usize, j: usize| -> bool {
+        if sub_of[i] != sub_of[j] {
+            return false;
+        }
+        let (f, l) = chain[sub_of[i]];
+        let ring = (segs[f].0 - segs[l].1).hypot() < 1e-9;
+        i.abs_diff(j) == 1 || (ring && i.min(j) == f && i.max(j) == l)
+    };
+    let side = |p: Point, q: Point, r: Point| (q - p).cross(r - p);
+    // Pieces in order of their left edge; each is checked against those
+    // still open at that edge.
+    let x0 = |i: usize| segs[i].0.x.min(segs[i].1.x);
+    let x1 = |i: usize| segs[i].0.x.max(segs[i].1.x);
+    let mut order: Vec<usize> = (0..segs.len()).collect();
+    order.sort_by(|a, b| x0(*a).total_cmp(&x0(*b)));
+    let mut open: Vec<usize> = Vec::new();
+    for &i in &order {
+        open.retain(|&j| x1(j) >= x0(i));
+        let (a, b) = segs[i];
+        for &j in &open {
+            let (c, d) = segs[j];
+            if next_to(i, j) || a.y.max(b.y) < c.y.min(d.y) || c.y.max(d.y) < a.y.min(b.y) {
+                continue;
+            }
+            // Strictly through each other: pieces that only touch (at a
+            // node the overlay put in for both, up to rounding) don't
+            // count.
+            const EPS: f64 = 1e-9;
+            let (d1, d2) = (side(a, b, c), side(a, b, d));
+            let (d3, d4) = (side(c, d, a), side(c, d, b));
+            let apart = |x: f64, y: f64| (x > EPS && y < -EPS) || (x < -EPS && y > EPS);
+            if apart(d1, d2) && apart(d3, d4) {
+                return true;
+            }
+        }
+        open.push(i);
+    }
+    false
+}
+
+/// A subpath flattened into points with the arc length up to each, so
+/// a place a given length along it is quick to find.
+struct Polyline {
+    pts: Vec<Point>,
+    at: Vec<f64>,
+    closed: bool,
+}
+
+impl Polyline {
+    fn of(sub: &BezPath, closed: bool) -> Self {
+        let mut pts: Vec<Point> = Vec::new();
+        kurbo::flatten(sub.elements().iter().copied(), 0.01, &mut |el| match el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => pts.push(p),
+            _ => {}
+        });
+        if closed {
+            if let (Some(a), Some(b)) = (pts.first().copied(), pts.last().copied()) {
+                if (a - b).hypot() > 1e-12 {
+                    pts.push(a);
+                }
+            }
+        }
+        let mut at = Vec::with_capacity(pts.len());
+        let mut s = 0.0;
+        for (i, p) in pts.iter().enumerate() {
+            if i > 0 {
+                s += (*p - pts[i - 1]).hypot();
+            }
+            at.push(s);
+        }
+        Polyline { pts, at, closed }
+    }
+
+    fn len(&self) -> f64 {
+        self.at.last().copied().unwrap_or(0.0)
+    }
+
+    /// The place `s` along (wrapped round on a closed subpath, held to
+    /// the ends on an open one).
+    fn point(&self, s: f64) -> Option<Point> {
+        let len = self.len();
+        if self.pts.len() < 2 || len <= 1e-12 {
+            return None;
+        }
+        let s = if self.closed {
+            s.rem_euclid(len)
+        } else {
+            s.clamp(0.0, len)
+        };
+        let i = self
+            .at
+            .partition_point(|a| *a <= s)
+            .clamp(1, self.pts.len() - 1);
+        let (a, b) = (self.at[i - 1], self.at[i]);
+        let f = if b - a > 1e-12 {
+            (s - a) / (b - a)
+        } else {
+            0.0
+        };
+        Some(self.pts[i - 1].lerp(self.pts[i], f))
+    }
+
+    /// The way the subpath runs at `s`: from the last place before it to
+    /// the first place after it that lie `reach` away from it in a
+    /// straight line (on a jagged stretch the length along the outline
+    /// says little about how far it has got). `None` where the subpath
+    /// never gets that far, or that gives no direction.
+    fn direction(&self, s: f64, reach: f64) -> Option<Vec2> {
+        let p = self.point(s)?;
+        let len = self.len();
+        let n = self.pts.len();
+        let i = self
+            .at
+            .partition_point(|a| *a <= s.clamp(0.0, len))
+            .clamp(1, n - 1);
+        let far = |q: &Point| (*q - p).hypot() >= reach;
+        let step = |k: usize, fwd: bool| -> Option<usize> {
+            if fwd {
+                if k + 1 < n {
+                    Some(k + 1)
+                } else if self.closed {
+                    Some(1)
+                } else {
+                    None
+                }
+            } else if k > 0 {
+                Some(k - 1)
+            } else if self.closed {
+                Some(n - 2)
+            } else {
+                None
+            }
+        };
+        let mut ahead = None;
+        let mut k = i;
+        for _ in 0..n {
+            if far(&self.pts[k]) {
+                ahead = Some(self.pts[k]);
+                break;
+            }
+            k = step(k, true)?;
+        }
+        let mut behind = None;
+        let mut k = i - 1;
+        for _ in 0..n {
+            if far(&self.pts[k]) {
+                behind = Some(self.pts[k]);
+                break;
+            }
+            k = step(k, false)?;
+        }
+        let v = ahead? - behind?;
+        (v.hypot() > 1e-9).then_some(v)
+    }
 }
 
 /// Flatten and insert points so no segment is longer than `max_len`.
@@ -1695,6 +2372,152 @@ mod tests {
         );
     }
 
+    /// The Roughen edges over the top of a square: Thorns stick out of
+    /// it only, Petals go into it only with curved lobes that come back
+    /// to the side, Crumple goes both ways in curves; each the same
+    /// stroke after stroke, and the far sides as they were.
+    #[test]
+    fn the_roughen_edges_go_their_ways() {
+        let sq = Rect::new(0.0, 0.0, 40.0, 40.0).to_path(0.01);
+        let way: Vec<Point> = (0..=20)
+            .map(|k| Point::new(10.0 + k as f64, 40.0))
+            .collect();
+        let edge = |e| roughen_stroke_edge(&sq, &way, 5.0, 1.5, 1.0, e);
+        let curves = |p: &BezPath| {
+            p.elements()
+                .iter()
+                .filter(|e| matches!(e, PathEl::CurveTo(..)))
+                .count()
+        };
+        assert_eq!(
+            edge(RoughEdge::Jagged),
+            roughen_stroke(&sq, &way, 5.0, 1.5, 1.0)
+        );
+        // Thorns: out of the top only, as far as the spike size.
+        let thorns = edge(RoughEdge::Thorns);
+        let b = thorns.bounding_box();
+        assert!(b.y1 > 40.5 && b.y1 <= 41.5 + 1e-9, "{b:?}");
+        assert!(node_points(&thorns)
+            .iter()
+            .all(|p| p.y >= 40.0 - 1e-9 || p.y <= 1e-9 || p.x <= 1e-9 || p.x >= 40.0 - 1e-9));
+        assert_eq!(curves(&thorns), 0);
+        // Petals: into the square only, the lobes curved, coming back up
+        // to the side and no further.
+        let petals = edge(RoughEdge::Petals);
+        let b = petals.bounding_box();
+        assert!((b.y1 - 40.0).abs() < 0.05, "{b:?}");
+        let tips: Vec<Point> = node_points(&petals)
+            .into_iter()
+            .filter(|p| p.y < 39.5 && p.y > 30.0)
+            .collect();
+        assert!(tips.len() >= 10, "{tips:?}");
+        assert!(curves(&petals) >= 10);
+        // Crumple: in and out, in curves.
+        let crumple = edge(RoughEdge::Crumple);
+        let ys: Vec<f64> = node_points(&crumple)
+            .into_iter()
+            .filter(|p| p.x > 12.0 && p.x < 28.0)
+            .map(|p| p.y)
+            .collect();
+        assert!(
+            ys.iter().any(|y| *y > 40.2) && ys.iter().any(|y| *y < 39.8),
+            "{ys:?}"
+        );
+        assert!(curves(&crumple) >= 10);
+        for e in [RoughEdge::Thorns, RoughEdge::Petals, RoughEdge::Crumple] {
+            let mut back = way.clone();
+            back.extend(way.iter().rev().copied());
+            assert_eq!(roughen_stroke_edge(&sq, &back, 5.0, 1.5, 1.0, e), edge(e));
+            assert!(edge(e)
+                .elements()
+                .contains(&PathEl::LineTo(Point::new(40.0, 0.0))));
+        }
+    }
+
+    /// Strokes over an outline an earlier stroke made jagged pushed
+    /// spikes across the outline, and the even-odd fill showed each
+    /// overlap as a white sliver over the object (#2229). Now, however
+    /// often a place is gone over, every place the outline goes round is
+    /// filled (even-odd agrees with nonzero), and a hole made of a second
+    /// subpath stays a hole.
+    #[test]
+    fn roughen_leaves_no_white_slivers() {
+        use kurbo::Circle;
+        // Places in the box where the even-odd fill leaves out what the
+        // outline goes round (nonzero), skipping `skip`.
+        let slivers = |p: &BezPath, skip: &dyn Fn(Point) -> bool| -> Vec<Point> {
+            let b = p.bounding_box();
+            let mut bad = Vec::new();
+            let mut y = b.y0 + 0.013;
+            while y < b.y1 {
+                let mut x = b.x0 + 0.017;
+                while x < b.x1 {
+                    let q = Point::new(x, y);
+                    let w = p.winding(q);
+                    if !skip(q) && w != 0 && w % 2 == 0 {
+                        bad.push(q);
+                    }
+                    x += 0.37;
+                }
+                y += 0.37;
+            }
+            bad
+        };
+        let nodes = |p: &BezPath| -> Vec<Point> {
+            p.elements()
+                .iter()
+                .filter_map(|e| match e {
+                    PathEl::MoveTo(p) | PathEl::LineTo(p) | PathEl::CurveTo(_, _, p) => Some(*p),
+                    _ => None,
+                })
+                .collect()
+        };
+        for base in [
+            Circle::new((0.0, 0.0), 20.0).to_path(0.01),
+            Circle::new((0.0, 0.0), 5.0).to_path(0.01),
+            Rect::new(0.0, 0.0, 40.0, 40.0).to_path(0.01),
+        ] {
+            let pts = nodes(&base);
+            let mut way = Vec::new();
+            for w in pts.windows(2) {
+                way.extend((0..10).map(|k| w[0].lerp(w[1], k as f64 / 10.0)));
+            }
+            for (amount, spacing) in [(2.0, 1.0), (5.0, 1.0)] {
+                let mut p = base.clone();
+                for pass in 1..=3 {
+                    p = roughen_stroke(&p, &way, 8.0, amount, spacing);
+                    let bad = slivers(&p, &|_| false);
+                    assert!(
+                        bad.is_empty(),
+                        "{amount}/{spacing} pass {pass}: white at {:?}",
+                        &bad[..bad.len().min(5)]
+                    );
+                }
+                // Still a jagged version of the same object.
+                assert!(p.contains(base.bounding_box().center()));
+            }
+        }
+        // A ring: the outer edge made jagged, the hole kept.
+        let mut donut = Circle::new((0.0, 0.0), 20.0).to_path(0.01);
+        donut.extend(Circle::new((0.0, 0.0), 10.0).to_path(0.01));
+        let way: Vec<Point> = (0..=40)
+            .map(|k| Point::new(-20.0 + k as f64, 20.0))
+            .collect();
+        let mut p = donut;
+        for pass in 1..=3 {
+            p = roughen_stroke(&p, &way, 8.0, 5.0, 1.0);
+            let bad = slivers(&p, &|q: Point| q.to_vec2().hypot() < 10.5);
+            assert!(
+                bad.is_empty(),
+                "ring pass {pass}: white at {:?}",
+                &bad[..bad.len().min(5)]
+            );
+        }
+        let even_odd_in = |q: Point| p.winding(q) % 2 != 0;
+        assert!(!even_odd_in(Point::new(0.0, 0.0)), "the hole filled in");
+        assert!(even_odd_in(Point::new(0.0, -15.0)));
+    }
+
     /// The nodes of a path's elements (end points).
     fn node_points(p: &BezPath) -> Vec<Point> {
         p.elements()
@@ -1899,6 +2722,89 @@ mod tests {
         );
     }
 
+    fn polygon_of(pts: &[(f64, f64)]) -> BezPath {
+        polygon(
+            &pts.iter()
+                .map(|&(x, y)| Point::new(x, y))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// An "A" from the outline of a letter: an outer outline and a
+    /// counter wound the other way, as fonts draw them.
+    fn letter_a(x: f64) -> BezPath {
+        let mut p = polygon_of(&[
+            (x, 0.0),
+            (x + 20.0, 40.0),
+            (x + 40.0, 0.0),
+            (x + 30.0, 0.0),
+            (x + 25.0, 10.0),
+            (x + 15.0, 10.0),
+            (x + 10.0, 0.0),
+        ]);
+        p.extend(
+            polygon_of(&[(x + 17.0, 15.0), (x + 20.0, 25.0), (x + 23.0, 15.0)])
+                .elements()
+                .iter()
+                .copied(),
+        );
+        p
+    }
+
+    /// A rectangle blended into a letter with a counter: every step has
+    /// the counter, inside the step and open (even-odd), growing from a
+    /// point toward the letter's.
+    #[test]
+    fn blend_of_a_rectangle_into_a_letter_keeps_its_counter() {
+        let rect = Rect::new(-100.0, -100.0, 200.0, 150.0).to_path(0.01);
+        let a = letter_a(0.0);
+        let steps = blend(&rect, &a, 5, 120);
+        assert_eq!(steps.len(), 5);
+        let mut last = 0.0;
+        for (k, step) in steps.iter().enumerate() {
+            let parts = subpaths(step);
+            assert_eq!(parts.len(), 2, "step {k}: {step:?}");
+            let (outer, hole) = (&parts[0].0, &parts[1].0);
+            let size = hole.area().abs();
+            assert!(size > last, "step {k}: the counter grows ({size})");
+            last = size;
+            let c = hole.bounding_box().center();
+            assert!(outer.winding(c) != 0, "step {k}: the counter is inside");
+            assert_eq!(step.winding(c).abs() % 2, 0, "step {k}: open even-odd");
+        }
+        // Near the letter the counter is nearly the letter's.
+        let near = subpaths(&steps[4])[1].0.bounding_box();
+        assert!((near.center().x - 20.0).abs() < 1.0, "{near:?}");
+        assert!(near.width() > 4.0, "{near:?}");
+    }
+
+    /// A rectangle blended into a word: the steps near the rectangle are
+    /// one outline (the copies morphing into each letter joined, not
+    /// crossing), and near the word each letter has its own outline.
+    #[test]
+    fn blend_of_a_rectangle_into_a_word_morphs_into_every_letter() {
+        let rect = Rect::new(-10.0, -10.0, 90.0, 50.0).to_path(0.01);
+        let mut word = polygon_of(&[(0.0, 0.0), (0.0, 40.0), (10.0, 40.0), (10.0, 0.0)]);
+        word.extend(letter_a(30.0).elements().iter().copied());
+        let steps = blend(&rect, &word, 9, 120);
+        let first = subpaths(&steps[0]);
+        assert_eq!(first.len(), 1, "one outline: {:?}", steps[0]);
+        let fb = first[0].0.bounding_box();
+        assert!(fb.width() > 90.0 && fb.height() > 55.0, "{fb:?}");
+        let last = subpaths(&steps[8]);
+        // The bar, the A and its counter.
+        assert_eq!(last.len(), 3, "{:?}", steps[8]);
+        let mid_x: Vec<f64> = last
+            .iter()
+            .map(|(p, _)| p.bounding_box().center().x)
+            .collect();
+        assert!(mid_x.iter().any(|x| *x < 15.0), "{mid_x:?}");
+        assert!(
+            mid_x.iter().filter(|x| **x > 40.0).count() == 2,
+            "{mid_x:?}"
+        );
+    }
+
     #[test]
     fn blend_between_squares_is_in_between() {
         let a = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.01);
@@ -1968,6 +2874,40 @@ mod tests {
         assert!((bb.x0 - 25.0).abs() < 1e-6 && (bb.x1 - 45.0).abs() < 1e-6);
         assert!((bb.y0).abs() < 1e-6 && (bb.y1 - 20.0).abs() < 1e-6);
         assert!((mid[0].area().abs() - 400.0).abs() < 1e-6);
+    }
+
+    /// Two rectangles of different proportions blend into rectangles,
+    /// corner to corner: four straight sides each step (#3223).
+    #[test]
+    fn blend_of_rectangles_of_other_proportions_keeps_four_corners() {
+        for (a, b) in [
+            (
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Rect::new(50.0, 0.0, 110.0, 10.0),
+            ),
+            (
+                Rect::new(0.0, 0.0, 40.0, 10.0),
+                Rect::new(60.0, -20.0, 80.0, 40.0),
+            ),
+            (
+                Rect::new(0.0, 0.0, 5.0, 30.0),
+                Rect::new(40.0, 0.0, 100.0, 20.0),
+            ),
+        ] {
+            let steps = blend(&a.to_path(0.01), &b.to_path(0.01), 3, 120);
+            assert_eq!(steps.len(), 3);
+            for (k, step) in steps.iter().enumerate() {
+                let els = step.elements();
+                assert_eq!(els.len(), 6, "{a:?} {b:?} step {k}: {els:?}");
+                assert!(els[1..5].iter().all(|e| matches!(e, PathEl::LineTo(_))));
+                // A rectangle: its area fills its bounding box.
+                let bb = step.bounding_box();
+                assert!(
+                    (step.area().abs() - bb.area()).abs() < 1e-6 * bb.area().max(1.0),
+                    "{a:?} {b:?} step {k}: {els:?}"
+                );
+            }
+        }
     }
 
     /// Paired from given nodes, a square blends into the same square as
@@ -2273,6 +3213,103 @@ mod tests {
         let lo = pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
         let hi = pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
         (lo, hi)
+    }
+
+    /// #2546: a Smudge stroke from inside a rounded rectangle out across
+    /// its top changes the outline only under the nib. Everything farther
+    /// from the stroke than the nib's radius stays where it was,
+    /// at any speed (a slow stroke refitted the stretch beside the nib at
+    /// every event, so the edge crept and wobbled), and a nib wide enough
+    /// to cover the bottom edge where the stroke starts does not drag that
+    /// edge along behind it.
+    #[test]
+    fn smudge_leaves_the_outline_away_from_the_nib() {
+        use kurbo::ParamCurveNearest as _;
+        let shape = crate::geometry::rect_path(Rect::new(0.0, 0.0, 60.0, 40.0), 8.0);
+        let on_shape = |p: Point| {
+            shape
+                .segments()
+                .map(|s| s.nearest(p, 1e-9).distance_sq)
+                .fold(f64::INFINITY, f64::min)
+                .sqrt()
+        };
+        let (a, b) = (Point::new(30.0, 20.0), Point::new(30.0, 55.0));
+        let off_stroke = |p: Point| {
+            let ab = b - a;
+            let t = ((p - a).dot(ab) / ab.hypot2()).clamp(0.0, 1.0);
+            (p - (a + ab * t)).hypot()
+        };
+        for (step, radius) in [(0.5, 10.0), (1.0, 10.0), (4.0, 10.0), (1.0, 25.0)] {
+            let out = smudge_stroke(&shape, a, b, step, radius);
+            for p in densify(&out, 0.2) {
+                if off_stroke(p) > radius * 1.01 {
+                    assert!(
+                        on_shape(p) < 0.06,
+                        "step {step}, nib {radius}: {p:?} moved {}",
+                        on_shape(p)
+                    );
+                }
+            }
+            // The outline is drawn out with the nib.
+            assert!(out.bounding_box().y1 > 50.0, "step {step}, nib {radius}");
+            // Behind where the stroke began, the outline is untouched,
+            // even inside the wide nib.
+            for p in densify(&out, 0.2) {
+                if p.y < 15.0 {
+                    assert!(
+                        on_shape(p) < 0.06,
+                        "nib {radius}: {p:?} behind the stroke moved"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #2710: dragging the nib out past the edge and back over the same
+    /// path in one stroke brings the edge back near where it was. The way
+    /// back used to leave the tongue standing, since only the outline
+    /// ahead of the nib was pushed.
+    #[test]
+    fn smudge_out_and_back_returns_the_edge() {
+        let square = Rect::new(0.0, 0.0, 60.0, 40.0).to_path(0.01);
+        let (a, b) = (Point::new(30.0, 30.0), Point::new(30.0, 55.0));
+        let radius = 10.0;
+        let out = smudge_stroke(&square, a, b, 1.0, radius);
+        assert!(out.bounding_box().y1 > 54.0, "{:?}", out.bounding_box());
+        let n = 25;
+        let mut back = out.clone();
+        let mut last = b;
+        for k in 1..=n {
+            let at = b.lerp(a, k as f64 / n as f64);
+            back = smudge_back(&back, last, at, radius, 1.0);
+            last = at;
+        }
+        let bb = back.bounding_box();
+        assert!(bb.y1 < 44.0, "the tongue stayed out: {bb:?}");
+        // The edge is back along most of its width, not dented in far.
+        for x in [12.0, 20.0, 30.0, 40.0, 48.0] {
+            let top = densify(&back, 0.1)
+                .into_iter()
+                .filter(|p| (p.x - x).abs() < 0.5 && p.y > 20.0)
+                .map(|p| p.y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(top > 33.0 && top < 44.0, "edge at x {x} is at {top}");
+        }
+        assert!(
+            (back.area().abs() - 2400.0).abs() < 200.0,
+            "{}",
+            back.area()
+        );
+        // Without the way back the tongue stays: the plain move pushes
+        // only what lies ahead.
+        let mut stays = out.clone();
+        let mut last = b;
+        for k in 1..=n {
+            let at = b.lerp(a, k as f64 / n as f64);
+            stays = smudge(&stays, last, at, radius, 1.0);
+            last = at;
+        }
+        assert!(stays.bounding_box().y1 > 50.0);
     }
 
     /// #2228: Smudge draws the outline out along the stroke into a

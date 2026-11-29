@@ -21,6 +21,15 @@ The new object takes the default fill and outline (no fill and a thin black
 outline at first) and is selected. To change those defaults, see
 [Object styles and defaults](../templates-styles/object-styles.md#document-defaults).
 
+Many rectangles and circles at once, from a list of sizes such as a cutting
+list: choose Object > Insert > Shapes from Spreadsheet and open a CSV or
+Excel file. Its columns are found by their names (width, height, diameter,
+quantity, name) and can be picked by hand. Each row with a diameter makes a
+circle, each row with a width and a height a rectangle, as many as its
+quantity, laid out in rows from the top-left corner of the page with the gap
+you set. The sizes are read in the document's units, and a row's name
+becomes the object's name.
+
 ## Rectangle {#rectangle}
 
 Choose the [[tool.rectangle]] tool (<kbd>F6</kbd>) and drag from one corner to
@@ -73,13 +82,21 @@ An arc is an open curve: its fill shows only while
 [[options.fill_open_curves]] is on in the document options. A pie is closed
 and keeps its fill.
 
+A pie's **Ring** field (inner radius, 0 to 99 %) cuts a hole in its middle:
+the pie becomes a band between the outline and a smaller ellipse, a thick
+arc that keeps its fill and outline. With the start and end angles equal it
+is a whole ring. The Shape tool's angle nodes keep the ring as they move.
+
 ## 3-Point Ellipse {#three-point-ellipse}
 
 The [[tool.three_point_ellipse]] tool draws an ellipse at an angle:
 
-1. Drag to draw the center line of the ellipse, at any angle (hold
-   <kbd>Ctrl</kbd> for steps of 15 degrees).
+1. Drag to draw the center line of the ellipse, at any angle.
 2. Move the pointer to set the height and click.
+
+For a circle around a point, press on the point and drag out with
+<kbd>Ctrl</kbd> held: the line you drag is the radius, and the circle is
+drawn when you let go, with no click for the height.
 
 ## The Corners panel {#corners}
 

@@ -109,6 +109,11 @@ pub struct ImportOptions {
     /// own size (#1835). [`REDUCED_PICTURE_PIXELS`] for devices with
     /// less memory, or when the user asks for smaller pictures.
     pub max_picture_pixels: u64,
+    /// Lines of text one under the other in the same font become
+    /// paragraph text frames, linked where the text goes on in the next
+    /// column or page (#2323); off, every line is a text of its own.
+    /// Not with `text_as_curves`.
+    pub text_as_paragraphs: bool,
 }
 
 impl Default for ImportOptions {
@@ -116,6 +121,7 @@ impl Default for ImportOptions {
         ImportOptions {
             text_as_curves: false,
             max_picture_pixels: FULL_PICTURE_PIXELS,
+            text_as_paragraphs: false,
         }
     }
 }
@@ -169,6 +175,8 @@ pub fn parse_with_options(
         return Err(ImportError::Failed("PDF has no pages".into()));
     }
     let mut tounicode_fixes = HashMap::new();
+    let mut line_widths = HashMap::new();
+    let mut char_xs = HashMap::new();
     for (index, page_id) in pages.iter().enumerate() {
         let mut imp = Importer {
             doc: &doc,
@@ -185,8 +193,12 @@ pub fn parse_with_options(
             max_pixels: options.max_picture_pixels.max(1),
             shrunk: Vec::new(),
             in_mask: false,
+            line_widths: std::mem::take(&mut line_widths),
+            char_xs: std::mem::take(&mut char_xs),
         };
         let page = imp.import_page(*page_id, index);
+        line_widths = std::mem::take(&mut imp.line_widths);
+        char_xs = std::mem::take(&mut imp.char_xs);
         out.inks = std::mem::take(&mut imp.inks);
         out.shrunk_pictures.extend(
             imp.shrunk
@@ -197,6 +209,9 @@ pub fn parse_with_options(
         out.pages.push(page);
     }
     out.warnings.dedup();
+    if options.text_as_paragraphs && !options.text_as_curves {
+        crate::pdf_paragraphs::make_paragraphs(&mut out.pages, &line_widths, &char_xs);
+    }
     Ok(out)
 }
 
@@ -379,6 +394,12 @@ fn load(bytes: &[u8], password: &str) -> Result<PdfDoc, ImportError> {
     Ok(doc)
 }
 
+/// A `TJ` step on (in thousandths of an em) past which the next string
+/// is a text of its own at its place, not the same text after a space: a
+/// word space is about a quarter of an em, and a justified line stretches
+/// it to about an em.
+const TJ_APART: f64 = 1200.0;
+
 /// Convert an imported PDF into a document (one page per PDF page).
 pub fn to_document(imp: ImportedPdf, title: &str) -> tracedraw_core::Document {
     use tracedraw_core::document::{Layer, Page};
@@ -404,7 +425,62 @@ pub fn to_document(imp: ImportedPdf, title: &str) -> tracedraw_core::Document {
             background: None,
         });
     }
+    open_in_colour_mode(&mut doc);
     doc
+}
+
+/// A drawing in RGB colours opens as an RGB document, so that saving it
+/// keeps it one: a .cdr written as a CMYK document showed the contents of
+/// its clip frames in CMYK in other readers (#3917). Every way a PDF
+/// becomes a document calls this; the app's own open did not, so a PDF
+/// opened there and saved as .cdr still went out as CMYK (#4096).
+pub fn open_in_colour_mode(doc: &mut tracedraw_core::Document) {
+    if mostly_rgb(doc) {
+        let mode = tracedraw_core::document::PrimaryColorMode::Rgb;
+        doc.metadata.primary_color_mode = mode;
+        doc.defaults = doc.defaults.in_mode(mode);
+    }
+}
+
+/// Whether more of the drawing's colours (fills, fountain stops and
+/// outlines, inside groups and clip frames too) are RGB than CMYK.
+fn mostly_rgb(doc: &tracedraw_core::Document) -> bool {
+    use tracedraw_core::document::{Shape, ShapeKind};
+    fn count(c: &Color, n: &mut (usize, usize)) {
+        match c {
+            Color::Rgb { .. } => n.0 += 1,
+            Color::Cmyk { .. } => n.1 += 1,
+            _ => {}
+        }
+    }
+    fn walk(s: &Shape, n: &mut (usize, usize)) {
+        match &s.fill {
+            Fill::Solid(c) => count(c, n),
+            Fill::Fountain(f) => f.stops.iter().for_each(|st| count(&st.color, n)),
+            _ => {}
+        }
+        if let Some(st) = &s.stroke {
+            count(&st.color, n);
+        }
+        match &s.kind {
+            ShapeKind::Group { children } => children.iter().for_each(|c| walk(c, n)),
+            ShapeKind::ClipFrame { frame, contents } => {
+                walk(frame, n);
+                contents.iter().for_each(|c| walk(c, n));
+            }
+            _ => {}
+        }
+    }
+    let mut n = (0, 0);
+    for s in doc
+        .pages
+        .iter()
+        .flat_map(|p| &p.layers)
+        .flat_map(|l| &l.shapes)
+    {
+        walk(s, &mut n);
+    }
+    n.0 > n.1
 }
 
 /// Text string (PDFDocEncoding or UTF-16BE with BOM).
@@ -444,6 +520,8 @@ struct GState {
     leading: f64,
     rise: f64,
     render_mode: i64,
+    /// The luminosity soft mask objects are drawn under, as its fill.
+    soft_mask: Option<Fill>,
 }
 
 impl Default for GState {
@@ -470,6 +548,7 @@ impl Default for GState {
             leading: 0.0,
             rise: 0.0,
             render_mode: 0,
+            soft_mask: None,
         }
     }
 }
@@ -840,6 +919,14 @@ struct Importer<'a> {
     /// A picture's soft mask is being read (its shrinking is the
     /// picture's own).
     in_mask: bool,
+    /// How long each text made of a run is along its baseline, mm, as
+    /// the file draws it: for [`crate::pdf_paragraphs`].
+    line_widths: HashMap<ShapeId, f64>,
+    /// Where each character of such a text starts along its baseline,
+    /// mm from the text's origin, as the file draws it: for the
+    /// underlines [`crate::pdf_paragraphs`] gives back to the letters
+    /// they are drawn under (#2569).
+    char_xs: HashMap<ShapeId, Vec<f64>>,
 }
 
 /// The text marked content gives its glyphs, shown in place of their own
@@ -856,6 +943,20 @@ struct ActualText {
     broken: bool,
 }
 
+/// An object drawn under a soft mask fades as the mask's fill shows: a
+/// transparency on the whole object, white keeping it, black clearing it.
+fn masked(shape: &mut Shape, mask: &Option<Fill>) {
+    if let Some(mask) = mask {
+        shape
+            .effects
+            .push(tracedraw_core::live::Effect::Transparency {
+                mask: mask.clone(),
+                merge: Default::default(),
+                target: 2,
+            });
+    }
+}
+
 /// A run of text being assembled while inside BT ... ET.
 struct TextRun {
     text: String,
@@ -866,6 +967,9 @@ struct TextRun {
     /// Advance along the baseline in text space, for appending.
     end_x: f64,
     fill: Option<Color>,
+    /// The pattern the text is filled with, when it is (#4283: a gold
+    /// gradient on titles came in as grey).
+    pattern: Option<Fill>,
     alpha: f64,
     clip: Clip,
     /// A gap the producer left for a space: a space goes in before the
@@ -879,6 +983,23 @@ struct TextRun {
     typed: Vec<std::ops::Range<usize>>,
     /// The run holds a reph glyph (one glyph for र् with no advance).
     reph_glyph: bool,
+    /// Where each character of `text` starts along the baseline, in the
+    /// units of `end_x`; `None` once they no longer match.
+    xs: Option<Vec<f64>>,
+    /// Where the first glyph that is not a space or a tab starts along
+    /// the baseline, in the units of `end_x`: a text that starts with
+    /// the space glyph of a tab starts there instead (#3718).
+    ink_x: Option<f64>,
+    /// Filled and outlined (render mode 2 or 6): the way a word processor
+    /// draws bold in a font that has no bold face (#2569).
+    stroked_bold: bool,
+    /// Drawn filled (render modes 0, 2, 4 and 6).
+    filled: bool,
+    /// The outline it is drawn with: render mode 1 or 5, or 2 or 6 in
+    /// an outline colour of its own ([`text_outline`]).
+    outline: Option<Stroke>,
+    /// The soft mask the run was drawn under.
+    mask: Option<Fill>,
 }
 
 /// A Devanagari consonant (with the nukta forms).
@@ -1265,22 +1386,25 @@ fn devanagari_piece(p: &[char]) -> bool {
 /// letter ड was mapped to र्; in सम्प्रभुता the half म glyph to म्प्.
 ///
 /// `nominal` gives the glyphs whose letter the font's `cmap` names, which
-/// are taken as they are; `marks` the glyphs with no advance (only they
-/// can be a reph); `units` the codes each text operator shows, in
-/// drawing order. Each other glyph gets, at its first appearance, the
-/// text that gives back the map's entries for the new glyphs of its unit
-/// under that rule, tried among the pieces of the text those entries
-/// spell, the short i sign and the reph (at most three such glyphs in one
-/// unit). Gives the codes whose
-/// text changes.
+/// are taken as they are, and `shaped` the glyphs whose text their
+/// outlines tell (see [`crate::pdf_indic_shapes`]), taken the same way;
+/// `marks` the glyphs with no advance (only they can be a reph); `units`
+/// the codes each text operator shows, in drawing order. Each other
+/// glyph gets, at its first appearance, the text that gives back the
+/// map's entries for the new glyphs of its unit under that rule, tried
+/// among the pieces of the text those entries spell, the short i sign
+/// and the reph (at most three such glyphs in one unit). Gives the codes
+/// whose text changes.
 fn unscramble_tounicode(
     map: &HashMap<u32, String>,
     nominal: &HashMap<u32, char>,
+    shaped: &HashMap<u32, String>,
     marks: &std::collections::HashSet<u32>,
     units: &[Vec<u32>],
 ) -> HashMap<u32, String> {
     let mut known: HashMap<u32, String> =
         nominal.iter().map(|(k, c)| (*k, c.to_string())).collect();
+    known.extend(shaped.iter().map(|(k, t)| (*k, t.clone())));
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for unit in units {
         // The first appearance of each code new in this unit.
@@ -1791,7 +1915,7 @@ impl<'a> Importer<'a> {
                 }
                 "gs" => {
                     if let Some(name) = operands.first().and_then(|o| o.as_name().ok()) {
-                        self.apply_ext_gstate(resources, name, gs);
+                        self.apply_ext_gstate(resources, name, gs, depth);
                     }
                 }
                 // Path construction (points are mapped through the CTM now).
@@ -2063,6 +2187,22 @@ impl<'a> Importer<'a> {
                                 other => {
                                     if let Some(adj) = Self::num(other) {
                                         let tx = -adj / 1000.0 * gs.font_size * gs.hscale;
+                                        // A jump of more than an em back, or
+                                        // of more than a wide space on, places
+                                        // the next string somewhere else (a
+                                        // drawing program sets labels apart
+                                        // in one array): it starts a text of
+                                        // its own where it is, instead of
+                                        // running on in this one, where it
+                                        // landed elsewhere (#3508). Labels two
+                                        // ems apart ran on with a space between
+                                        // them, so the second one sat right
+                                        // after the first (#4100).
+                                        if !(-TJ_APART..=1000.0).contains(&adj) {
+                                            if let Some(r) = run.take() {
+                                                self.flush_run(r);
+                                            }
+                                        }
                                         text_matrix *= Affine::translate((tx, 0.0));
                                         if let Some(r) = run.as_mut() {
                                             r.end_x += tx;
@@ -2383,7 +2523,13 @@ impl<'a> Importer<'a> {
         Colorant::Ink { id, cmyk }
     }
 
-    fn apply_ext_gstate(&mut self, resources: &Dictionary, name: &[u8], gs: &mut GState) {
+    fn apply_ext_gstate(
+        &mut self,
+        resources: &Dictionary,
+        name: &[u8],
+        gs: &mut GState,
+        depth: usize,
+    ) {
         let Some(eg) = self
             .get(resources, b"ExtGState")
             .and_then(|o| self.dict_of(o))
@@ -2413,12 +2559,65 @@ impl<'a> Importer<'a> {
                 gs.font_size = size;
             }
         }
-        if let Some(Object::Dictionary(sm)) = self.get(&eg, b"SMask") {
-            // Soft masks on groups are not modelled; keep the content opaque
-            // and say so.
-            if sm.has(b"G") {
-                self.warn("soft mask (SMask) in graphics state ignored");
+        match self.get(&eg, b"SMask").cloned() {
+            Some(Object::Name(n)) if n == b"None" => gs.soft_mask = None,
+            Some(Object::Dictionary(sm)) if sm.has(b"G") => {
+                gs.soft_mask = self.soft_mask_fill(&sm, gs, depth);
+                if gs.soft_mask.is_none() {
+                    self.warn("soft mask (SMask) in graphics state ignored");
+                }
             }
+            _ => {}
+        }
+    }
+
+    /// A luminosity soft mask whose group paints one fill (a fountain or
+    /// a flat colour, as the drawing window's transparencies write it) as
+    /// that fill: it comes in as the transparency of the objects drawn
+    /// under it. Any other mask is left out.
+    fn soft_mask_fill(&mut self, sm: &Dictionary, gs: &GState, depth: usize) -> Option<Fill> {
+        if depth >= MAX_FORM_DEPTH {
+            return None;
+        }
+        let luminosity = self
+            .get(sm, b"S")
+            .and_then(|o| o.as_name().ok())
+            .is_some_and(|n| n == b"Luminosity");
+        if !luminosity {
+            return None;
+        }
+        let Object::Stream(group) = self.get(sm, b"G").map(|o| self.deref(o).clone())? else {
+            return None;
+        };
+        // The group's content is collected apart from the page's, as a
+        // pattern tile's is.
+        let saved_open = self.open.take();
+        let saved = std::mem::take(&mut self.shapes);
+        let mut inner = GState {
+            ctm: gs.ctm,
+            ..GState::default()
+        };
+        let before = self.ops;
+        self.draw_form(&group, &mut inner, depth + 1);
+        self.ops = before + 1;
+        self.close_frame();
+        let shapes = std::mem::replace(&mut self.shapes, saved);
+        self.open = saved_open;
+        fn fills(shapes: &[Shape], out: &mut Vec<Fill>) {
+            for s in shapes {
+                match &s.kind {
+                    ShapeKind::ClipFrame { contents, .. } => fills(contents, out),
+                    ShapeKind::Group { children } => fills(children, out),
+                    _ if s.stroke.is_none() => out.push(s.fill.clone()),
+                    _ => out.push(Fill::None),
+                }
+            }
+        }
+        let mut found = Vec::new();
+        fills(&shapes, &mut found);
+        match found.as_slice() {
+            [f @ (Fill::Fountain(_) | Fill::Solid(_))] => Some(f.clone()),
+            _ => None,
         }
     }
 
@@ -2532,6 +2731,10 @@ impl<'a> Importer<'a> {
         };
         if even_odd && fill {
             shape.data.push(("fill.rule".into(), "evenodd".into()));
+        } else if fill && crate::nonzero_matters(path) {
+            // `f`, `B` and `b` fill by the nonzero rule: overlapping
+            // letters of a text in curves stay filled (#3224).
+            shape.fill_rule = tracedraw_core::shaping::FillRule::NonZero;
         }
         shape.stroke = if stroke {
             gs.stroke.map(|c| {
@@ -2550,7 +2753,33 @@ impl<'a> Importer<'a> {
         } else {
             None
         };
-        shape.opacity = if fill { gs.fill_alpha } else { gs.stroke_alpha };
+        // A paint at alpha 0 draws nothing (Canva puts such see-through
+        // boxes over its pictures, #2640). Leave that part out so the shape
+        // is not an invisible object on the page, and keep the other part
+        // at its own alpha.
+        let has_fill = !matches!(shape.fill, Fill::None);
+        let fill_gone = has_fill && gs.fill_alpha <= 0.0;
+        let stroke_gone = shape.stroke.is_some() && gs.stroke_alpha <= 0.0;
+        if fill_gone {
+            shape.fill = Fill::None;
+        }
+        if stroke_gone {
+            shape.stroke = None;
+        }
+        if (fill_gone || stroke_gone) && matches!(shape.fill, Fill::None) && shape.stroke.is_none()
+        {
+            return;
+        }
+        shape.opacity = if has_fill && !fill_gone {
+            gs.fill_alpha
+        } else if shape.stroke.is_some() {
+            gs.stroke_alpha
+        } else if fill {
+            gs.fill_alpha
+        } else {
+            gs.stroke_alpha
+        };
+        masked(&mut shape, &gs.soft_mask);
         self.push(shape, &gs.clip);
     }
 
@@ -2632,6 +2861,7 @@ impl<'a> Importer<'a> {
         shape.stroke = None;
         shape.fill = Fill::None;
         shape.opacity = gs.fill_alpha;
+        masked(&mut shape, &gs.soft_mask);
         self.push(shape, &gs.clip);
     }
 
@@ -2765,18 +2995,24 @@ impl<'a> Importer<'a> {
                             return None;
                         }
                     };
-                    let is_cmyk_jpeg =
-                        img.color() == image::ColorType::Rgba8 && cs == ColorSpace::Cmyk;
-                    let _ = is_cmyk_jpeg;
-                    let rgb = img.to_rgba8();
-                    rgba = rgb.into_raw();
-                    if cs == ColorSpace::Cmyk && inverted {
-                        for px in rgba.chunks_exact_mut(4) {
-                            px[0] = 255 - px[0];
-                            px[1] = 255 - px[1];
-                            px[2] = 255 - px[2];
+                    // A CMYK JPEG's samples are its inks as the Decode
+                    // array reads them, as for any other picture. The
+                    // image decoder makes RGB of them as if they were
+                    // stored inverted, and the result was turned over
+                    // again for a picture with an inverting Decode array,
+                    // the usual way such pictures are written: they came
+                    // in as negatives (#2322).
+                    rgba = match (cs == ColorSpace::Cmyk)
+                        .then(|| cmyk_jpeg_rgba(&data, &decode_arr))
+                        .flatten()
+                    {
+                        Some(px)
+                            if px.len() == img.width() as usize * img.height() as usize * 4 =>
+                        {
+                            px
                         }
-                    }
+                        _ => img.to_rgba8().into_raw(),
+                    };
                     if let ColorSpace::Separation(_) = cs {
                         // Grey samples are tints: 255 is full ink.
                         let tints: Vec<[u8; 3]> = (0..=255u8)
@@ -2865,6 +3101,7 @@ impl<'a> Importer<'a> {
                         .collect(),
                     _ => Vec::new(),
                 };
+                let mut cmyk_screen = CmykScreen::default();
                 for _ in 0..h {
                     if source.read_exact(&mut row).is_err() {
                         self.warn("image data shorter than its size; skipped");
@@ -2937,11 +3174,9 @@ impl<'a> Importer<'a> {
                                     } else {
                                         (comps[0], comps[1], comps[2], comps[3])
                                     };
-                                    (
-                                        to8((1.0 - c) * (1.0 - k)),
-                                        to8((1.0 - m) * (1.0 - k)),
-                                        to8((1.0 - yy) * (1.0 - k)),
-                                    )
+                                    let [r, g, b] =
+                                        cmyk_screen.rgb([to8(c), to8(m), to8(yy), to8(k)]);
+                                    (r, g, b)
                                 }
                                 ColorSpace::DeviceN(_) => {
                                     let n = cs.components();
@@ -3127,6 +3362,7 @@ impl<'a> Importer<'a> {
         shape.fill = Fill::Fountain(f);
         shape.stroke = None;
         shape.opacity = gs.fill_alpha;
+        masked(&mut shape, &gs.soft_mask);
         self.push_free(shape);
     }
 
@@ -3391,10 +3627,27 @@ impl<'a> Importer<'a> {
                     })
                     .collect()
             }
-            _ => {
-                self.warn("PostScript calculator shading function approximated");
-                vec![t]
+            4 => {
+                // A PostScript calculator program (#4283).
+                let range = self
+                    .get(fd, b"Range")
+                    .map(|o| self.nums(o))
+                    .unwrap_or_default();
+                let out = match &obj {
+                    Object::Stream(s) => {
+                        let data = s
+                            .decompressed_content()
+                            .unwrap_or_else(|_| s.content.clone());
+                        crate::pdf_calc::eval(&data, &[x], &range)
+                    }
+                    _ => None,
+                };
+                out.unwrap_or_else(|| {
+                    self.warn("PostScript calculator function not readable; approximated");
+                    vec![t]
+                })
             }
+            _ => vec![t],
         }
     }
 
@@ -3457,9 +3710,39 @@ impl<'a> Importer<'a> {
             if flags & (1 << 6) != 0 {
                 italic = true;
             }
-            if let Some(w) = self.get(desc, b"StemV").and_then(Self::num) {
-                if w >= 120.0 {
-                    bold = true;
+            // The weight the font itself states (an embedded TrueType or
+            // OpenType font's own, else the descriptor's FontWeight) goes
+            // before the stem width, which some producers only estimate
+            // (#4212: a regular font with /StemV 131 came out bold).
+            let stated = self
+                .get(desc, b"FontFile2")
+                .or_else(|| self.get(desc, b"FontFile3"))
+                .and_then(|o| match o {
+                    Object::Stream(s) => {
+                        let data = s
+                            .decompressed_content()
+                            .unwrap_or_else(|_| s.content.clone());
+                        ttf_parser::Face::parse(&data, 0)
+                            .ok()
+                            .filter(|f| f.tables().os2.is_some())
+                            .map(|f| f.weight().to_number())
+                    }
+                    _ => None,
+                })
+                .map(f64::from)
+                .or_else(|| self.get(desc, b"FontWeight").and_then(Self::num));
+            match stated {
+                Some(w) => {
+                    if w >= 600.0 {
+                        bold = true;
+                    }
+                }
+                None => {
+                    if let Some(w) = self.get(desc, b"StemV").and_then(Self::num) {
+                        if w >= 120.0 {
+                            bold = true;
+                        }
+                    }
                 }
             }
             if let Some(mw) = self.get(desc, b"MissingWidth").and_then(Self::num) {
@@ -3481,7 +3764,10 @@ impl<'a> Importer<'a> {
         let one_byte = if two_byte {
             None
         } else {
-            Some(self.simple_encoding(fd, &base, &subtype))
+            let builtin = descriptor
+                .as_ref()
+                .and_then(|d| self.type1_program_encoding(d));
+            Some(self.simple_encoding(fd, &base, &subtype, builtin))
         };
         // Widths.
         let mut widths = HashMap::new();
@@ -3577,7 +3863,7 @@ impl<'a> Importer<'a> {
             }
         }
         let glyphs = if self.curves && type3_matrix.is_none() {
-            self.glyph_source(&desc_font, descriptor.as_ref(), two_byte, one_byte)
+            self.glyph_source(fd, &desc_font, descriptor.as_ref(), two_byte, one_byte)
         } else {
             None
         };
@@ -3600,6 +3886,7 @@ impl<'a> Importer<'a> {
     /// descendant font's `CIDToGIDMap` for a two-byte font.
     fn glyph_source(
         &self,
+        font_dict: &Dictionary,
         desc_font: &Dictionary,
         descriptor: Option<&Dictionary>,
         two_byte: bool,
@@ -3623,7 +3910,10 @@ impl<'a> Importer<'a> {
             let d = s.decompressed_content().ok().or(Some(s.content.clone()))?;
             (d, sub != b"OpenType")
         } else {
-            return None;
+            // A Type 1 program, read as the OpenType font a Type 1 font
+            // file installed here becomes (#3810).
+            let d = self.get(desc, b"FontFile").and_then(stream_bytes)?;
+            (tracedraw_text::type1::convert(&d, None)?, false)
         };
         let cid_to_gid = if two_byte {
             match self.get(desc_font, b"CIDToGIDMap") {
@@ -3637,7 +3927,12 @@ impl<'a> Importer<'a> {
         } else {
             None
         };
-        crate::pdf_glyphs::GlyphSource::new(data, cff, two_byte, cid_to_gid, encoding)
+        let names = if two_byte {
+            None
+        } else {
+            self.encoding_glyph_names(font_dict)
+        };
+        crate::pdf_glyphs::GlyphSource::new(data, cff, two_byte, cid_to_gid, encoding, names)
     }
 
     /// Correct a two-byte font's ToUnicode map that gives Indic glyphs
@@ -3663,7 +3958,10 @@ impl<'a> Importer<'a> {
             .any(|(code, c)| map.get(code).is_some_and(|t| *t != c.to_string()));
         let fixes = if scrambled {
             let units = self.text_units(key, map);
-            let mut fixes = unscramble_tounicode(map, &nominal, marks, &units);
+            // The glyphs whose text their own outlines tell (a letter
+            // with a sign, a half form, a longer short i sign).
+            let shaped = self.outline_indic(desc_font, descriptor, &units);
+            let mut fixes = unscramble_tounicode(map, &nominal, &shaped, marks, &units);
             // The same font installed here says outright what each of its
             // glyphs stands for; the map is worked out only for the
             // others.
@@ -3750,6 +4048,9 @@ impl<'a> Importer<'a> {
             .and_then(|o| o.as_name().ok())
             .map(|n| String::from_utf8_lossy(n).into_owned());
         if let Some(base) = base {
+            // The whole family ("Lohit Devanagari", #3651), then its first
+            // word as before.
+            families.push(split_font_name(&base).0);
             let name = base.split_once('+').map_or(base.as_str(), |(_, n)| n);
             let name = name.split([',', '-']).next().unwrap_or(name);
             families.push(name.to_string());
@@ -3757,6 +4058,50 @@ impl<'a> Importer<'a> {
         families.retain(|f| !f.trim().is_empty());
         families.dedup();
         let texts = crate::pdf_indic::glyph_texts(&data, &families, &used);
+        for code in codes {
+            if let Some(t) = gid_of(code).and_then(|g| texts.get(&g)) {
+                out.insert(code, t.clone());
+            }
+        }
+        out
+    }
+
+    /// The text of the codes `units` show in a two-byte TrueType font
+    /// whose glyphs the font's `cmap` does not name, as far as their
+    /// outlines tell (see [`crate::pdf_indic_shapes`]).
+    fn outline_indic(
+        &self,
+        desc_font: &Dictionary,
+        descriptor: Option<&Dictionary>,
+        units: &[Vec<u32>],
+    ) -> HashMap<u32, String> {
+        let mut out = HashMap::new();
+        let Some(Object::Stream(s)) = descriptor.and_then(|d| self.get(d, b"FontFile2")) else {
+            return out;
+        };
+        let Some(data) = s.decompressed_content().ok() else {
+            return out;
+        };
+        let Ok(face) = ttf_parser::Face::parse(&data, 0) else {
+            return out;
+        };
+        let cid_to_gid: Option<Vec<u16>> = match self.get(desc_font, b"CIDToGIDMap") {
+            Some(Object::Stream(m)) => m.decompressed_content().ok().map(|b| {
+                b.chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect()
+            }),
+            _ => None,
+        };
+        let gid_of = |code: u32| match &cid_to_gid {
+            Some(m) => m.get(code as usize).copied(),
+            None => u16::try_from(code).ok(),
+        };
+        let mut codes: Vec<u32> = units.iter().flatten().copied().collect();
+        codes.sort_unstable();
+        codes.dedup();
+        let used: Vec<u16> = codes.iter().filter_map(|c| gid_of(*c)).collect();
+        let texts = crate::pdf_indic_shapes::glyph_texts(&face, &used);
         for code in codes {
             if let Some(t) = gid_of(code).and_then(|g| texts.get(&g)) {
                 out.insert(code, t.clone());
@@ -3904,11 +4249,42 @@ impl<'a> Importer<'a> {
         units
     }
 
+    /// The glyph names a simple font's `/Encoding` gives codes in its
+    /// `Differences`, by code; `None` for a font that names no encoding
+    /// (its program's own applies).
+    fn encoding_glyph_names(&self, fd: &Dictionary) -> Option<Vec<Option<String>>> {
+        let mut names = vec![None; 256];
+        match self.get(fd, b"Encoding")? {
+            Object::Name(_) => {}
+            Object::Dictionary(ed) => {
+                if let Some(Object::Array(diff)) = self.get(ed, b"Differences") {
+                    let mut code = 0usize;
+                    for item in diff {
+                        match self.deref(item) {
+                            Object::Integer(i) => code = (*i).max(0) as usize,
+                            Object::Real(r) => code = (*r).max(0.0) as usize,
+                            Object::Name(g) => {
+                                if let Some(slot) = names.get_mut(code) {
+                                    *slot = Some(String::from_utf8_lossy(g).into_owned());
+                                }
+                                code += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(names)
+    }
+
     fn simple_encoding(
         &mut self,
         fd: &Dictionary,
         base: &str,
         subtype: &[u8],
+        builtin: Option<[Option<char>; 256]>,
     ) -> [Option<char>; 256] {
         let symbolic = base.contains("Symbol") || base.contains("Dingbat");
         let mut table: [Option<char>; 256] = if symbolic && subtype != b"TrueType" {
@@ -3925,6 +4301,10 @@ impl<'a> Importer<'a> {
                     if let Some(t) = named_encoding(n) {
                         table = t;
                     }
+                } else if let Some(b) = builtin {
+                    // Differences from no named base start from the
+                    // embedded program's own encoding (9.6.5.1).
+                    table = b;
                 } else if !symbolic {
                     table = standard_table(STANDARD_ENCODING);
                 }
@@ -3948,12 +4328,35 @@ impl<'a> Importer<'a> {
                 }
             }
             _ => {
-                if !symbolic {
+                if let Some(b) = builtin {
+                    // No encoding named: an embedded Type 1 program's codes
+                    // are those of its own encoding (#3810).
+                    table = b;
+                } else if !symbolic {
                     table = standard_table(WIN_ANSI_ENCODING);
                 }
             }
         }
         table
+    }
+
+    /// The built-in encoding of the Type 1 program a font descriptor
+    /// embeds (`FontFile`), as the characters its codes stand for; `None`
+    /// with no such program or one that uses the Standard encoding.
+    fn type1_program_encoding(&self, desc: &Dictionary) -> Option<[Option<char>; 256]> {
+        let Some(Object::Stream(s)) = self.get(desc, b"FontFile") else {
+            return None;
+        };
+        let data = s
+            .decompressed_content()
+            .ok()
+            .unwrap_or_else(|| s.content.clone());
+        let entries = tracedraw_text::type1::own_encoding(&data)?;
+        let mut table = [None; 256];
+        for (code, name) in entries {
+            table[usize::from(code)] = glyph_name_to_char(name.as_bytes());
+        }
+        Some(table)
     }
 
     fn show_text(
@@ -4001,10 +4404,38 @@ impl<'a> Importer<'a> {
             }
             *text_matrix *= Affine::translate((advance, 0.0));
             if !path.elements().is_empty() {
+                // Glyph outlines fill by the nonzero rule: where letters
+                // touch or overlap (script fonts, tight spacing) or a
+                // letter's own contours cross, the overlap stays filled
+                // rather than becoming a hole (#3525).
+                let nonzero = crate::nonzero_matters(&path);
                 let mut shape = self.new_shape(ShapeKind::Path { path, closed: true });
-                shape.fill = Fill::Solid(gs.fill.unwrap_or(Color::BLACK));
-                shape.stroke = None;
+                if nonzero {
+                    shape.fill_rule = tracedraw_core::shaping::FillRule::NonZero;
+                }
+                shape.fill = if text_filled(gs) {
+                    match &gs.fill_pattern {
+                        Some(p) => p.clone(),
+                        None => Fill::Solid(gs.fill.unwrap_or(Color::BLACK)),
+                    }
+                } else {
+                    Fill::None
+                };
+                // Filled and outlined text (bold made up for a font with
+                // no bold face) keeps its outline, so it stays bold; text
+                // with an outline of its own keeps that outline.
+                shape.stroke = gs
+                    .stroke
+                    .filter(|_| fake_bold(gs))
+                    .map(|c| {
+                        let w = (gs.line_width * Self::scale_of(gs.ctm)).max(Stroke::HAIRLINE);
+                        let mut st = Stroke::new(c, w);
+                        st.join = LineJoin::Round;
+                        st
+                    })
+                    .or_else(|| text_outline(gs));
                 shape.opacity = gs.fill_alpha;
+                masked(&mut shape, &gs.soft_mask);
                 let clip = gs.clip.clone();
                 self.push(shape, &clip);
             }
@@ -4064,8 +4495,13 @@ impl<'a> Importer<'a> {
         let same_run = match run {
             Some(r) => {
                 std::rc::Rc::ptr_eq(&r.font, &font)
+                    && r.stroked_bold == fake_bold(gs)
+                    && r.filled == text_filled(gs)
+                    && r.outline == text_outline(gs)
+                    && r.mask == gs.soft_mask
                     && (r.size_pt - size_pt).abs() < 1e-6
                     && r.fill == gs.fill
+                    && r.pattern == gs.fill_pattern
                     && (same_line(&r.matrix, &trm, r.end_x, gs.font_size)
                         || (joins
                             && near_line(
@@ -4082,16 +4518,31 @@ impl<'a> Importer<'a> {
             if let Some(mut r) = run.take() {
                 // An ActualText whose glyphs go on in another text: both
                 // texts keep their glyphs' own characters.
+                // Only spaces shown so far, for an ActualText that starts
+                // with a space or tab (a tab stop, then the word): the
+                // spaces stay here and the rest of it goes to the glyphs
+                // in the next text (#3177).
                 if given == Some(true) {
                     if let Some(a) = self.actual.as_mut() {
-                        a.broken = true;
                         if let Some(at) = a.at {
+                            r.xs = None;
                             r.text.truncate(at);
                             r.text.push_str(&a.own);
                             r.typed.retain(|t| t.start < at);
                         }
+                        let rest = a.text.trim_start();
+                        if a.own.trim().is_empty() && !rest.is_empty() && rest.len() < a.text.len()
+                        {
+                            a.text = rest.to_string();
+                            a.shown = false;
+                            a.at = None;
+                            a.own.clear();
+                            given = Some(false);
+                        } else {
+                            a.broken = true;
+                            given = None;
+                        }
                     }
-                    given = None;
                 }
                 self.flush_run(r);
             }
@@ -4103,12 +4554,19 @@ impl<'a> Importer<'a> {
                     matrix: trm,
                     end_x: 0.0,
                     fill: gs.fill,
+                    pattern: gs.fill_pattern.clone(),
                     alpha: gs.fill_alpha,
                     clip: gs.clip.clone(),
                     space_pending: false,
                     reach: 0.0,
                     typed: Vec::new(),
                     reph_glyph: false,
+                    xs: Some(Vec::new()),
+                    ink_x: None,
+                    stroked_bold: fake_bold(gs),
+                    filled: text_filled(gs),
+                    outline: text_outline(gs),
+                    mask: gs.soft_mask.clone(),
                 });
             }
         } else if let (Some(r), Some((new_end, len))) = (run.as_mut(), along) {
@@ -4118,6 +4576,9 @@ impl<'a> Importer<'a> {
             let em = r.size_pt * PT_MM;
             if (gap > em * 0.18 || r.space_pending) && !joins && !r.text.ends_with(' ') {
                 r.text.push(' ');
+                if let Some(xs) = r.xs.as_mut() {
+                    xs.push(r.reach);
+                }
             }
             r.space_pending = false;
             r.end_x = new_end;
@@ -4135,6 +4596,12 @@ impl<'a> Importer<'a> {
                 if own == "\u{0930}\u{094D}" && w0.abs() < 0.15 {
                     r.reph_glyph = true;
                 }
+                // The first glyph that draws something, by its own
+                // character (inside an ActualText too, whose text starts
+                // with the tab its space glyph stands for).
+                if r.ink_x.is_none() && !own.trim().is_empty() {
+                    r.ink_x = Some(r.end_x + advance);
+                }
                 match (given.is_some(), self.actual.as_mut()) {
                     (true, Some(a)) => {
                         if !a.shown {
@@ -4142,11 +4609,19 @@ impl<'a> Importer<'a> {
                             a.at = Some(r.text.len());
                             let at = r.text.len();
                             r.text.push_str(&a.text);
+                            if let Some(xs) = r.xs.as_mut() {
+                                xs.extend(a.text.chars().map(|_| r.end_x + advance));
+                            }
                             r.typed.push(at..r.text.len());
                         }
                         a.own.push_str(&own);
                     }
-                    _ => r.text.push_str(&own),
+                    _ => {
+                        r.text.push_str(&own);
+                        if let Some(xs) = r.xs.as_mut() {
+                            xs.extend(own.chars().map(|_| r.end_x + advance));
+                        }
+                    }
                 }
             } else if let Some(a) = self.actual.as_mut().filter(|_| given.is_some()) {
                 a.shown = true;
@@ -4170,7 +4645,22 @@ impl<'a> Importer<'a> {
             return;
         }
         // Take the size out of the matrix: the span carries it in points.
-        let transform = r.matrix * Affine::scale(1.0 / scale);
+        let mut transform = r.matrix * Affine::scale(1.0 / scale);
+        // Upright text slanted forward by its matrix is italic made up for
+        // a font with no italic face: the span says italic and the slant
+        // goes, so the letters are not slanted twice (#2569).
+        let mut slanted = false;
+        {
+            let c = transform.as_coeffs();
+            let det = c[0] * c[3] - c[1] * c[2];
+            if c[1].abs() < 1e-6 && c[0] > 0.0 && c[3] > 0.0 && det > 0.0 {
+                let shear = c[2] / c[3];
+                if (0.1..0.5).contains(&shear) {
+                    slanted = true;
+                    transform = Affine::new([c[0], 0.0, 0.0, c[3], c[4], c[5]]);
+                }
+            }
+        }
         // Hindi and the other Devanagari languages: back from the order
         // the glyphs are drawn in to the order they are typed (#585).
         // Vowels drawn as two glyphs become one character again first.
@@ -4184,20 +4674,75 @@ impl<'a> Importer<'a> {
             .chain(std::iter::once(&(r.text.len()..r.text.len())))
         {
             if let Some(between) = r.text.get(from..part.start) {
-                text.push_str(&devanagari_typed_order(
-                    &devanagari_compose(between),
-                    r.reph_glyph,
-                    r.font.drawn_order,
-                ));
+                let between = devanagari_compose(between);
+                // A short i sign right after the letter an ActualText
+                // gave is typed after it: the text after an ActualText
+                // is read with that letter before it (#3177).
+                let before = text
+                    .chars()
+                    .last()
+                    .filter(|c| deva_consonant(*c) || *c == DEVA_NUKTA);
+                let ordered = match before {
+                    Some(b) if between.starts_with(DEVA_SIGN_I) => {
+                        let with = devanagari_typed_order(
+                            &format!("{b}{between}"),
+                            r.reph_glyph,
+                            r.font.drawn_order,
+                        );
+                        with.strip_prefix(b).map(str::to_string).unwrap_or_else(|| {
+                            devanagari_typed_order(&between, r.reph_glyph, r.font.drawn_order)
+                        })
+                    }
+                    _ => devanagari_typed_order(&between, r.reph_glyph, r.font.drawn_order),
+                };
+                text.push_str(&ordered);
             }
             if let Some(given) = r.text.get(part.clone()) {
                 text.push_str(&devanagari_compose(given));
             }
             from = part.end;
         }
+        // Hebrew and Arabic: back from the order the glyphs are drawn in,
+        // left to right on the page, to the order they are typed. Text an
+        // ActualText gave is in typed order already.
+        let text = if r.typed.is_empty() {
+            rtl_typed_order(&text)
+        } else {
+            text
+        };
+        // A text that starts with spaces or tabs (the space glyph a word
+        // processor draws for a tab before a list item's words) starts at
+        // its first letter, where the file draws it, without them: the
+        // tab went to a tab stop of TraceDraw's and a space did not, so
+        // the words of one item stood further on than the file has them
+        // and those of another (an item whose tab glyph came in as a
+        // space, as "डॉ." did) over the bullet before it (#3718).
+        let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
+        let shift = match r.ink_x {
+            Some(x) if lead > 0 && x > 0.0 && x.is_finite() => x,
+            _ => 0.0,
+        };
+        let (text, xs) = if shift > 0.0 {
+            let dropped = text[..lead].chars().count();
+            let xs = r.xs.map(|xs| {
+                xs.into_iter()
+                    .skip(dropped)
+                    .map(|x| x - shift)
+                    .collect::<Vec<_>>()
+            });
+            let rest = text[lead..].to_string();
+            let same = text == r.text;
+            (rest, xs.filter(|_| same))
+        } else {
+            let same = text == r.text;
+            (text, r.xs.filter(|_| same))
+        };
+        transform *= Affine::translate((shift * scale, 0.0));
+        // The characters' places hold only while the text is as drawn.
+        let text_chars = text.chars().count();
         let span = TextSpan {
-            bold: r.font.bold,
-            italic: r.font.italic,
+            bold: r.font.bold || r.stroked_bold,
+            italic: r.font.italic || slanted,
             ..TextSpan::new(text, r.font.family.clone(), r.size_pt)
         };
         let mut shape = self.new_shape(ShapeKind::Text {
@@ -4210,14 +4755,114 @@ impl<'a> Importer<'a> {
         });
         shape.transform = transform;
         shape.fill = match r.fill {
+            _ if !r.filled => Fill::None,
+            _ if r.pattern.is_some() => r.pattern.clone().unwrap_or_default(),
             Some(c) => Fill::Solid(c),
             None => Fill::Solid(Color::BLACK),
         };
-        shape.stroke = None;
+        shape.stroke = r.outline;
         shape.opacity = r.alpha;
+        masked(&mut shape, &r.mask);
         let _ = r.font.type3_matrix;
+        self.line_widths.insert(shape.id, (r.reach - shift) * scale);
+        if let Some(xs) = xs.filter(|xs| xs.len() == text_chars) {
+            self.char_xs
+                .insert(shape.id, xs.iter().map(|x| x * scale).collect());
+        }
         self.push(shape, &r.clip);
     }
+}
+
+/// `visual`, a line of text in the order its glyphs are drawn (left to
+/// right on the page), in the order it is typed: the words of Hebrew and
+/// Arabic (letters written right to left) turned around, with the Latin
+/// words and the numbers among them kept as they read, as the Unicode
+/// bidirectional algorithm lays typed text out (applied to the drawn
+/// text, it gives it back as typed). A letter keeps the marks after it
+/// (Hebrew points, Arabic vowels). Text with no such letters is left as
+/// it is. A PDF draws such text so, and Hebrew came in reversed: "שלום"
+/// drawn ם ו ל ש came in as "םולש".
+fn rtl_typed_order(visual: &str) -> String {
+    use unicode_bidi::{bidi_class, BidiClass, BidiInfo};
+    let rtl = |c: char| matches!(bidi_class(c), BidiClass::R | BidiClass::AL);
+    if !visual.chars().any(rtl) {
+        return visual.to_string();
+    }
+    let info = BidiInfo::new(visual, None);
+    // Each letter with the marks after it, at the letter's level.
+    let mut clusters: Vec<(u8, &str)> = Vec::new();
+    let mut start = 0;
+    for (i, c) in visual.char_indices().skip(1) {
+        if bidi_class(c) != BidiClass::NSM {
+            clusters.push((
+                info.levels.get(start).map_or(0, |l| l.number()),
+                &visual[start..i],
+            ));
+            start = i;
+        }
+    }
+    clusters.push((
+        info.levels.get(start).map_or(0, |l| l.number()),
+        &visual[start..],
+    ));
+    // From the highest level down to the lowest odd one, every run of
+    // clusters at that level or higher turns around.
+    let highest = clusters.iter().map(|c| c.0).max().unwrap_or(0);
+    let lowest = clusters.iter().map(|c| c.0).min().unwrap_or(0);
+    let lowest_odd = lowest | 1;
+    let mut level = highest;
+    while level >= lowest_odd && level > 0 {
+        let mut i = 0;
+        while i < clusters.len() {
+            if clusters[i].0 >= level {
+                let from = i;
+                while i < clusters.len() && clusters[i].0 >= level {
+                    i += 1;
+                }
+                clusters[from..i].reverse();
+            } else {
+                i += 1;
+            }
+        }
+        level -= 1;
+    }
+    clusters.iter().map(|c| c.1).collect()
+}
+
+/// Text drawn filled and outlined (render mode 2, or 6 with clipping) with
+/// an outline: how bold is made up for a font with no bold face.
+fn fake_bold(gs: &GState) -> bool {
+    matches!(gs.render_mode, 2 | 6)
+        && gs.stroke.is_some()
+        && gs.line_width > 0.0
+        && gs.stroke == gs.fill
+}
+
+/// Text drawn filled: render modes 0, 2, 4 and 6 (3 and 7 draw nothing,
+/// 1 and 5 only outline).
+fn text_filled(gs: &GState) -> bool {
+    matches!(gs.render_mode, 0 | 2 | 4 | 6)
+}
+
+/// The outline text is drawn with: outlined only (render mode 1 or 5),
+/// or filled and outlined (2 or 6) in an outline colour other than the
+/// fill's, as TraceDraw writes text with an outline. Filled and outlined
+/// in its fill colour is bold made up ([`fake_bold`]), not an outline.
+fn text_outline(gs: &GState) -> Option<Stroke> {
+    let outlined = match gs.render_mode {
+        1 | 5 => true,
+        2 | 6 => !fake_bold(gs),
+        _ => false,
+    };
+    let c = gs.stroke.filter(|_| outlined)?;
+    let scale = Importer::scale_of(gs.ctm);
+    let mut st = Stroke::new(c, (gs.line_width * scale).max(Stroke::HAIRLINE));
+    st.cap = gs.cap;
+    st.join = gs.join;
+    if !gs.dash.is_empty() && st.width > 0.0 {
+        st.dash = gs.dash.iter().map(|d| d * scale / st.width).collect();
+    }
+    Some(st)
 }
 
 /// Same baseline and direction, continuing after the previous advance.
@@ -4467,7 +5112,31 @@ fn split_font_name(base: &str) -> (String, bool, bool) {
         || lower.contains("heavy")
         || lower.contains("semibold");
     let italic = lower.contains("italic") || lower.contains("oblique");
-    let mut family = name.split([',', '-']).next().unwrap_or(name).to_string();
+    // The parts after the last dashes or commas that only name a style
+    // go ("-BoldItalicMT", ",Bold"). The rest is the family's own name: a
+    // number tells one font of a series from the next ("Raj-01" is not
+    // "Raj-02", #3554), and a word is part of the name ("Lohit-Devanagari"
+    // is the family Lohit Devanagari, not Lohit, #3651).
+    let mut family = name.to_string();
+    while let Some(at) = family.rfind([',', '-']) {
+        if !style_words_only(&family[at + 1..]) {
+            break;
+        }
+        family.truncate(at);
+    }
+    // A dash before a word is a space in the family's name; one before a
+    // number stays ("Raj-01").
+    let family_parts: Vec<&str> = family.split('-').collect();
+    let mut family = family_parts.first().copied().unwrap_or("").to_string();
+    for part in &family_parts[1..] {
+        let sep = if part.chars().any(|c| c.is_ascii_digit()) {
+            '-'
+        } else {
+            ' '
+        };
+        family.push(sep);
+        family.push_str(part);
+    }
     for suffix in ["MT", "PSMT", "PS"] {
         if family.len() > suffix.len() + 2 && family.ends_with(suffix) {
             family.truncate(family.len() - suffix.len());
@@ -4484,6 +5153,27 @@ fn split_font_name(base: &str) -> (String, bool, bool) {
         other => other.to_string(),
     };
     (family, bold, italic)
+}
+
+/// Whether what follows a font name's dash or comma only names a style, so
+/// that it can go: "BoldItalicMT" and "Regular" go; "01", "55Roman" and
+/// a word of the name such as "Devanagari" stay (#3651).
+fn style_words_only(tail: &str) -> bool {
+    // Longer words first, so "semibold" is not read as "semi" and "bold".
+    const WORDS: &str = "semibold demibold extrabold ultrabold extralight ultralight \
+        semicondensed extracondensed ultracondensed semiexpanded \
+        bolditalic bold italic oblique regular roman light medium black heavy thin book \
+        condensed cond narrow extended expanded normal demi psmt mt ps it bd semi -";
+    let mut rest = tail.to_ascii_lowercase();
+    rest.retain(|c| c != ',' && c != ' ');
+    while !rest.is_empty() {
+        match WORDS.split_whitespace().find(|w| rest.starts_with(w)) {
+            Some(w) => rest.drain(..w.len()),
+            // Anything else is part of the family's name.
+            None => return false,
+        };
+    }
+    true
 }
 
 /// Parse a ToUnicode CMap (bfchar and bfrange sections) into code -> text.
@@ -5046,6 +5736,30 @@ fn glyph_name_to_char(name: &[u8]) -> Option<char> {
         return n.chars().next();
     }
     // gXX / cidXX / GXX are glyph indices with no Unicode meaning.
+    let table = glyph_name_table();
+    table.iter().find(|(k, _)| *k == n).map(|(_, c)| *c)
+}
+
+/// The glyph names a font may give the character `c`, likeliest first:
+/// its names in [`glyph_name_table`] (a letter of ASCII by itself), then
+/// the `uniXXXX` form.
+pub(crate) fn char_glyph_names(c: char) -> Vec<String> {
+    let mut out: Vec<String> = glyph_name_table()
+        .iter()
+        .filter(|(_, k)| *k == c)
+        .map(|(n, _)| (*n).to_string())
+        .collect();
+    if c.is_ascii_alphabetic() {
+        out.insert(0, c.to_string());
+    }
+    if let Ok(v) = u16::try_from(u32::from(c)) {
+        out.push(format!("uni{v:04X}"));
+    }
+    out
+}
+
+/// Glyph names and their characters, for [`glyph_name_to_char`].
+fn glyph_name_table() -> &'static [(&'static str, char)] {
     let table: &[(&str, char)] = &[
         ("space", ' '),
         ("exclam", '!'),
@@ -5213,6 +5927,12 @@ fn glyph_name_to_char(name: &[u8]) -> Option<char> {
         ("florin", '\u{192}'),
         ("circumflex", '\u{2c6}'),
         ("tilde", '\u{2dc}'),
+        ("caron", '\u{2c7}'),
+        ("breve", '\u{2d8}'),
+        ("dotaccent", '\u{2d9}'),
+        ("ring", '\u{2da}'),
+        ("ogonek", '\u{2db}'),
+        ("hungarumlaut", '\u{2dd}'),
         ("dotlessi", '\u{131}'),
         ("Lslash", '\u{141}'),
         ("lslash", '\u{142}'),
@@ -5255,7 +5975,7 @@ fn glyph_name_to_char(name: &[u8]) -> Option<char> {
         ("Scedilla", '\u{15e}'),
         ("scedilla", '\u{15f}'),
     ];
-    table.iter().find(|(k, _)| *k == n).map(|(_, c)| *c)
+    table
 }
 
 /// Most pixels on a side of a picture as it comes into the drawing when
@@ -5378,6 +6098,77 @@ impl Shrink {
     }
 }
 
+/// The RGBA pixels of a JPEG with four components (CMYK, or CMYK stored
+/// as YCCK) whose samples are the inks as `decode` reads them: a pair
+/// starting at 1 turns that ink over, as for any picture of a PDF. `None`
+/// when the JPEG has no four components or cannot be decoded.
+fn cmyk_jpeg_rgba(data: &[u8], decode: &[f64]) -> Option<Vec<u8>> {
+    use zune_jpeg::zune_core::{
+        bytestream::ZCursor, colorspace::ColorSpace as Zcs, options::DecoderOptions,
+    };
+    use zune_jpeg::JpegDecoder;
+    let mut probe = JpegDecoder::new(ZCursor::new(data));
+    probe.decode_headers().ok()?;
+    let input = probe.input_colorspace()?;
+    if !matches!(input, Zcs::CMYK | Zcs::YCCK) {
+        return None;
+    }
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(input)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX);
+    let mut dec = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    let raw = dec.decode().ok()?;
+    let turn: [bool; 4] = std::array::from_fn(|i| decode.get(2 * i).is_some_and(|v| *v == 1.0));
+    let mut screen = CmykScreen::default();
+    let mut out = Vec::with_capacity(raw.len());
+    for px in raw.chunks_exact(4) {
+        let mut ink = [px[0], px[1], px[2], px[3]];
+        if input == Zcs::YCCK {
+            // The first three are a YCbCr colour whose components, turned
+            // over, are the cyan, magenta and yellow samples.
+            let (y, cb, cr) = (px[0] as f32, px[1] as f32 - 128.0, px[2] as f32 - 128.0);
+            let to8 = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+            ink[0] = 255 - to8(y + 1.402 * cr);
+            ink[1] = 255 - to8(y - 0.344_136 * cb - 0.714_136 * cr);
+            ink[2] = 255 - to8(y + 1.772 * cb);
+        }
+        for (v, t) in ink.iter_mut().zip(turn) {
+            if t {
+                *v = 255 - *v;
+            }
+        }
+        let [r, g, b] = screen.rgb(ink);
+        out.extend_from_slice(&[r, g, b, 255]);
+    }
+    Some(out)
+}
+
+/// Screen colours of CMYK samples, as a CMYK colour of the drawing shows
+/// (the press model, or the CMYK profile when one is loaded), each
+/// sample worked out once. Taken as plain 1 - ink, solid cyan and
+/// magenta came in as a pure RGB blue far brighter than any press
+/// prints, unlike the same colour drawn as a vector (#3225).
+#[derive(Default)]
+struct CmykScreen {
+    seen: std::collections::HashMap<[u8; 4], [u8; 3]>,
+}
+
+impl CmykScreen {
+    fn rgb(&mut self, ink: [u8; 4]) -> [u8; 3] {
+        *self.seen.entry(ink).or_insert_with(|| {
+            let f = |v: u8| v as f32 / 255.0;
+            Color::Cmyk {
+                c: f(ink[0]),
+                m: f(ink[1]),
+                y: f(ink[2]),
+                k: f(ink[3]),
+            }
+            .to_rgb8()
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5426,6 +6217,32 @@ mod tests {
         ];
         objs.extend(extra.iter().cloned());
         pdf(&objs)
+    }
+
+    /// `f` fills by the nonzero rule, `f*` by even-odd: two overlapping
+    /// squares in one path stay filled where they overlap with `f`, as
+    /// a letter in curves does (#3224). A one-subpath fill stays as is.
+    #[test]
+    fn nonzero_fills_keep_their_overlaps() {
+        use tracedraw_core::shaping::FillRule;
+        let bytes = one_page(
+            "0 g 10 10 m 50 10 l 50 50 l 10 50 l h 30 30 m 70 30 l 70 70 l 30 70 l h f \
+             20 20 m 60 20 l 60 60 l 20 60 l h 40 40 m 80 40 l 80 80 l 40 80 l h f* \
+             10 10 m 50 10 l 50 50 l h f",
+            "<< >>",
+            &[],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 3, "{:?}", imp.warnings);
+        assert_eq!(shapes[0].fill_rule, FillRule::NonZero);
+        assert_eq!(shapes[1].fill_rule, FillRule::EvenOdd);
+        assert!(shapes[1]
+            .data
+            .iter()
+            .any(|(k, v)| k == "fill.rule" && v == "evenodd"));
+        assert_eq!(shapes[2].fill_rule, FillRule::EvenOdd);
     }
 
     #[test]
@@ -5535,6 +6352,69 @@ mod tests {
             assert_eq!(devanagari_logical_order(typed, false), typed);
             assert_eq!(devanagari_logical_order(typed, true), typed);
         }
+    }
+
+    /// Hebrew and Arabic drawn as PDFs draw them, left to right on the
+    /// page, come back in the order they are typed: the words turned
+    /// around, Latin words and numbers among them as they read, points
+    /// staying on their letters. Hebrew came in reversed.
+    #[test]
+    fn hebrew_and_arabic_from_a_pdf_come_back_in_typed_order() {
+        let cases = [
+            (
+                "\u{5DD}\u{5DC}\u{5D5}\u{5E2} \u{5DD}\u{5D5}\u{5DC}\u{5E9}",
+                "\u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{5E2}\u{5D5}\u{5DC}\u{5DD}",
+            ),
+            (
+                "Hebrew \u{5DD}\u{5D5}\u{5DC}\u{5E9}",
+                "Hebrew \u{5E9}\u{5DC}\u{5D5}\u{5DD}",
+            ),
+            (
+                "123 \u{5DD}\u{5D5}\u{5DC}\u{5E9}",
+                "\u{5E9}\u{5DC}\u{5D5}\u{5DD} 123",
+            ),
+            // שָׁלוֹם with its points: drawn ם, וֹ, ל, שָׁ.
+            (
+                "\u{5DD}\u{5D5}\u{5B9}\u{5DC}\u{5E9}\u{5B8}\u{5C1}",
+                "\u{5E9}\u{5B8}\u{5C1}\u{5DC}\u{5D5}\u{5B9}\u{5DD}",
+            ),
+            // مرحبا
+            (
+                "\u{627}\u{628}\u{62D}\u{631}\u{645}",
+                "\u{645}\u{631}\u{62D}\u{628}\u{627}",
+            ),
+        ];
+        for (drawn, typed) in cases {
+            assert_eq!(rtl_typed_order(drawn), typed, "{drawn}");
+        }
+        for plain in [
+            "abc def",
+            "\u{915}\u{93F}\u{924}\u{93E}\u{92C}",
+            "12.5 %",
+            "",
+        ] {
+            assert_eq!(rtl_typed_order(plain), plain);
+        }
+        // A file: a simple font whose codes A to D are ש ל ו ם, drawing
+        // "שלום" as its glyphs go on the page, ם first.
+        let cmap = "/CIDInit /ProcSet findresource begin begincmap 1 begincodespacerange <00> <FF> endcodespacerange 4 beginbfchar <41> <05E9> <42> <05DC> <43> <05D5> <44> <05DD> endbfchar endcmap";
+        let font = "<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FirstChar 65 /LastChar 68 /Widths [500 500 500 500] /ToUnicode 6 0 R >>".to_string();
+        let bytes = one_page(
+            "BT /F1 12 Tf 20 50 Td (DCBA) Tj ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font, stream("", cmap)],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<String> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some(spans[0].text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["\u{5E9}\u{5DC}\u{5D5}\u{5DD}".to_string()]);
     }
 
     /// A simple font whose codes A to O stand for Devanagari glyphs the
@@ -5689,6 +6569,7 @@ mod tests {
         let fixes = unscramble_tounicode(
             &map,
             &nominal,
+            &HashMap::new(),
             &marks,
             &[vec![1, 2, 3, 4, 5, 6], vec![8, 6, 7, 4]],
         );
@@ -5721,7 +6602,10 @@ mod tests {
         assert_eq!(devanagari_typed_order("पिश्चम", false, false), "पिश्चम");
         // A map that agrees with the font is left alone.
         let ok: HashMap<u32, String> = nominal.iter().map(|(k, c)| (*k, c.to_string())).collect();
-        assert!(unscramble_tounicode(&ok, &nominal, &marks, &[vec![1, 2, 3]]).is_empty());
+        assert!(
+            unscramble_tounicode(&ok, &nominal, &HashMap::new(), &marks, &[vec![1, 2, 3]])
+                .is_empty()
+        );
     }
 
     /// The Devanagari test corpus written to PDF by an office suite
@@ -5863,6 +6747,38 @@ mod tests {
         assert_eq!(deva_page("BT /F1 12 Tf 10 50 Td (NK) Tj ET", ""), ["क्षे"]);
     }
 
+    /// A word processor's Hindi PDF that gives some letters by ActualText
+    /// and the rest by the glyphs' own characters, already in typed order
+    /// (#3177): the short i sign after such a letter stays on it, and an
+    /// ActualText that starts with a tab keeps its letter when the tab
+    /// stop puts that letter in another text.
+    #[test]
+    fn hindi_typed_after_an_actual_text_letter_keeps_its_i_signs() {
+        // किताब: क by ActualText, then ि त ा ब as typed.
+        assert_eq!(
+            deva_page(
+                "BT /F1 12 Tf 10 50 Td /Span << /ActualText <FEFF0915> >> BDC (E) Tj EMC (BCDE) Tj ET",
+                ""
+            ),
+            ["किताब"]
+        );
+        // The same with the i sign drawn first and no ActualText still
+        // goes back to typed order.
+        assert_eq!(
+            deva_page("BT /F1 12 Tf 10 50 Td (BACDE) Tj ET", ""),
+            ["किताब"]
+        );
+        // A tab, then बु: the tab and ब in one ActualText over a space
+        // glyph and a glyph whose own character is the i sign.
+        assert_eq!(
+            deva_page(
+                "BT /F1 12 Tf 10 50 Td (A) Tj /Span << /ActualText <FEFF0009092C> >> BDC ( ) Tj 100 0 Td (B) Tj EMC (H) Tj ET",
+                ""
+            ),
+            ["क ", "बु"]
+        );
+    }
+
     #[test]
     fn vowels_drawn_as_two_glyphs_become_one_character() {
         for (drawn, typed) in [
@@ -5941,6 +6857,30 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn paint_at_alpha_zero_leaves_no_invisible_object() {
+        // Canva lays see-through boxes (ca 0) over its pictures (#2640).
+        let bytes = one_page(
+            "0 0 0 rg 0 0 50 50 re f /G0 gs 60 0 40 40 re f \
+             1 0 0 RG 5 w 0 60 40 40 re B /G1 gs 0 0 1 rg 60 60 30 30 re B",
+            "<< /ExtGState << /G0 << /ca 0 >> /G1 << /ca 1 /CA 0 >> >> >>",
+            &[],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let p = &imp.pages[0];
+        assert_eq!(p.shapes.len(), 3, "{:?}", imp.warnings);
+        assert!(matches!(p.shapes[0].fill, Fill::Solid(_)));
+        // Fill at alpha 0 and a red outline: only the outline, seen.
+        assert!(matches!(p.shapes[1].fill, Fill::None));
+        assert!(p.shapes[1].stroke.is_some());
+        assert!((p.shapes[1].opacity - 1.0).abs() < 1e-9);
+        // Outline at alpha 0: only the blue fill.
+        assert!(matches!(p.shapes[2].fill, Fill::Solid(_)));
+        assert!(p.shapes[2].stroke.is_none());
+        assert!((p.shapes[2].opacity - 1.0).abs() < 1e-9);
     }
 
     /// A circle as four curves, counter-clockwise from its right end, for
@@ -6170,6 +7110,22 @@ mod tests {
         assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
     }
 
+    /// A PDF in RGB colours, clipped ones too, opens as an RGB document,
+    /// and one in CMYK colours as a CMYK one, so a .cdr saved from it
+    /// keeps its colour model (#3917).
+    #[test]
+    fn an_rgb_pdf_opens_as_an_rgb_document() {
+        use tracedraw_core::document::PrimaryColorMode;
+        let mode = |content: &str| {
+            let mut ids = IdSource::default();
+            let imp = parse(&one_page(content, "<< >>", &[]), &mut ids).expect("parse");
+            to_document(imp, "mode").metadata.primary_color_mode
+        };
+        let clipped = "q 0 0 50 50 re W n 1 0 0 rg 0 0 100 100 re f Q 0 0 1 rg 60 60 10 10 re f";
+        assert_eq!(mode(clipped), PrimaryColorMode::Rgb);
+        assert_eq!(mode("0 1 0 0 k 0 0 100 100 re f"), PrimaryColorMode::Cmyk);
+    }
+
     #[test]
     fn axial_shading_pattern_becomes_a_fountain() {
         let bytes = one_page(
@@ -6196,6 +7152,77 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A gradient whose function is a PostScript calculator program, and
+    /// one in a Separation space whose tint transform is one, keep their
+    /// colours (#4283: a yellow gradient came in as one grey).
+    #[test]
+    fn calculator_functions_keep_a_gradients_colours() {
+        let yellow = stream(
+            "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1 0 1]",
+            "{ 0 exch 0 exch 0 }",
+        );
+        let tint = stream(
+            "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1 0 1]",
+            "{ dup 0 mul exch dup 0.2 mul exch dup 1 mul exch 0 mul }",
+        );
+        let bytes = one_page(
+            "/Pattern cs /P1 scn 0 0 100 100 re f /Pattern cs /P2 scn 100 0 100 100 re f",
+            "<< /Pattern << /P1 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [0 0 100 0] /Function 5 0 R >> >> \
+             /P2 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace [/Separation /Gold /DeviceCMYK 6 0 R] /Coords [100 0 200 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >> >> >>",
+            &[yellow, tint],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        let Fill::Fountain(f) = &shapes[0].fill else {
+            panic!("{:?}", shapes[0].fill);
+        };
+        let last = f.stops.last().unwrap().color;
+        assert_eq!(
+            last,
+            Color::Cmyk {
+                c: 0.0,
+                m: 0.0,
+                y: 1.0,
+                k: 0.0
+            },
+            "{:?}",
+            f.stops
+        );
+        assert_eq!(imp.inks.len(), 1);
+        let cmyk = imp.inks[0].cmyk;
+        assert!(
+            cmyk[0].abs() < 1e-6 && (cmyk[1] - 0.2).abs() < 1e-6 && (cmyk[2] - 1.0).abs() < 1e-6,
+            "{cmyk:?}"
+        );
+    }
+
+    /// Text filled with a gradient pattern keeps the gradient, in a text
+    /// and as curves alike (#4283: gold titles came in grey).
+    #[test]
+    fn text_filled_with_a_gradient_keeps_it() {
+        let res = "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> \
+             /Pattern << /P1 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 40 0 60] /Function << /FunctionType 2 /Domain [0 1] /C0 [0.6 0.45 0.1] /C1 [1 0.85 0.4] /N 1 >> >> >> >> >>";
+        let bytes = one_page(
+            "/Pattern cs /P1 scn BT /F1 20 Tf 20 40 Td (Gold) Tj ET 0 g BT /F1 20 Tf 20 10 Td (Plain) Tj ET",
+            res,
+            &[],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<&tracedraw_core::Shape> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.kind, ShapeKind::Text { .. }))
+            .collect();
+        assert_eq!(texts.len(), 2, "{:?}", imp.warnings);
+        let Fill::Fountain(f) = &texts[0].fill else {
+            panic!("{:?}", texts[0].fill);
+        };
+        assert_eq!(f.stops.len(), 2);
+        assert_eq!(texts[1].fill, Fill::Solid(Color::Gray { v: 0.0 }));
     }
 
     /// A damaged file opens without taking the program down: a gradient
@@ -6355,6 +7382,103 @@ mod tests {
         }
         .to_rgb8();
         assert_eq!([px[1].red(), px[1].green(), px[1].blue()], gold);
+    }
+
+    /// A one-page PDF drawing the CMYK JPEG `jpeg` (8 x 8 pixels) with
+    /// `decode` in its dictionary, and the first and last pixels of the
+    /// picture it imports as.
+    fn cmyk_jpeg_pixels(jpeg: &[u8], decode: &str) -> ([u8; 3], [u8; 3]) {
+        let mut image = format!(
+            "<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode {decode} /Length {} >>\nstream\n",
+            jpeg.len()
+        )
+        .into_bytes();
+        image.extend_from_slice(jpeg);
+        image.extend_from_slice(b"\nendstream");
+        let bytes = pdf_bin(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>".to_vec(),
+            stream("", "q 80 0 0 80 10 10 cm /Im1 Do Q").into_bytes(),
+            image,
+        ]);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let ShapeKind::Bitmap { png, .. } = &imp.pages[0].shapes[0].kind else {
+            panic!("{:?}", imp.pages[0].shapes[0].kind);
+        };
+        let pm = tiny_skia::Pixmap::decode_png(png).expect("png");
+        let px = pm.pixels();
+        let rgb = |p: &tiny_skia::PremultipliedColorU8| [p.red(), p.green(), p.blue()];
+        (rgb(&px[8 + 1]), rgb(&px[8 * 7 - 2]))
+    }
+
+    /// A CMYK JPEG stored with its inks turned over and drawn with an
+    /// inverting Decode array, the usual way such pictures are written,
+    /// comes in as it looks, not as a negative (#2322). Its left half is
+    /// full cyan, its right half half black. The inks show as the same
+    /// CMYK colours drawn as vectors do (#3225).
+    #[test]
+    fn cmyk_jpeg_with_inverting_decode_is_not_a_negative() {
+        let jpeg = include_bytes!("../testdata/cmyk-inverted.jpg");
+        let (cyan, grey) = cmyk_jpeg_pixels(jpeg, "/Decode [1 0 1 0 1 0 1 0]");
+        let near = |got: [u8; 3], c: f32, k: f32| {
+            let want = Color::Cmyk {
+                c,
+                m: 0.0,
+                y: 0.0,
+                k,
+            }
+            .to_rgb8();
+            got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 16)
+        };
+        assert!(near(cyan, 1.0, 0.0), "{cyan:?}");
+        assert!(near(grey, 0.0, 0.5), "{grey:?}");
+        // Without the Decode array the same samples are the inks as
+        // stored: no cyan and full black on the left, so near black.
+        let (left, _) = cmyk_jpeg_pixels(jpeg, "");
+        assert!(left.iter().all(|v| *v < 40), "{left:?}");
+    }
+
+    /// Solid cyan and magenta in a plain CMYK picture show as the press
+    /// prints that blue, as the same colour drawn as a vector, not as
+    /// a pure RGB blue (#3225).
+    #[test]
+    fn cmyk_pictures_show_as_cmyk_colours_do() {
+        // 2 x 1 pixels: C+M, then paper.
+        let samples = [255u8, 255, 0, 0, 0, 0, 0, 0];
+        let mut image = format!(
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Length {} >>\nstream\n",
+            samples.len()
+        )
+        .into_bytes();
+        image.extend_from_slice(&samples);
+        image.extend_from_slice(b"\nendstream");
+        let bytes = pdf_bin(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>".to_vec(),
+            stream("", "q 80 0 0 80 10 10 cm /Im1 Do Q").into_bytes(),
+            image,
+        ]);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let ShapeKind::Bitmap { png, .. } = &imp.pages[0].shapes[0].kind else {
+            panic!("{:?}", imp.pages[0].shapes[0].kind);
+        };
+        let pm = tiny_skia::Pixmap::decode_png(png).expect("png");
+        let p = pm.pixels()[0];
+        let blue = Color::Cmyk {
+            c: 1.0,
+            m: 1.0,
+            y: 0.0,
+            k: 0.0,
+        }
+        .to_rgb8();
+        assert_eq!([p.red(), p.green(), p.blue()], blue);
+        assert_ne!(blue, [0, 0, 255], "not the plain 1 - ink blue");
+        let paper = pm.pixels()[1];
+        assert_eq!([paper.red(), paper.green(), paper.blue()], [255, 255, 255]);
     }
 
     /// A one-page PDF whose objects may hold binary streams: each object
@@ -6684,6 +7808,28 @@ mod tests {
     }
 
     #[test]
+    fn a_numbered_font_keeps_its_number() {
+        for (base, family, bold, italic) in [
+            ("ABCDEF+Raj-01", "Raj-01", false, false),
+            ("Raj-100,Bold", "Raj-100", true, false),
+            ("Arial,BoldItalic", "Arial", true, true),
+            ("MitraUni-Bold", "MitraUni", true, false),
+            ("Wingdings-Regular", "Wingdings", false, false),
+            ("Raj01", "Raj01", false, false),
+            // A word after the dash is part of the name (#3651).
+            ("ABCDEF+Lohit-Devanagari", "Lohit Devanagari", false, false),
+            ("Khand-Bold", "Khand", true, false),
+            ("NotoSans-Devanagari", "NotoSans Devanagari", false, false),
+            ("KrutiDev010", "KrutiDev010", false, false),
+            ("Roboto-SemiBoldItalic", "Roboto", true, true),
+            ("OpenSans-SemiCondensedBold", "OpenSans", true, false),
+        ] {
+            let want = (family.to_string(), bold, italic);
+            assert_eq!(split_font_name(base), want, "{base}");
+        }
+    }
+
+    #[test]
     fn garbage_is_an_error_not_a_panic() {
         let mut ids = IdSource::default();
         assert!(parse(b"hello", &mut ids).is_err());
@@ -6731,6 +7877,275 @@ mod tests {
                 *b = n;
             }
         })
+    }
+
+    /// #3718: a list item's text began with a tab, marked text drawn as
+    /// a space glyph, then the letters moved on with `Td`. The text
+    /// kept the tab at the start, so in another font it pushed the
+    /// letters back over the bullet. A leading tab or space is now left
+    /// out and the text starts where its first letter was drawn.
+    #[test]
+    fn leading_tab_or_space_is_left_out_and_text_starts_at_its_first_letter() {
+        let font =
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        let bytes = one_page(
+            "BT /F1 10 Tf 1 0 0 1 20 80 Tm /Span << /ActualText <FEFF0009> >> BDC ( ) Tj EMC \
+             30 0 Td (Dr.) Tj ET \
+             BT /F1 10 Tf 1 0 0 1 20 50 Tm [( ) -2722.2 (Pro)] TJ ET \
+             BT /F1 10 Tf 1 0 0 1 50 20 Tm (Ref) Tj ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font.to_string()],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<(String, f64)> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some((
+                    spans.iter().map(|p| p.text.as_str()).collect(),
+                    s.transform.as_coeffs()[4],
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        let x = |t: &str| {
+            texts
+                .iter()
+                .find(|(s, _)| s == t)
+                .unwrap_or_else(|| panic!("{t} in {texts:?}"))
+                .1
+        };
+        let refx = x("Ref");
+        assert!((x("Dr.") - refx).abs() < 1e-6, "{texts:?}");
+        // The space is 278 thousandths of an em wide, so the letters
+        // start 30 points on, as the reference does.
+        assert!((x("Pro") - refx).abs() < 1e-3, "{texts:?}");
+    }
+
+    /// An embedded font's own weight goes before a wide stem width in its
+    /// descriptor (#4212: a regular font whose producer wrote /StemV 131
+    /// came out bold, and so did its WMF export); without an embedded
+    /// font the stem width still tells.
+    #[test]
+    fn an_embedded_fonts_own_weight_decides_bold() {
+        use lopdf::{dictionary, Object, Stream};
+        let quicksand: &[u8] = include_bytes!("../../text/testdata/Quicksand-VF.ttf");
+        let bold_of = |embed: bool| {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut desc = dictionary! {
+                "Type" => "FontDescriptor", "FontName" => "ABCDEF+Sans", "Flags" => 131076,
+                "FontBBox" => vec![0.into(), (-15).into(), 875.into(), 750.into()],
+                "ItalicAngle" => 0, "Ascent" => 750, "Descent" => -15, "CapHeight" => 742,
+                "StemV" => 131,
+            };
+            if embed {
+                let file = doc.add_object(Stream::new(dictionary! {}, quicksand.to_vec()));
+                desc.set("FontFile2", file);
+            }
+            let desc = doc.add_object(desc);
+            let font = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => "ABCDEF+Sans",
+                "FirstChar" => 65, "LastChar" => 66,
+                "Widths" => vec![600.into(), 600.into()],
+                "Encoding" => "WinAnsiEncoding", "FontDescriptor" => desc,
+            });
+            let contents = doc.add_object(Stream::new(
+                dictionary! {},
+                b"BT /F1 12 Tf 20 20 Td (AB) Tj ET".to_vec(),
+            ));
+            let pages_id = doc.new_object_id();
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+                "Contents" => contents,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(
+                    dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 },
+                ),
+            );
+            let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", catalog);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).expect("writes");
+            let mut ids = IdSource::default();
+            let imp = parse(&out, &mut ids).expect("parse");
+            imp.pages[0]
+                .shapes
+                .iter()
+                .find_map(|s| match &s.kind {
+                    ShapeKind::Text { spans, .. } => Some(spans[0].bold),
+                    _ => None,
+                })
+                .expect("a text")
+        };
+        assert!(!bold_of(true));
+        assert!(bold_of(false));
+    }
+
+    /// Bold and italic a word processor makes up for a font with no such
+    /// faces, text filled and outlined and text slanted by its matrix,
+    /// come in as bold and italic text, the slant taken out (#2569).
+    #[test]
+    fn made_up_bold_and_italic_are_bold_and_italic() {
+        let font =
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        let bytes = one_page(
+            "BT /F1 12 Tf 0.3 w 2 Tr 20 60 Td (Bold) Tj 0 Tr ET \
+             BT /F1 12 Tf 1 0 0.33 1 20 30 Tm (Slanted) Tj ET \
+             BT /F1 12 Tf 20 10 Td (Plain) Tj ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font.to_string()],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<(&str, bool, bool, f64)> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some((
+                    spans[0].text.as_str(),
+                    spans[0].bold,
+                    spans[0].italic,
+                    s.transform.as_coeffs()[2],
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!((texts[0].0, texts[0].1, texts[0].2), ("Bold", true, false));
+        assert_eq!(
+            (texts[1].0, texts[1].1, texts[1].2),
+            ("Slanted", false, true)
+        );
+        assert!(texts[1].3.abs() < 1e-9, "{texts:?}");
+        assert_eq!(
+            (texts[2].0, texts[2].1, texts[2].2),
+            ("Plain", false, false)
+        );
+    }
+
+    /// #3508: a drawing program wrote the labels of a column as one
+    /// `TJ` array, each label several ems on or back from the last
+    /// (`[(GND)-16217.9(GND)20865.4(VDD)]TJ`). They ran on as one text,
+    /// so the labels landed in the wrong places; each is a text of its
+    /// own at its place. Kerning and small gaps stay in one text.
+    #[test]
+    fn labels_set_apart_in_one_array_keep_their_places() {
+        let font =
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        let bytes = one_page(
+            "BT /F1 10 Tf 1 0 0 1 20 50 Tm [(GND)-10000(VDD)15000(CLK)] TJ ET \
+             BT /F1 10 Tf 1 0 0 1 20 80 Tm [(W)120(ide)-250(gap)] TJ ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font.to_string()],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<(String, f64)> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some((
+                    spans.iter().map(|x| x.text.as_str()).collect(),
+                    s.bounds().x0,
+                )),
+                _ => None,
+            })
+            .collect();
+        let at = |t: &str| {
+            texts
+                .iter()
+                .find(|(s, _)| s == t)
+                .map(|(_, x)| *x)
+                .unwrap_or_else(|| panic!("{t} in {texts:?}"))
+        };
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        // GND at 20 pt; VDD after GND's width and 10 ems (100 pt) on;
+        // CLK 15 ems back from VDD's end.
+        let gnd = at("GND");
+        let vdd = at("VDD");
+        let clk = at("CLK");
+        assert!((gnd - 20.0 * PT_MM).abs() < 0.3, "{gnd}");
+        assert!(vdd - gnd > 100.0 * PT_MM, "{vdd} {gnd}");
+        assert!(clk < vdd - 100.0 * PT_MM, "{clk} {vdd}");
+        let wide = at("Wide gap");
+        assert!((wide - 20.0 * PT_MM).abs() < 0.3, "{wide}");
+    }
+
+    /// #4100: a circuit diagram's pin names set two ems apart in one
+    /// `TJ` array (`[(CLKB)-2026(VDD)]TJ`) ran on as one text with a
+    /// space, so the second name sat right after the first in the fallback
+    /// font, over the drawing; each is a text of its own at its place.
+    #[test]
+    fn names_two_ems_apart_in_one_array_keep_their_places() {
+        let font =
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        let bytes = one_page(
+            "BT /F1 10 Tf 1 0 0 1 20 50 Tm [(CLKB)-2026(VDD)] TJ ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font.to_string()],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<(String, f64)> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some((
+                    spans.iter().map(|x| x.text.as_str()).collect(),
+                    s.bounds().x0,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        // CLKB is 26.68 pt wide in Helvetica 10 pt; VDD 20.26 pt on.
+        let vdd = texts.iter().find(|t| t.0 == "VDD").expect("VDD").1;
+        assert!(
+            (vdd - (20.0 + 26.68 + 20.26) * PT_MM).abs() < 0.5,
+            "{texts:?}"
+        );
+    }
+
+    /// Text with an outline of its own colour (render mode 2, as the PDF
+    /// export writes outlined text) keeps the outline and is not made
+    /// bold; text drawn outlined only (mode 1) comes in unfilled. Both
+    /// came in filled, without an outline.
+    #[test]
+    fn outlined_text_keeps_its_outline() {
+        let font =
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        let bytes = one_page(
+            "BT /F1 12 Tf 1 0 0 rg 0 0 1 RG 0.5 w 2 Tr 20 60 Td (Both) Tj ET \
+             BT /F1 12 Tf 0 0 1 RG 0.5 w 1 Tr 20 30 Td (Outline) Tj ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font.to_string()],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<&Shape> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.kind, ShapeKind::Text { .. }))
+            .collect();
+        assert_eq!(texts.len(), 2);
+        let ShapeKind::Text { spans, .. } = &texts[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(spans[0].text, "Both");
+        assert!(!spans[0].bold);
+        assert_eq!(texts[0].fill, Fill::Solid(Color::rgb8(255, 0, 0)));
+        let st = texts[0].stroke.as_ref().expect("the outline is kept");
+        assert_eq!(st.color, Color::rgb8(0, 0, 255));
+        assert!((st.width - 0.5 * PT_MM).abs() < 1e-6, "{}", st.width);
+        assert_eq!(texts[1].fill, Fill::None);
+        let st = texts[1].stroke.as_ref().expect("outline only");
+        assert_eq!(st.color, Color::rgb8(0, 0, 255));
     }
 
     /// A one-page file with a rectangle, a text run and a title, as the
@@ -7066,5 +8481,579 @@ mod tests {
             b"<< /TDcrypt 5 0 R /EncryptMetadata false >> (/TDcrypt)/TDcrypt".to_vec()
         );
         assert!(hide_encryption(b"<< /EncryptMetadata true >>").is_none());
+    }
+
+    /// A PDF of a word processor's kind: a two-byte TrueType font (the
+    /// test font of [`crate::pdf_indic_shapes`]) shows `words` as glyph
+    /// numbers, with `map` as its ToUnicode map.
+    fn glyph_pdf(words: &[&[u16]], map: &[(u16, &str)]) -> Vec<u8> {
+        use crate::pdf_indic_shapes::tests::{deva_glyphs, tiny_font};
+        use lopdf::{dictionary, Object, Stream};
+        let glyphs = deva_glyphs();
+        let data = tiny_font(&glyphs);
+        let mut content = String::from("BT /F1 12 Tf\n");
+        for (i, w) in words.iter().enumerate() {
+            let hex: String = w.iter().map(|g| format!("{g:04X}")).collect();
+            let y = 800 - 20 * i as i32;
+            content.push_str(&format!("1 0 0 1 20 {y} Tm <{hex}> Tj\n"));
+        }
+        content.push_str("ET\n");
+        let utf16 = |s: &str| -> String { s.encode_utf16().map(|u| format!("{u:04X}")).collect() };
+        let entries: String = map
+            .iter()
+            .map(|(g, t)| format!("<{g:04X}> <{}>\n", utf16(t)))
+            .collect();
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+             /CMapName /Adobe-Identity-UCS def /CMapType 2 def\n\
+             1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+             {} beginbfchar\n{entries}endbfchar\n\
+             endcmap CMapName currentdict /CMap defineresource pop end end",
+            map.len()
+        );
+        let widths: Vec<Object> = glyphs
+            .iter()
+            .enumerate()
+            .flat_map(|(g, glyph)| {
+                [
+                    Object::Integer(g as i64),
+                    Object::Array(vec![Object::Integer(i64::from(glyph.advance))]),
+                ]
+            })
+            .collect();
+        let mut doc = lopdf::Document::with_version("1.7");
+        let file = doc.add_object(Stream::new(dictionary! {}, data));
+        let descriptor = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor", "FontName" => "ABCDEF+Tiny", "Flags" => 32,
+            "FontBBox" => vec![0.into(), (-300).into(), 1000.into(), 1000.into()],
+            "ItalicAngle" => 0, "Ascent" => 800, "Descent" => -200, "CapHeight" => 700,
+            "StemV" => 80, "FontFile2" => file,
+        });
+        let cid = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => "ABCDEF+Tiny",
+            "CIDSystemInfo" => dictionary! { "Registry" => Object::string_literal("Adobe"),
+                "Ordering" => Object::string_literal("Identity"), "Supplement" => 0 },
+            "FontDescriptor" => descriptor, "CIDToGIDMap" => "Identity", "W" => widths,
+        });
+        let to_unicode = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "ABCDEF+Tiny",
+            "Encoding" => "Identity-H", "DescendantFonts" => vec![cid.into()],
+            "ToUnicode" => to_unicode,
+        });
+        let contents = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let pages_id = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => contents,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 },
+            ),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).expect("writes");
+        out
+    }
+
+    /// Glyphs the map holds the characters of nowhere, as in the second
+    /// file sent with #1806 (स्कूल came in as स्ूल, मुश्किल as मुक्किल,
+    /// विश्वास as विविास, उपयुक्त as उपयुति): the glyph of क with the uu
+    /// sign, the half form of श and a longer short i sign take their
+    /// text from their outlines, and the half form of क, which is drawn
+    /// unlike क, follows from the short i sign being known.
+    #[test]
+    fn glyphs_the_map_holds_nowhere_are_read_off_their_outlines() {
+        // Glyphs of the test font: 1 क, 2 श, 3 ू, 4 ि, 6 कू, 7 श्, 8 a long
+        // ि, 10 क् (its own shape), 12 स्, 13 ल, 14 म, 15 ु, 16 व, 17 ा,
+        // 18 स, 19 उ, 20 प, 21 य, 22 त. The map gives each syllable's
+        // characters in typed order to its glyphs in drawn order, the
+        // first glyph getting the rest; a glyph keeps its first text.
+        let words: [&[u16]; 5] = [
+            &[21, 15, 8, 10, 22],      // युक्ति, drawn य ु ि क् त
+            &[14, 15, 8, 7, 1, 13],    // मुश्किल, drawn म ु ि श् क ल
+            &[12, 6, 13],              // स्कूल, drawn स् कू ल
+            &[4, 16, 7, 16, 17, 18],   // विश्वास, drawn ि व श् व ा स
+            &[19, 20, 21, 15, 10, 22], // उपयुक्त
+        ];
+        let map = [
+            (21, "\u{092F}"),
+            (15, "\u{0941}"),
+            (8, "\u{0915}\u{094D}"),
+            (10, "\u{0924}"),
+            (22, "\u{093F}"),
+            (14, "\u{092E}"),
+            (7, "\u{0915}"),
+            (1, "\u{0915}"),
+            (13, "\u{0932}"),
+            (12, "\u{0938}\u{094D}\u{0915}"),
+            (6, "\u{0942}"),
+            (4, "\u{093F}"),
+            (16, "\u{0935}"),
+            (17, "\u{093E}"),
+            (18, "\u{0938}"),
+            (19, "\u{0909}"),
+            (20, "\u{092A}"),
+        ];
+        let bytes = glyph_pdf(&words, &map);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<String> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => {
+                    Some(spans.iter().map(|s| s.text.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["युक्ति", "मुश्किल", "स्कूल", "विश्वास", "उपयुक्त"]);
+    }
+
+    /// A PDF whose text is in an embedded Type 1 font (`FontFile`) with
+    /// a built-in encoding of its own, and `encoding` as the font's
+    /// `/Encoding` entry (none when `None`): the bytes 0xEC 0xF8 0x9A
+    /// 0x41 shown.
+    fn type1_pdf(encoding: Option<lopdf::Object>) -> Vec<u8> {
+        // The clear-text part of a Type 1 program; the encrypted part
+        // (charstrings) is not read for the encoding.
+        let program = b"%!PS-AdobeFont-1.0: ABCDEF+Liberec 001.000\n\
+            12 dict begin\n/FontName /ABCDEF+Liberec def\n\
+            /Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n\
+            dup 65 /A put\ndup 154 /scaron put\ndup 236 /ecaron put\n\
+            dup 248 /rcaron put\nreadonly def\ncurrentdict end\n\
+            currentfile eexec\n\x8a\x1b\x00\xff"
+            .to_vec();
+        type1_pdf_with(encoding, program)
+    }
+
+    fn type1_pdf_with(encoding: Option<lopdf::Object>, program: Vec<u8>) -> Vec<u8> {
+        embedded_font_pdf(encoding, program, false, b"<ECF89A41>")
+    }
+
+    /// A one-page PDF showing `shown` (a string operand) in a simple font
+    /// that embeds `program`: a Type 1 program (`FontFile`), or a bare
+    /// CFF one (`FontFile3` of subtype `Type1C`) with `cff`.
+    fn embedded_font_pdf(
+        encoding: Option<lopdf::Object>,
+        program: Vec<u8>,
+        cff: bool,
+        shown: &[u8],
+    ) -> Vec<u8> {
+        use lopdf::{dictionary, Object, Stream};
+        let mut doc = lopdf::Document::with_version("1.4");
+        let file = doc.add_object(Stream::new(
+            if cff {
+                dictionary! { "Subtype" => "Type1C" }
+            } else {
+                dictionary! { "Length1" => 300, "Length2" => 4, "Length3" => 0 }
+            },
+            program,
+        ));
+        let descriptor = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor", "FontName" => "ABCDEF+Liberec", "Flags" => 32,
+            "FontBBox" => vec![0.into(), (-200).into(), 1000.into(), 900.into()],
+            "ItalicAngle" => 0, "Ascent" => 800, "Descent" => -200, "CapHeight" => 700,
+            "StemV" => 80,
+        });
+        if let Ok(d) = doc.get_object_mut(descriptor).and_then(Object::as_dict_mut) {
+            d.set(if cff { "FontFile3" } else { "FontFile" }, file);
+        }
+        let mut font = dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "ABCDEF+Liberec",
+            "FirstChar" => 0, "LastChar" => 255, "FontDescriptor" => descriptor,
+        };
+        if let Some(e) = encoding {
+            font.set("Encoding", e);
+        }
+        let font = doc.add_object(font);
+        let mut content = b"BT /F1 12 Tf 1 0 0 1 20 800 Tm ".to_vec();
+        content.extend_from_slice(shown);
+        content.extend_from_slice(b" Tj ET\n");
+        let contents = doc.add_object(Stream::new(dictionary! {}, content));
+        let pages_id = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => contents,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 },
+            ),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).expect("writes");
+        out
+    }
+
+    fn page_text(bytes: &[u8]) -> String {
+        let mut ids = IdSource::default();
+        let imp = parse(bytes, &mut ids).expect("parse");
+        imp.pages[0]
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => {
+                    Some(spans.iter().map(|s| s.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An embedded Type 1 font with no `/Encoding` in the PDF takes its
+    /// codes from the program's own encoding: Czech letters came in as
+    /// the Windows code page's (ì ø š for ě ř š) (#3810).
+    #[test]
+    fn type1_fonts_without_an_encoding_use_their_own() {
+        assert_eq!(page_text(&type1_pdf(None)), "ěřšA");
+    }
+
+    /// Differences with no base encoding change the program's own
+    /// encoding, not the Standard one; a named encoding still wins.
+    #[test]
+    fn type1_differences_start_from_the_program_s_encoding() {
+        use lopdf::{dictionary, Object};
+        let diff = dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![Object::Integer(65), Object::Name(b"Aacute".to_vec())],
+        };
+        assert_eq!(
+            page_text(&type1_pdf(Some(Object::Dictionary(diff)))),
+            "ěřšÁ"
+        );
+        let named = Object::Name(b"WinAnsiEncoding".to_vec());
+        assert_eq!(page_text(&type1_pdf(Some(named))), "\u{ec}\u{f8}\u{161}A");
+    }
+
+    /// Text in an embedded Type 1 font comes in as curves from the
+    /// font's own outlines when asked: the accented letters drawn by
+    /// `seac` as letter and accent (#3810).
+    #[test]
+    fn type1_text_comes_in_as_curves_from_the_font() {
+        let accent = charstring(&[
+            Ok(0),
+            Ok(300),
+            Err(13),
+            Ok(0),
+            Ok(700),
+            Err(21),
+            Ok(100),
+            Err(6),
+            Ok(100),
+            Err(7),
+            Ok(-100),
+            Err(6),
+            Err(9),
+            Err(14),
+        ]);
+        let composite = |base: i32| {
+            charstring(&[
+                Ok(100),
+                Ok(700),
+                Err(13),
+                Ok(100),
+                Ok(150),
+                Ok(0),
+                Ok(base),
+                Ok(207),
+                Err(12 * 256 + 6),
+            ])
+        };
+        let font = program(
+            &[
+                ("A", square()),
+                ("e", square()),
+                ("r", square()),
+                ("s", square()),
+                ("caron", accent),
+                ("ecaron", composite(101)),
+                ("rcaron", composite(114)),
+                ("scaron", composite(115)),
+            ],
+            &[(65, "A"), (154, "scaron"), (236, "ecaron"), (248, "rcaron")],
+        );
+        let bytes = type1_pdf_with(None, font);
+        let mut ids = IdSource::default();
+        let options = ImportOptions {
+            text_as_curves: true,
+            ..ImportOptions::default()
+        };
+        let imp = parse_with_options(&bytes, &mut ids, "", options).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 1, "{:?}", imp.warnings);
+        let ShapeKind::Path { path, .. } = &shapes[0].kind else {
+            panic!("curves expected: {:?}", shapes[0].kind);
+        };
+        let moves = path
+            .elements()
+            .iter()
+            .filter(|e| matches!(e, tracedraw_core::geometry::PathEl::MoveTo(_)))
+            .count();
+        // Three letters with an accent each, and the A.
+        assert_eq!(moves, 7);
+    }
+
+    /// The bare CFF program (the `CFF ` table) of the Type 1 `font`
+    /// converted.
+    fn cff_program(font: &[u8]) -> Vec<u8> {
+        let sfnt = tracedraw_text::type1::convert(font, None).expect("converts");
+        let raw = ttf_parser::RawFace::parse(&sfnt, 0).expect("sfnt");
+        raw.table(ttf_parser::Tag::from_bytes(b"CFF "))
+            .expect("CFF table")
+            .to_vec()
+    }
+
+    fn curve_moves(bytes: &[u8]) -> usize {
+        let mut ids = IdSource::default();
+        let options = ImportOptions {
+            text_as_curves: true,
+            ..ImportOptions::default()
+        };
+        let imp = parse_with_options(bytes, &mut ids, "", options).expect("parse");
+        imp.pages[0]
+            .shapes
+            .iter()
+            .map(|s| match &s.kind {
+                ShapeKind::Path { path, .. } => path
+                    .elements()
+                    .iter()
+                    .filter(|e| matches!(e, tracedraw_core::geometry::PathEl::MoveTo(_)))
+                    .count(),
+                other => panic!("curves expected: {other:?}"),
+            })
+            .sum()
+    }
+
+    /// Text in an embedded CFF font whose codes the PDF names in
+    /// `Differences` comes in as curves by those glyph names: accented
+    /// letters and other glyphs with no code in the program's own
+    /// encoding were left out, leaving gaps in the words (#3810).
+    #[test]
+    fn cff_text_as_curves_follows_the_pdf_s_glyph_names() {
+        use lopdf::{dictionary, Object};
+        let font = cff_program(&program(
+            &[
+                ("ecaron", square()),
+                ("rcaron", square()),
+                ("m.sc", square()),
+                ("uni00A0", square()),
+            ],
+            &[],
+        ));
+        let name = |n: &str| Object::Name(n.as_bytes().to_vec());
+        let diff = dictionary! {
+            "Type" => "Encoding",
+            "BaseEncoding" => "WinAnsiEncoding",
+            "Differences" => vec![
+                Object::Integer(1), name("ecaron"), name("m.sc"),
+                Object::Integer(127), name("rcaron"),
+            ],
+        };
+        let encoding = Some(Object::Dictionary(diff));
+        let bytes = embedded_font_pdf(encoding, font.clone(), true, b"<01027F>");
+        assert_eq!(curve_moves(&bytes), 3);
+        // A code of the base encoding finds its glyph by the name of its
+        // character (0xA0 of the Windows code page).
+        let named = Object::Name(b"WinAnsiEncoding".to_vec());
+        let bytes = embedded_font_pdf(Some(named), font, true, b"<A0>");
+        assert_eq!(curve_moves(&bytes), 1);
+    }
+
+    #[test]
+    fn a_standard_encoded_type1_program_has_no_encoding_of_its_own() {
+        let p = b"%!FontType1-1.0: X\n/FontName /X def /Encoding StandardEncoding def currentfile eexec\n";
+        assert!(tracedraw_text::type1::own_encoding(p).is_none());
+        let p = b"%!FontType1-1.0: X\n/Encoding 256 array dup 32 /space put dup 200 /Zcaron put readonly def currentfile eexec\n";
+        assert_eq!(
+            tracedraw_text::type1::own_encoding(p),
+            Some(vec![(32, "space".to_string()), (200, "Zcaron".to_string())])
+        );
+    }
+
+    fn num(v: i32, out: &mut Vec<u8>) {
+        match v {
+            -107..=107 => out.push((v + 139) as u8),
+            108..=1131 => {
+                let w = v - 108;
+                out.push((w / 256 + 247) as u8);
+                out.push((w % 256) as u8);
+            }
+            -1131..=-108 => {
+                let w = -v - 108;
+                out.push((w / 256 + 251) as u8);
+                out.push((w % 256) as u8);
+            }
+            _ => {
+                out.push(255);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+    }
+
+    fn encrypt(plain: &[u8], key: u16, lead: usize) -> Vec<u8> {
+        let mut r = key;
+        let mut out = Vec::new();
+        for &p in std::iter::repeat_n(&0u8, lead).chain(plain) {
+            let c = p ^ (r >> 8) as u8;
+            r = (u16::from(c).wrapping_add(r))
+                .wrapping_mul(52845)
+                .wrapping_add(22719);
+            out.push(c);
+        }
+        out
+    }
+
+    /// A charstring from numbers and operators (`Err` for an operator,
+    /// escape operators as 12 * 256 + n).
+    fn charstring(items: &[Result<i32, u16>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for it in items {
+            match it {
+                Ok(v) => num(*v, &mut out),
+                Err(op) if *op >= 12 * 256 => out.extend_from_slice(&[12, (*op - 12 * 256) as u8]),
+                Err(op) => out.push(*op as u8),
+            }
+        }
+        out
+    }
+
+    /// A Type 1 program (#3810 tests) with the charstrings `glyphs` (by name), the
+    /// `encoding` entries and one subroutine (0: a plain return), its
+    /// private part encrypted as `eexec` writes it.
+    fn program(glyphs: &[(&str, Vec<u8>)], encoding: &[(u8, &str)]) -> Vec<u8> {
+        let mut clear = String::from(
+            "%!PS-AdobeFont-1.0: Test 001.000\n12 dict begin\n/FontName /Test def\n\
+             /FontMatrix [0.001 0 0 0.001 0 0] readonly def\n\
+             /Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n",
+        );
+        for (c, n) in encoding {
+            clear.push_str(&format!("dup {c} /{n} put\n"));
+        }
+        clear.push_str("readonly def\ncurrentdict end\ncurrentfile eexec\n");
+        let mut private: Vec<u8> =
+            b"dup /Private 8 dict dup begin\n/lenIV 4 def\n/Subrs 1 array\n".to_vec();
+        let ret = encrypt(&[11], 4330, 4);
+        private.extend_from_slice(format!("dup 0 {} RD ", ret.len()).as_bytes());
+        private.extend_from_slice(&ret);
+        private.extend_from_slice(b" NP\nND\n2 index /CharStrings ");
+        private.extend_from_slice(format!("{} dict dup begin\n", glyphs.len()).as_bytes());
+        for (name, cs) in glyphs {
+            let enc = encrypt(cs, 4330, 4);
+            private.extend_from_slice(format!("/{name} {} RD ", enc.len()).as_bytes());
+            private.extend_from_slice(&enc);
+            private.extend_from_slice(b" ND\n");
+        }
+        private.extend_from_slice(b"end\nend\nmark currentfile closefile\n");
+        let mut out = clear.into_bytes();
+        out.extend(encrypt(&private, 55665, 4));
+        out
+    }
+
+    /// A square glyph 100 to 600 on both axes.
+    fn square() -> Vec<u8> {
+        charstring(&[
+            Ok(100),
+            Ok(700),
+            Err(13), // hsbw
+            Ok(100),
+            Err(4), // vmoveto
+            Ok(500),
+            Err(6), // hlineto
+            Ok(500),
+            Err(7),
+            Ok(-500),
+            Err(6),
+            Err(9), // closepath
+            Err(14),
+        ])
+    }
+}
+
+#[cfg(test)]
+mod soft_mask_tests {
+    use super::*;
+    use tracedraw_core::live::Effect;
+
+    /// A transparency that fades across an object goes out as a luminosity
+    /// soft mask (#2615) and comes back as the same fading transparency,
+    /// not as a solid object.
+    #[test]
+    fn a_fading_transparency_comes_back() {
+        let mut doc = tracedraw_core::Document::default();
+        let mut p = tracedraw_core::BezPath::new();
+        p.move_to((20.0, 20.0));
+        p.line_to((120.0, 20.0));
+        p.line_to((120.0, 80.0));
+        p.line_to((20.0, 80.0));
+        p.close_path();
+        let mut sq = Shape::new(
+            ShapeId(1),
+            ShapeKind::Path {
+                path: p,
+                closed: true,
+            },
+        );
+        sq.fill = Fill::Solid(Color::rgb8(200, 30, 30));
+        sq.stroke = None;
+        let mask = Fill::Fountain(Fountain {
+            kind: FountainKind::Linear,
+            stops: vec![
+                Stop::new(0.0, Color::rgb8(255, 255, 255)),
+                Stop::new(1.0, Color::rgb8(0, 0, 0)),
+            ],
+            angle: 0.0,
+            ..Default::default()
+        });
+        sq.effects.push(Effect::Transparency {
+            mask,
+            merge: Default::default(),
+            target: 2,
+        });
+        doc.pages[0].layers[0].shapes.push(sq);
+        let bytes = crate::pdf::document_to_pdf(&doc);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let mut found = Vec::new();
+        fn walk<'a>(shapes: &'a [Shape], out: &mut Vec<&'a Shape>) {
+            for s in shapes {
+                match &s.kind {
+                    ShapeKind::ClipFrame { contents, .. } => walk(contents, out),
+                    ShapeKind::Group { children } => walk(children, out),
+                    _ => out.push(s),
+                }
+            }
+        }
+        walk(&imp.pages[0].shapes, &mut found);
+        let red: Vec<_> = found
+            .iter()
+            .filter(|s| matches!(s.fill, Fill::Solid(c) if c.to_rgb8() == [200, 30, 30]))
+            .collect();
+        assert_eq!(red.len(), 1, "{found:#?}");
+        let Some(Effect::Transparency { mask, .. }) = red[0].effects.first() else {
+            panic!("no transparency: {:?} {:?}", red[0].effects, imp.warnings);
+        };
+        let Fill::Fountain(f) = mask else {
+            panic!("{mask:?}");
+        };
+        assert_eq!(f.kind, FountainKind::Linear);
+        assert!(f.angle.abs() < 1.0, "{}", f.angle);
+        let first = f.stops.first().unwrap().color.to_rgb8();
+        let last = f.stops.last().unwrap().color.to_rgb8();
+        assert!(first[0] > 240 && last[0] < 15, "{first:?} {last:?}");
+        // Nothing else of the mask's own painting is left on the page.
+        assert_eq!(found.len(), 1, "{found:#?}");
     }
 }

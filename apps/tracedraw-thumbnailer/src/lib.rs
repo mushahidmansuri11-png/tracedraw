@@ -1,8 +1,9 @@
-//! Thumbnails of `.tdraw` drawings in the Windows Explorer: a thumbnail
-//! provider (`IThumbnailProvider` with `IInitializeWithStream`) the
-//! installer registers for the `.tdraw` extension. Explorer hands it the
-//! file as a stream; it draws the drawing's first page on white paper at
-//! the size asked and returns it as a 32-bit bitmap with alpha.
+//! Thumbnails of `.tdraw` and `.cdr` drawings in the Windows Explorer: a
+//! thumbnail provider (`IThumbnailProvider` with `IInitializeWithStream`)
+//! the installer registers for the `.tdraw` extension, and for `.cdr`
+//! where no other program gives those files thumbnails (#3239). Explorer
+//! hands it the file as a stream; it draws the drawing's first page on white paper,
+//! with what lies beside it on the desktop (#2357), at the size asked and returns it as a 32-bit bitmap with alpha.
 //!
 //! The picture itself is made by [`thumbnail_rgba`], which every platform
 //! builds and tests; only the COM glue is Windows code.
@@ -13,27 +14,33 @@ use tracedraw_core::Document;
 /// under `.tdraw\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}`.
 pub const CLSID_TEXT: &str = "{6B1E5D3A-2F41-4C8E-9B7A-1D2C3E4F5A60}";
 
-/// The first page of the drawing in `bytes` (a `.tdraw` file) drawn with
-/// its long side `size` pixels on white paper: width, height and RGBA
+/// The first page of the drawing in `bytes` (a `.tdraw` file), with what
+/// lies beside it on the desktop (#2357), drawn with its long side `size` pixels on white paper: width, height and RGBA
 /// pixels (straight, not premultiplied). `None` when the file cannot be
 /// read or has no page; never panics on what the file holds.
 pub fn thumbnail_rgba(bytes: &[u8], size: u32) -> Option<(u32, u32, Vec<u8>)> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let doc = Document::from_json(text).ok()?;
+    let doc = read_drawing(bytes)?;
     let page = doc.pages.first()?;
-    let long = page.size.width.max(page.size.height);
-    if !long.is_finite() || long <= 0.0 {
-        return None;
-    }
     let size = f64::from(size.clamp(16, 2048));
-    let dpi = size / long * 25.4;
-    let pm = tracedraw_render::render_page_image(&doc, page.id, dpi)?;
+    let pm = tracedraw_render::render_whole_page_image(&doc, page.id, size)?;
     let mut rgba = Vec::with_capacity(pm.data().len());
     for px in pm.pixels() {
         let c = px.demultiply();
         rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
     }
     Some((pm.width(), pm.height(), rgba))
+}
+
+/// The drawing in `bytes`: a `.tdraw` file, packed (gzip) or plain JSON
+/// as every version saved it (#2849), or a `.cdr` (or CMX) file, the RIFF
+/// or zip container of any version the reader takes (#3239).
+fn read_drawing(bytes: &[u8]) -> Option<Document> {
+    if bytes.starts_with(b"RIFF") || bytes.starts_with(b"PK") || bytes.starts_with(b"WL") {
+        return tracedraw_cdr::open_bytes(bytes, "")
+            .ok()
+            .map(|(doc, _)| doc);
+    }
+    Document::from_tdraw_bytes(bytes).ok()
 }
 
 #[cfg(windows)]
@@ -257,6 +264,24 @@ mod tests {
         assert!(thumbnail_rgba(&[0xff, 0xfe, 0x00], 256).is_none());
     }
 
+    /// A `.cdr` file gets its first page drawn too; a broken one never
+    /// panics (#3239).
+    #[test]
+    fn a_cdr_file_gets_its_first_page_drawn() {
+        let bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/cdr/tests/fixtures/gaussian-blur.cdr"),
+        )
+        .expect("fixture");
+        let (w, h, rgba) = thumbnail_rgba(&bytes, 128).expect("a picture");
+        assert_eq!(w.max(h), 128, "{w}x{h}");
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        // Cut short or not a drawing at all: no panic, whatever comes.
+        let _ = thumbnail_rgba(&bytes[..bytes.len() / 3], 128);
+        let _ = thumbnail_rgba(b"RIFF\0\0\0\0junk", 128);
+        assert!(thumbnail_rgba(b"PK\x03\x04", 128).is_none());
+    }
+
     fn repo_file(path: &str) -> String {
         let full = format!("{}/../../{path}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{full}: {e}"))
@@ -302,6 +327,7 @@ mod tests {
             "Software\\Classes\\.tdraw",
             "Software\\Classes\\TraceDraw.Document",
             "Software\\Classes\\SystemFileAssociations\\.tdraw",
+            "Software\\Classes\\SystemFileAssociations\\.cdr",
         ] {
             assert!(
                 has(&[

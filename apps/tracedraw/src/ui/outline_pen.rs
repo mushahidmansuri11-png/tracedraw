@@ -7,6 +7,7 @@
 //! applies what was changed, in one undo step; with nothing selected it
 //! sets the outline new objects get. See docs/behavior/outline-pen.md.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::tr;
 use crate::theme::Tokens;
@@ -40,6 +41,12 @@ pub struct OutlinePenState {
     /// What the drawing shows of the dialog (outline, fields set,
     /// overprint), so the preview is made again only when it changes.
     pub shown: Option<(Option<Stroke>, Vec<StrokeField>, Option<bool>)>,
+    /// The width box took the keys when the dialog opened.
+    pub width_focused: bool,
+    /// The Presets row (#4090): the name a new preset gets, and the
+    /// preset last chosen.
+    pub preset_name: String,
+    pub preset_pick: Option<usize>,
 }
 
 /// The widths the width list offers in unit `u`, as (millimetres, label):
@@ -53,12 +60,13 @@ pub(crate) fn width_choices(u: crate::app::Units) -> Vec<(f64, String)> {
 }
 
 /// The dash styles the style list offers before the custom ones.
-fn preset_dashes() -> [Vec<f64>; 4] {
+pub(crate) fn preset_dashes() -> [Vec<f64>; 5] {
     [
         vec![],
         vec![4.0, 2.0],
         vec![1.0, 1.0],
         vec![6.0, 2.0, 1.0, 2.0],
+        Stroke::ROUND_DOTS.to_vec(),
     ]
 }
 
@@ -105,6 +113,12 @@ impl App {
             node: None,
             defaults,
             shown: None,
+            width_focused: false,
+            preset_name: crate::outline_presets::free_outline_name(
+                &self.settings.outline_presets,
+                &tr("outline_pen.preset_default_name"),
+            ),
+            preset_pick: None,
         }));
     }
 
@@ -173,6 +187,13 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, st: &mut OutlinePenState, clos
     let lib = crate::ui::line_style::OutlineLib::of(app);
     let mut ok = false;
     let mut help = false;
+    let names: Vec<String> = app
+        .settings
+        .outline_presets
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    let mut preset = PresetAction::None;
     crate::ui::dialogs::window(ctx, tr("outline_pen.title")).show(ctx, |ui| {
         ui.set_min_width(640.0);
         ui.horizontal_top(|ui| {
@@ -192,6 +213,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, st: &mut OutlinePenState, clos
         group(ui, &tr("outline_pen.variable_outline"), |ui| {
             variable(ui, st, &lib)
         });
+        preset = presets_row(ui, st, &names);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             help = ui
@@ -216,6 +238,31 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, st: &mut OutlinePenState, clos
     if help {
         app.open_dialog_help();
     }
+    match preset {
+        PresetAction::None => {}
+        PresetAction::Pick(i) => {
+            if let Some(p) = app.settings.outline_presets.get(i) {
+                st.stroke = p.stroke.clone();
+                for f in StrokeField::ALL {
+                    touch(st, f);
+                }
+                st.preset_pick = Some(i);
+                st.preset_name = p.name.clone();
+            }
+        }
+        PresetAction::Save => {
+            let name = st.preset_name.clone();
+            st.preset_pick = app.save_outline_preset(&name, &st.stroke);
+        }
+        PresetAction::Delete(i) => {
+            app.delete_outline_preset(i);
+            st.preset_pick = None;
+            st.preset_name = crate::outline_presets::free_outline_name(
+                &app.settings.outline_presets,
+                &tr("outline_pen.preset_default_name"),
+            );
+        }
+    }
     if ok {
         app.end_outline_pen_preview();
         app.apply_outline_pen(st);
@@ -224,6 +271,63 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, st: &mut OutlinePenState, clos
     } else {
         app.preview_outline_pen(st);
     }
+}
+
+/// What the Presets row asked for.
+enum PresetAction {
+    None,
+    Pick(usize),
+    Save,
+    Delete(usize),
+}
+
+/// The Presets row (#4090): a list of the saved outlines (choosing one
+/// puts it in the dialog, OK gives it to the selection), the name for a
+/// new one, + to save the outline shown under it and - to remove the
+/// preset chosen.
+fn presets_row(ui: &mut Ui, st: &mut OutlinePenState, names: &[String]) -> PresetAction {
+    let mut act = PresetAction::None;
+    ui.horizontal(|ui| {
+        row_label(ui, "outline_pen.presets");
+        let shown = st
+            .preset_pick
+            .and_then(|i| names.get(i).cloned())
+            .unwrap_or_else(|| tr("outline_pen.preset_choose"));
+        egui::ComboBox::from_id_salt("outline_pen_presets")
+            .selected_text(shown)
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                if names.is_empty() {
+                    ui.weak(tr("outline_pen.preset_none"));
+                }
+                for (i, n) in names.iter().enumerate() {
+                    if ui.selectable_label(st.preset_pick == Some(i), n).clicked() {
+                        act = PresetAction::Pick(i);
+                    }
+                }
+            })
+            .response
+            .rich_tip(tr("outline_pen.presets_tip"));
+        ui.add(egui::TextEdit::singleline(&mut st.preset_name).desired_width(120.0))
+            .rich_tip(tr("outline_pen.preset_name_tip"));
+        if ui
+            .add_enabled(!st.preset_name.trim().is_empty(), egui::Button::new("+"))
+            .rich_tip(tr("outline_pen.preset_add_tip"))
+            .clicked()
+        {
+            act = PresetAction::Save;
+        }
+        if ui
+            .add_enabled(st.preset_pick.is_some(), egui::Button::new("-"))
+            .rich_tip(tr("outline_pen.preset_delete_tip"))
+            .clicked()
+        {
+            if let Some(i) = st.preset_pick {
+                act = PresetAction::Delete(i);
+            }
+        }
+    });
+    act
 }
 
 /// A titled group with a light frame around it.
@@ -285,12 +389,12 @@ fn general(ui: &mut Ui, st: &mut OutlinePenState, lib: &crate::ui::line_style::O
             .width(110.0)
             .show_ui(ui, |ui| {
                 if ui
-                    .selectable_label(!st.has, tr("outline_pen.none"))
+                    .iselectable(!st.has, "outline_pen.none")
                     .clicked()
                 {
                     st.has = false;
                 }
-                if ui.selectable_label(false, tr("docker.hairline")).clicked() {
+                if ui.iselectable(false, "docker.hairline").clicked() {
                     st.stroke.width = Stroke::HAIRLINE;
                     touch(st, StrokeField::Width);
                 }
@@ -302,17 +406,21 @@ fn general(ui: &mut Ui, st: &mut OutlinePenState, lib: &crate::ui::line_style::O
                 }
             });
         let mut v = u.from_mm(st.stroke.width);
-        if ui
-            .add(
-                crate::ui::field::NumField::new(&mut v)
-                    .range(u.from_mm(0.001)..=u.from_mm(1000.0))
-                    .unit_mm(u.mm())
-                    .max_decimals(4)
-                    .width(60.0)
-                    .mixed(mixed(st, StrokeField::Width) || !st.has),
-            )
-            .changed()
-        {
+        let resp = ui.add(
+            crate::ui::field::NumField::new(&mut v)
+                .range(u.from_mm(0.001)..=u.from_mm(1000.0))
+                .unit_mm(u.mm())
+                .max_decimals(4)
+                .width(60.0)
+                .mixed(mixed(st, StrokeField::Width) || !st.has),
+        );
+        // The dialog opens with the width selected, as the reference
+        // program's does: F12, the width typed, Enter (#2597).
+        if !st.width_focused {
+            st.width_focused = true;
+            resp.request_focus();
+        }
+        if resp.changed() {
             st.stroke.width = u.to_mm(v).clamp(0.001, 1000.0);
             touch(st, StrokeField::Width);
         }
@@ -342,7 +450,10 @@ fn general(ui: &mut Ui, st: &mut OutlinePenState, lib: &crate::ui::line_style::O
                         );
                     }
                     if r.clicked() {
-                        st.stroke.dash = d.clone();
+                        // Round dots take round caps (#3404).
+                        if st.stroke.set_dash(d) {
+                            touch(st, StrokeField::Cap);
+                        }
                         touch(st, StrokeField::Dash);
                     }
                 }
@@ -577,7 +688,7 @@ fn calligraphy(ui: &mut Ui, st: &mut OutlinePenState) {
                     touch(st, StrokeField::NibAngle);
                 }
             });
-            if ui.button(tr("outline_pen.default")).clicked() {
+            if ui.ibutton("outline_pen.default").clicked() {
                 st.stroke.stretch = 1.0;
                 st.stroke.nib_angle = 0.0;
                 touch(st, StrokeField::Stretch);
@@ -861,7 +972,7 @@ fn variable(ui: &mut Ui, st: &mut OutlinePenState, lib: &crate::ui::line_style::
             }
         }
         if ui
-            .add_enabled(node.is_some(), egui::Button::new(tr("vo.delete_node")))
+            .add_enabled(node.is_some(), crate::ui::btn_icons::Ib::new("vo.delete_node"))
             .clicked()
         {
             if let Some(i) = node {
@@ -875,7 +986,7 @@ fn variable(ui: &mut Ui, st: &mut OutlinePenState, lib: &crate::ui::line_style::
 
 /// The pictures of the dialog's buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pic {
+pub(crate) enum Pic {
     DashDefault,
     DashAlign,
     JoinMiter,
@@ -891,8 +1002,14 @@ enum Pic {
 
 /// A 28 x 24 button with a picture; true when clicked.
 fn pic_button(ui: &mut Ui, pic: Pic, on: bool, enabled: bool, tip: &str) -> bool {
+    pic_button_tipped(ui, pic, on, enabled, &tr(tip))
+}
+
+/// [`pic_button`] with the whole text of its tip given (a title over a
+/// description), as the Properties panel shows the same choices.
+pub(crate) fn pic_button_tipped(ui: &mut Ui, pic: Pic, on: bool, enabled: bool, tip: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click());
-    let resp = resp.rich_tip(tr(tip));
+    let resp = resp.rich_tip(tip);
     let p = ui.painter();
     crate::theme::paint_icon_button(p, rect, resp.hovered() && enabled, on);
     let ink = if enabled {
@@ -1042,13 +1159,18 @@ fn dash_line(p: &egui::Painter, r: Rect, dash: &[f64]) {
     let unit = 2.0f32;
     let mut x = r.left();
     let mut i = 0;
-    while x < r.right() {
-        let len = dash[i % dash.len()] as f32 * unit;
+    while x < r.right() && i < 400 {
+        let len = dash[i % dash.len()].max(0.0) as f32 * unit;
         if i % 2 == 0 {
-            p.line_segment(
-                [Pos2::new(x, y), Pos2::new((x + len).min(r.right()), y)],
-                ink,
-            );
+            if len <= 0.0 {
+                // A dash of no length: a round dot (#3404).
+                p.circle_filled(Pos2::new(x, y), unit * 0.75, ink.color);
+            } else {
+                p.line_segment(
+                    [Pos2::new(x, y), Pos2::new((x + len).min(r.right()), y)],
+                    ink,
+                );
+            }
         }
         x += len.max(0.5);
         i += 1;
@@ -1264,6 +1386,67 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// A text without an outline: the outline set up in the dialog shows
+    /// on it while the dialog is open, Behind fill and all, and Esc
+    /// takes it back to no outline (#819).
+    #[test]
+    fn an_outline_given_to_a_text_without_one_shows_live() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        let a = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![tracedraw_core::TextSpan::new("A", "Arial", 72.0)],
+                origin: tracedraw_core::Point::new(20.0, 100.0),
+                frame: None,
+                align: tracedraw_core::TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        app.run(tracedraw_core::Command::SetStroke {
+            shapes: vec![a],
+            stroke: None,
+        });
+        app.select(vec![a]);
+        let stroke = |app: &App| app.doc().find_shape(a).and_then(|s| s.stroke.clone());
+        assert!(stroke(&app).is_none());
+        let steps = app.engine.history_labels();
+        // Dark pixels of the page: the black outline adds some.
+        let dark = |app: &App| {
+            let pm = tracedraw_render::render_page_image(app.doc(), app.page, 72.0).expect("img");
+            pm.pixels()
+                .iter()
+                .filter(|p| p.alpha() > 200 && p.red() < 60)
+                .count()
+        };
+        let dark_before = dark(&app);
+        app.open_outline_pen();
+        frame(&ctx, &mut app);
+        assert!(stroke(&app).is_none(), "nothing changed yet");
+        let renders = app.raster.borrow().render_count();
+        {
+            let crate::ui::dialogs::Dialog::OutlinePen(st) = &mut app.dialog else {
+                panic!("the dialog");
+            };
+            st.stroke.width = 12.0 * 25.4 / 72.0;
+            st.stroke.behind_fill = true;
+            touch(st, StrokeField::Width);
+            touch(st, StrokeField::BehindFill);
+        }
+        frame(&ctx, &mut app);
+        assert!(dark(&app) > dark_before + 500, "the outline is drawn");
+        // The canvas drew it in the same frame.
+        assert!(app.raster.borrow().render_count() > renders);
+        let s = stroke(&app).expect("the outline shows at once");
+        assert!((s.width - 12.0 * 25.4 / 72.0).abs() < 1e-9, "{}", s.width);
+        assert!(s.behind_fill);
+        app.dialog = crate::ui::dialogs::Dialog::None;
+        frame(&ctx, &mut app);
+        assert!(stroke(&app).is_none(), "taken back");
+        assert_eq!(app.engine.history_labels(), steps);
+    }
+
     /// The dialog's outline shows on the selection while the dialog is
     /// open, made again only when a value changes (not every frame);
     /// Esc takes it back, history and all, and OK keeps it as one step
@@ -1409,5 +1592,63 @@ mod tests {
         let turned = nib_corners(c, 20.0, 1.0, 90.0);
         // A quarter turn: the right side's corner goes up.
         assert!((turned[1].x - 30.0).abs() < 1e-3 || (turned[1].y - 30.0).abs() < 1e-3);
+    }
+
+    /// F12 opens the dialog with the width selected: a number typed
+    /// replaces it and Enter applies it, as in the reference program
+    /// (#2597).
+    #[test]
+    fn the_dialog_opens_with_the_width_ready_to_type() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        let a = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![a]);
+        app.open_outline_pen();
+        for _ in 0..3 {
+            frame(&ctx, &mut app);
+        }
+        let units = crate::ui::line_style::OutlineLib::of(&app).units;
+        let send = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+            out.textures_delta.clear();
+        };
+        send(&mut app, vec![egui::Event::Text("3".into())]);
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        send(&mut app, vec![key(true), key(false)]);
+        for _ in 0..2 {
+            frame(&ctx, &mut app);
+        }
+        assert!(
+            matches!(app.dialog, crate::ui::dialogs::Dialog::None),
+            "Enter is OK"
+        );
+        let w = app
+            .doc()
+            .find_shape(a)
+            .and_then(|s| s.stroke.clone())
+            .expect("outline")
+            .width;
+        assert!((w - units.to_mm(3.0)).abs() < 1e-6, "{w}");
     }
 }

@@ -55,6 +55,18 @@ change marked `TraceDraw:` in a comment.
   screen (#787). TraceDraw's tests include and run it
   (`splash::eframe_window_start::tests`). Check whether egui 0.37 still
   needs it before dropping the copy.
+- `native/wgpu_integration.rs` and `native/glow_integration.rs`
+  wait for the first Resumed when a window event arrives before app
+  creation. Android can send focus or configuration events at that point,
+  especially during consecutive resource-overlay relaunches. The existing
+  `app_creator` is present until initialization consumes it, so it
+  distinguishes startup from the state after `save_and_destroy` removes
+  the running app. Window events after that cleanup still return Exit.
+  TraceDraw's source contract test checks both renderer branches and the
+  creator's lifecycle
+  (`android_package::tests::window_events_wait_for_initial_resume_and_exit_after_shutdown`).
+  Device regression checks compare the original and patched APKs during
+  consecutive overlay changes on a single-core Android 30 emulator.
 - Change: in the browser, `dragover` and `drop` (`web/events.rs`,
   `install_drag_and_drop`) push a pointer move at the event's place
   before the hovered or dropped files (#1142): the browser sends no mouse
@@ -101,16 +113,19 @@ change marked `TraceDraw:` in a comment.
   and answers no other request, so TraceDraw's own picture read timed
   out, the picture never pasted and the window froze for about 24 s.
   `native/paste_gate.rs` holds `set_paste_text_gate` (exported from the
-  crate root) and `blocks`, which `EpiIntegration::on_window_event`
+  crate root) and `blocked_key`, which `EpiIntegration::on_window_event`
   calls before handing an event to egui-winit: a real paste key press
   (`is_paste_key`, egui-winit's `is_paste_command` with its logical or
-  physical key) is not handed over when the gate answers `false`, so
-  egui-winit neither reads the clipboard nor sends a paste event, as when
-  the clipboard holds no text; the application sees the key's release
-  and pastes by itself. `blocks` also follows the modifier keys from
-  `ModifiersChanged`. With no gate set, nothing changes. TraceDraw's
+  physical key) is added directly to egui's input when the gate answers
+  `false`, so egui-winit does not read the clipboard. The application
+  receives the original press, its modifiers and repeat flag immediately.
+  Waiting for V's release lost the shortcut when Ctrl was released first,
+  so an image paste sometimes required several tries. `blocked_key` also
+  follows the modifier keys from `ModifiersChanged`. With no gate set,
+  nothing changes. TraceDraw's
   gate (`clipboard::paste_may_read_text`) reads the X11 clipboard's
-  types and lets the text be read only when a text type is offered.
+  types and lets the text be read only when a text type is offered; on
+  Windows it inspects the Unicode-text format without opening the clipboard.
   TraceDraw's tests include and run the key test
   (`clipboard::eframe_paste_gate::tests`). When moving to a newer egui,
   check whether egui-winit still reads the text this way.
@@ -129,6 +144,25 @@ change marked `TraceDraw:` in a comment.
   (`splash::open_main_window`). TraceDraw's tests include and run it
   (`splash::eframe_monitor_place::tests`). When moving to a newer
   eframe, check whether it centres with the monitor's position.
+- Change: input kept while the window is minimized
+  (`native/pending_input.rs`, used by `native/epi_integration.rs`'s
+  `prepare_raw_input`) takes the newer input's hovered files whole
+  instead of appending them (#3058). egui-winit hands the full list with
+  every input, so `RawInput::append` doubled the list kept from the last
+  frame at every frame the window was minimized; on Windows, where the
+  files of a drop that never reached the program stay listed, the copies
+  counted as a new drag and the file was imported again at every
+  restore. `apps/tracedraw/src/lib.rs` includes the file so that its
+  test runs (`eframe_pending_input::tests`).
+- Change: `native/glow_integration.rs`'s `change_gl_context` moves a
+  context that is already current to the window's surface in place
+  (`PossiblyCurrentContext::make_current`) instead of making it not
+  current and then current again, and returns whether that worked
+  instead of unwrapping (#3687). Waking from sleep, Windows refused the
+  switch once with os error 0 and the unwrap closed the program while
+  nobody used it; the failed call had also consumed the context. A
+  refused switch now skips that frame (its textures kept) and asks for
+  the next one; the resize and immediate-viewport paths skip theirs.
 - Drop the copy and the `[patch.crates-io]` entry when the workspace moves
   to egui/eframe 0.37 or later: what holds that back is the egui 0.37
   API migration across the app. The fixed-function painter has no
@@ -341,6 +375,35 @@ change marked `TraceDraw:` in a comment.
   leave tracking anew. Both decisions are in `src/alt_shortcuts.rs`,
   which depends on nothing in the crate; TraceDraw's tests include and
   run it (`winit_alt_shortcuts::tests`).
+- Change: on Windows a window's minimum and maximum size follow the
+  monitor's scaling (#2487). egui-winit gives every size bound in
+  physical pixels, worked out with the scaling of the monitor the window
+  is on at the time, and winit kept it in pixels: moved to a monitor of a
+  smaller scaling, the window could not take the size `WM_DPICHANGED`
+  worked out for it there, came out larger than asked, and, still being
+  dragged across the edge, went back and forth between the two monitors,
+  growing. `platform_impl/windows/window.rs` (`set_min_inner_size`,
+  `set_max_inner_size`, through `scaled_bound`) now keeps a bound given
+  in pixels in logical units at the window's scaling of the moment, so
+  `WM_GETMINMAXINFO` and `WM_DPICHANGED` read it at each monitor's own
+  scaling; a bound given in logical units is kept as it was. The
+  arithmetic is in `src/size_bounds.rs`, which depends on nothing in the
+  crate; TraceDraw's tests include and run it
+  (`winit_size_bounds::tests`). Not run on Windows here: the copy is
+  checked to build for `x86_64-pc-windows-gnu`.
+- Change: on Windows 11 a window whose scaling changed takes the
+  rectangle Windows suggests (#2487, as winit 0.31 does). Dragged from
+  one monitor to another of a different scaling, `WM_DPICHANGED` placed
+  the window with winit's own rectangle, made for Windows 10: it kept
+  the pointer's place across the title bar only and then moved the
+  window step by step onto the monitor of the new scaling, so the
+  window stopped following the pointer, jumped, and went back and forth
+  between the monitors (two monitors one above the other the worst).
+  `platform_impl/windows/event_loop.rs` now takes the suggested
+  rectangle as it is on Windows 11 and later (build 22000 on, read with
+  `RtlGetVersion` by `dark_mode.rs`); Windows 10 keeps winit's
+  rectangle. The decision is `size_bounds::takes_suggested_rect`,
+  tested with the file. Not run on Windows here.
 - Change: Android reports a mouse as a mouse (#2152, #2161). winit's
   Android backend turned every pointer of a `MotionEvent` into a `Touch`
   and dropped hover, scroll and button actions ("TODO mouse events"), so a
@@ -362,8 +425,57 @@ change marked `TraceDraw:` in a comment.
   (`android_activity::input::MetaState`) gives the held modifiers
   (`modifiers_of`); when they differ from the last ones told, a
   `ModifiersChanged` is sent before the key's `KeyboardInput`.
+- Change: a bitmap cursor on Linux (#2557). TraceDraw hands its drawn
+  tool pointers to the system as bitmaps on Linux too
+  (`apps/tracedraw/src/ui/cursors.rs`), and egui-winit sets the bitmap
+  cursor again every frame. On X11 (`platform_impl/linux/x11/window.rs`,
+  `set_cursor`) the cursor already shown is not sent again. On Wayland
+  (`platform_impl/linux/wayland/window/state.rs`, `set_custom_cursor`,
+  `set_cursor_visible`) the same image (the same `Arc`) makes no new
+  buffer and no new commit of the cursor surface, and showing a cursor
+  already shown does nothing. The Wayland cursor buffer
+  (`platform_impl/linux/wayland/types/cursor.rs`) has sides padded to
+  whole multiples of 12 pixels, transparent beyond the image: without a
+  viewport the cursor surface takes the output's integer buffer scale,
+  and a buffer whose size it does not divide is a protocol error.
+- Change: a bitmap cursor looks the same on every start (#2871). On X11
+  (`platform_impl/linux/x11/util/cursor.rs`) the image's pixels go to
+  Xcursor premultiplied by their alpha, as it takes them; given straight,
+  the half transparent edge of a drawn pointer was a colour brighter than
+  its alpha. On Wayland without a viewport
+  (`platform_impl/linux/wayland/window/state.rs`, `apply_custom_cursor`)
+  the cursor buffer takes the window's scale, which the image is drawn
+  for, not the cursor surface's, which stays 1 until the compositor says
+  which output the pointer is on: the first pointer of a start could show
+  at twice its size. `src/cursor_pixels.rs` holds both, with tests that
+  TraceDraw's tests include and run (`winit_cursor_pixels::tests`).
 - The published crate's `examples/` and `tests/` stay as downloaded (the
   manifest lists them); they build in no gate.
+- Change: a picture dragged in from another program (#2349). winit 0.30
+  takes a drag of files only (`CF_HDROP` on Windows, `text/uri-list` on
+  X11 and Wayland), so a picture dragged out of a paint program's canvas
+  or a browser's page was refused. `src/picture_drop.rs` (no crate
+  dependencies) picks the picture type, turns a device-independent
+  bitmap into a BMP file (`bmp_from_dib`) and writes the picture to a
+  file of its own in the temporary folder (`tracedraw-dropped-pictures`);
+  that file then goes out as `HoveredFile` and `DroppedFile`, like a file
+  from a file manager:
+  - Windows (`platform_impl/windows/drop_handler.rs`): without files,
+    `DragEnter` asks for the registered `PNG` or `image/png` formats,
+    then `CF_DIBV5` and `CF_DIB` (`picture_file`, `global_bytes`); a
+    drag that leaves removes the file. The `windows-sys` features
+    `Win32_System_DataExchange` and `Win32_System_Memory` are added.
+  - X11 (`x11/dnd.rs`, `atoms.rs`, `event_processor.rs`): a drag
+    offering no list of files but `image/png`, `image/bmp` or
+    `image/jpeg` is accepted and that type is asked for (`Dnd::wanted`,
+    `parse_wanted`).
+  - Wayland (`wayland/data_device.rs`): the same types are accepted
+    (`drag_type`); the picture read is written to a file and handed to
+    the file drag as a one-line `text/uri-list` (`uri_list`).
+  TraceDraw includes the module (`winit_picture_drop`): its Windows
+  clipboard reads bitmaps with `bmp_from_dib`, its import leaves out the
+  link to a dropped picture's file (`is_dropped_picture`), and its tests
+  run there.
 - Drop the copy and the `[patch.crates-io]` entry when a winit release
   carries pen pressure on X11 and macOS (rust-windowing/winit#99) and
   pen input on Wayland, and
@@ -373,3 +485,14 @@ change marked `TraceDraw:` in a comment.
   carry them: move `drop_files` onto those) and file drops on Wayland,
   and check that egui-winit
   still maps `Touch` forces the same way.
+- Change: macOS, an event that arrives while another is being handled
+  is left out with a line in the log instead of a panic
+  (`platform_impl/macos/event_handler.rs`, `handle_event`). winit queues
+  an event that comes while the handler is in use and delivers it from
+  the run loop; when the system runs its own loop inside the handler (a
+  dialog of the system held open), the queued event reaches the handler
+  while it is still in use. winit panicked there, and a panic cannot
+  unwind through the AppKit block that delivers the event, so the
+  program was ended at once with "panic in a function that cannot
+  unwind" and the drawing was lost (#4017, #4042). One event left out
+  (a redraw, a pointer move) costs nothing next to that.

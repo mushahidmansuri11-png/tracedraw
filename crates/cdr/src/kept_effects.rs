@@ -16,11 +16,20 @@
 //! Italic text whose slant TraceDraw draws from an upright font file is
 //! written upright, as the face the file holds (#1733); the member keeps
 //! that text too, so it opens italic again here.
+//!
+//! So does an object holding what the writer cannot write yet
+//! ([`not_held`]): a fill other than a solid colour or a plain fountain
+//! (written as one colour or as the nearest plain fountain), a spot or
+//! registration colour (written as process colour), an outline with a
+//! fill of its own, arrowheads (written as curves beside the line) or
+//! overprint. It opens here as it was saved.
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use tracedraw_core::{document::Shape, geometry::Rect, live::Effect, Document, ShapeId, ShapeKind};
+use tracedraw_core::{
+    document::Shape, geometry::Rect, live::Effect, Arrowhead, Document, Fill, ShapeId, ShapeKind,
+};
 
 /// The package member holding the objects.
 pub const MEMBER: &str = "tracedraw/effects.json";
@@ -101,8 +110,12 @@ pub(crate) fn decode(bytes: &[u8]) -> Vec<KeptEffect> {
                     && k.main < k.objects.len()
                     && k.bounds.iter().all(|v| v.is_finite())
                     && (!k.source.effects.is_empty()
+                        || k.source.raster_fx.is_some()
                         || k.source.shadow.is_some()
-                        || italic_text(&k.source))
+                        || italic_text(&k.source)
+                        || not_held(&k.source)
+                        || matches!(&k.source.kind, ShapeKind::ClipFrame { contents, .. }
+                            if clip_contents_kept(contents)))
             })
             .collect(),
         Ok(m) => {
@@ -170,6 +183,82 @@ pub(crate) fn restore(
         n += 1;
     }
     n
+}
+
+/// Whether any of a clip frame's `contents` (inside groups and nested
+/// clips too) holds live effects, a drop shadow, a picture effect or what
+/// [`not_held`] names. The objects inside a clip container carry no
+/// static id, so the member keeps the whole clip frame instead, named by
+/// the frame's id (#3804: a graded transparency on a clipped picture
+/// opened stretched over it whole).
+pub(crate) fn clip_contents_kept(contents: &[Shape]) -> bool {
+    contents.iter().any(|c| {
+        !c.effects.is_empty()
+            || c.shadow.is_some()
+            || c.raster_fx.is_some()
+            || not_held(c)
+            || match &c.kind {
+                ShapeKind::Group { children } => clip_contents_kept(children),
+                ShapeKind::ClipFrame { contents, .. } => clip_contents_kept(contents),
+                _ => false,
+            }
+    })
+}
+
+/// Whether `s` itself (not its effects or shadow) holds what the writer
+/// cannot write yet, so the file gets a stand-in and the member the
+/// object: a fill other than none, a solid colour or a fountain that is
+/// already plain (patterns, textures, PostScript and mesh fills go out as
+/// one colour; repeats, inversion, the shaped kind, midpoints, blend
+/// settings and free nodes as the nearest plain fountain), a spot or
+/// registration colour in the fill or outline, an outline with a fill
+/// of its own, arrowheads, or overprint. Containers draw no
+/// fill or outline of their own and are not counted.
+pub(crate) fn not_held(s: &Shape) -> bool {
+    if matches!(
+        s.kind,
+        ShapeKind::Group { .. }
+            | ShapeKind::ClipFrame { .. }
+            | ShapeKind::Table(_)
+            | ShapeKind::SymbolInstance { .. }
+    ) {
+        return false;
+    }
+    // A painted bitmap has a plain picture as its stand-in. Keep the
+    // original alpha and editable fill for TraceDraw.
+    if s.bitmap_alpha_fill && matches!(s.kind, ShapeKind::Bitmap { .. }) {
+        return true;
+    }
+    let fill = match &s.fill {
+        Fill::None => false,
+        Fill::Solid(c) => colour_not_held(c),
+        Fill::Fountain(f) => {
+            f.handles.is_some()
+                || f.to_plain(64) != *f
+                || f.stops.iter().any(|st| colour_not_held(&st.color))
+        }
+        _ => true,
+    };
+    fill || s.overprint_fill
+        || s.overprint_outline
+        || s.stroke
+            .as_ref()
+            .is_some_and(|st| st.fill.is_some() || has_arrowheads(st) || colour_not_held(&st.color))
+}
+
+/// A colour the writer has no record for: a spot ink (written as its
+/// process tint, no layout for the files' inks being known) or the
+/// registration colour (written as 100% of each process ink).
+fn colour_not_held(c: &tracedraw_core::Color) -> bool {
+    matches!(
+        c,
+        tracedraw_core::Color::Spot { .. } | tracedraw_core::Color::Registration
+    )
+}
+
+/// An outline with a head at either end.
+pub(crate) fn has_arrowheads(st: &tracedraw_core::Stroke) -> bool {
+    st.start_arrow != Arrowhead::None || st.end_arrow != Arrowhead::None
 }
 
 /// Text with an italic run: text written upright for a slant TraceDraw

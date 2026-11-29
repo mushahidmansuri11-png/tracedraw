@@ -27,14 +27,18 @@ pub struct SnapSettings {
 }
 
 impl Default for SnapSettings {
-    /// A first start: guidelines and the page snap, objects do not, so a
-    /// move goes where the pointer puts it (#1814). Alt+Z, the Snap To
-    /// list and Options > Snapping turn objects on, and that is kept.
+    /// A first start: guidelines, the page and objects snap. Objects
+    /// were off at first (#1814) because a moved box was pulled sideways
+    /// onto the edges of objects anywhere on the page; now only the
+    /// objects it faces attract it (see [`App::snap_candidates_near`]),
+    /// so a move still goes where the pointer puts it away from them.
+    /// Alt+Z, the Snap To list and Options > Snapping turn objects off,
+    /// and that is kept.
     fn default() -> Self {
         SnapSettings {
             grid: false,
             guides: true,
-            objects: false,
+            objects: true,
             page: true,
             pixels: false,
             baseline_grid: false,
@@ -238,7 +242,7 @@ impl App {
     /// The pieces of `still` within the snapping radius of `p`: what a
     /// node dragged there snaps to of its own curves.
     pub(crate) fn still_near<'a>(&self, still: &'a StillGeometry, p: Point) -> Vec<&'a Geo> {
-        if self.snap.off || !self.snaps_to_objects() || !self.snap_enabled() {
+        if self.snaps_off() || !self.snaps_to_objects() || !self.snap_enabled() {
             return Vec::new();
         }
         let tol = self.snap_tolerance();
@@ -258,18 +262,38 @@ impl App {
         guides: bool,
         bounds: bool,
     ) -> (Vec<f64>, Vec<f64>) {
+        self.snap_candidates_near(exclude, guides, bounds, None)
+    }
+
+    /// [`App::snap_candidates`] for a box being moved to `near`: an
+    /// object's box edges and centre attract it only where the two boxes
+    /// face each other, its x values where their heights overlap (or
+    /// come within the snapping radius) and its y values where their
+    /// widths do. An object far above or below the moved one no longer
+    /// pulls it sideways just because one of its edges is level with
+    /// the moved box somewhere on the page; lining up from afar is what
+    /// alignment guides are for.
+    fn snap_candidates_near(
+        &self,
+        exclude: &[ShapeId],
+        guides: bool,
+        bounds: bool,
+        near: Option<Rect>,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let tol = self.snap_tolerance();
         let mut xs = Vec::new();
         let mut ys = Vec::new();
         let s = self.snap;
+        let clean_sheet = self.symbol_edit_index().is_some();
         let page = self.page_rect();
-        if s.page && bounds {
+        if !clean_sheet && s.page && bounds {
             xs.extend([page.x0, page.x1, page.center().x]);
             ys.extend([page.y0, page.y1, page.center().y]);
         }
-        if s.baseline_grid {
+        if !clean_sheet && s.baseline_grid {
             ys.extend(self.baseline_ys());
         }
-        if s.guides && guides {
+        if !clean_sheet && s.guides && guides {
             // The page's own guidelines and the master page's (#1928).
             if let Ok(guides) = self.doc().guides_on_page(self.page) {
                 for g in &guides {
@@ -282,18 +306,43 @@ impl App {
             }
         }
         if s.objects && bounds {
+            let big: Option<std::collections::HashSet<ShapeId>> =
+                (exclude.len() > 16).then(|| exclude.iter().copied().collect());
+            let excluded = |id: &ShapeId| match &big {
+                Some(s) => s.contains(id),
+                None => exclude.contains(id),
+            };
             for sh in self
                 .page_layers()
                 .into_iter()
                 .filter(|l| l.visible)
                 .flat_map(|l| &l.shapes)
             {
-                if exclude.contains(&sh.id) {
+                if excluded(&sh.id) || (clean_sheet && self.outside_clip_edit(sh.id)) {
                     continue;
                 }
                 let b = self.snap_bounds(sh);
-                xs.extend([b.x0, b.x1, b.center().x]);
-                ys.extend([b.y0, b.y1, b.center().y]);
+                let faces = |lo: f64, hi: f64, a: f64, z: f64| lo <= z + tol && a <= hi + tol;
+                if near.is_none_or(|m| faces(b.y0, b.y1, m.y0, m.y1)) {
+                    xs.extend([b.x0, b.x1, b.center().x]);
+                }
+                if near.is_none_or(|m| faces(b.x0, b.x1, m.x0, m.x1)) {
+                    ys.extend([b.y0, b.y1, b.center().y]);
+                }
+                // Its straight upright and level sides inside the box
+                // too: the inner edges of a frame or of a shape with a
+                // hole hold a moved box as its outer edges do (#3970).
+                if matches!(sh.kind, ShapeKind::Path { .. }) {
+                    inner_sides(sh, b, &mut |upright, at, lo, hi| {
+                        if upright {
+                            if near.is_none_or(|m| faces(lo, hi, m.y0, m.y1)) {
+                                xs.push(at);
+                            }
+                        } else if near.is_none_or(|m| faces(lo, hi, m.x0, m.x1)) {
+                            ys.push(at);
+                        }
+                    });
+                }
             }
         }
         (xs, ys)
@@ -324,13 +373,13 @@ impl App {
             }
         }
         if best.is_none() && self.snap.grid {
-            // Grid lines pass through the ruler origin.
+            // Grid lines pass through the grid origin (#2990).
             let grid = self.doc().metadata.grid;
-            let rulers = self.doc().metadata.rulers.clone();
+            let o = self.grid_origin();
             let (step, origin) = if horizontal {
-                (grid.spacing_x, rulers.origin_x)
+                (grid.spacing_x, o.x)
             } else {
-                (grid.spacing_y, rulers.origin_y)
+                (grid.spacing_y, o.y)
             };
             let step = step.max(0.001);
             let g = origin + ((v - origin) / step).round() * step;
@@ -352,24 +401,32 @@ impl App {
     /// Snap an x value (a vertical guideline being dragged) to everything
     /// but guidelines.
     pub fn snap_x_without_guides(&self, x: f64) -> f64 {
-        self.snap_guide_axis(x, true)
+        self.snap_guide_axis(x, true, None)
+    }
+
+    /// [`App::snap_x_without_guides`] for a guideline dragged with the
+    /// pointer at `y` (or a horizontal one, [`App::snap_y_without_guides`],
+    /// with the pointer at `x`): the objects nearest the pointer along
+    /// the guideline come first (#3359).
+    pub fn snap_guide_near(&self, v: f64, x_axis: bool, pointer: f64) -> f64 {
+        self.snap_guide_axis(v, x_axis, Some(pointer))
     }
 
     /// Snap a y value (a horizontal guideline being dragged) to everything
     /// but guidelines.
     pub fn snap_y_without_guides(&self, y: f64) -> f64 {
-        self.snap_guide_axis(y, false)
+        self.snap_guide_axis(y, false, None)
     }
 
     /// A guideline being dragged at `v` (an x with `x_axis`, else a y):
     /// onto the objects' points and the places where it touches their
     /// outlines (marked as the pointer's snaps are, #2004), else the
     /// page's and the objects' boxes, the grid or the pixels.
-    fn snap_guide_axis(&self, v: f64, x_axis: bool) -> f64 {
+    fn snap_guide_axis(&self, v: f64, x_axis: bool, pointer: Option<f64>) -> f64 {
         if !self.snap_enabled() {
             return v;
         }
-        if let Some((c, t)) = self.axis_stop(v, x_axis, None, &[]) {
+        if let Some((c, t)) = self.axis_stop_near(v, x_axis, None, &[], pointer) {
             self.snap_mark.set(Some(t));
             return c;
         }
@@ -394,18 +451,42 @@ impl App {
         span: Option<(f64, f64)>,
         exclude: &[ShapeId],
     ) -> Option<(f64, Target)> {
+        self.axis_stop_near(v, x_axis, span, exclude, None)
+    }
+
+    /// [`App::axis_stop`] with the pointer at `pointer` along the line
+    /// (a y for a vertical line, `x_axis`): the stops of the objects the
+    /// pointer is over, or nearest to, win over those of objects farther
+    /// along the line, however close those line up. Dragging a guideline
+    /// onto a rectangle among others about level with it snapped it to
+    /// one far from the pointer (#3359).
+    fn axis_stop_near(
+        &self,
+        v: f64,
+        x_axis: bool,
+        span: Option<(f64, f64)>,
+        exclude: &[ShapeId],
+        pointer: Option<f64>,
+    ) -> Option<(f64, Target)> {
         if !self.snaps_to_objects() || !v.is_finite() {
             return None;
         }
         let tol = self.snap_tolerance();
         let mut g = Vec::new();
+        // Each object's stops and how far the pointer is from the object
+        // along the line (0 over it or within the snapping radius).
+        let mut stops: Vec<(f64, (f64, Point, snap_points::SnapMode))> = Vec::new();
+        let clean_sheet = self.symbol_edit_index().is_some();
         for sh in self
             .page_layers()
             .into_iter()
             .filter(|l| l.visible)
             .flat_map(|l| &l.shapes)
         {
-            if !sh.visible || exclude.contains(&sh.id) {
+            if !sh.visible
+                || exclude.contains(&sh.id)
+                || (clean_sheet && self.outside_clip_edit(sh.id))
+            {
                 continue;
             }
             // Only the objects whose box comes near the line (and, for a
@@ -424,13 +505,26 @@ impl App {
                     continue;
                 }
             }
+            let away = pointer.map_or(0.0, |q| {
+                let d = if q < o0 { o0 - q } else if q > o1 { q - o1 } else { 0.0 };
+                (d - tol).max(0.0)
+            });
+            g.clear();
             snap_points::object_geometry(&self.snap_shape(sh), &text_baselines, &mut g);
+            stops.extend(
+                snap_points::axis_stops(&g, &self.settings.snap.modes, x_axis, span, tol)
+                    .into_iter()
+                    .map(|s| (away, s)),
+            );
         }
-        snap_points::axis_stops(&g, &self.settings.snap.modes, x_axis, span, tol)
+        stops
             .into_iter()
-            .filter(|(c, _, _)| (c - v).abs() <= tol)
-            .min_by(|a, b| (a.0 - v).abs().total_cmp(&(b.0 - v).abs()))
-            .map(|(c, point, mode)| {
+            .filter(|(_, (c, _, _))| (c - v).abs() <= tol)
+            .min_by(|(wa, a), (wb, b)| {
+                wa.total_cmp(wb)
+                    .then((a.0 - v).abs().total_cmp(&(b.0 - v).abs()))
+            })
+            .map(|(_, (c, point, mode))| {
                 (
                     c,
                     Target {
@@ -460,19 +554,23 @@ impl App {
             .or_else(|| self.dimension_points.last().copied())
     }
 
+    /// Whether the active tool is one of the dimension tools.
+    pub fn is_dimension_tool(&self) -> bool {
+        use crate::tools::Tool;
+        matches!(
+            self.tool,
+            Tool::ParallelDimension
+                | Tool::HorizontalVerticalDimension
+                | Tool::SegmentDimension
+                | Tool::AngularDimension
+        )
+    }
+
     /// Objects are snapped to: Snap To Objects is on, or a dimension tool
     /// is measuring, which always takes the objects' ends and edges so a
     /// dimension starts and ends on them (live test of 0.41).
     pub fn snaps_to_objects(&self) -> bool {
-        use crate::tools::Tool;
-        self.snap.objects
-            || matches!(
-                self.tool,
-                Tool::ParallelDimension
-                    | Tool::HorizontalVerticalDimension
-                    | Tool::SegmentDimension
-                    | Tool::AngularDimension
-            )
+        self.snap.objects || self.is_dimension_tool()
     }
 
     /// Snapping geometry of the page and of the objects whose bounds come
@@ -483,13 +581,23 @@ impl App {
             snap_points::page_geometry(self.page_rect(), &mut g);
         }
         if self.snaps_to_objects() {
+            // A drag can carry a whole large drawing's ids: a Vec's
+            // contains made every ask here quadratic in it (#3559).
+            let big: Option<std::collections::HashSet<ShapeId>> =
+                (exclude.len() > 16).then(|| exclude.iter().copied().collect());
+            let excluded = |id: &ShapeId| match &big {
+                Some(s) => s.contains(id),
+                None => exclude.contains(id),
+            };
+            let clean_sheet = self.symbol_edit_index().is_some();
             for sh in self
                 .page_layers()
                 .into_iter()
                 .filter(|l| l.visible)
                 .flat_map(|l| &l.shapes)
             {
-                if exclude.contains(&sh.id) || !sh.visible {
+                if excluded(&sh.id) || !sh.visible || (clean_sheet && self.outside_clip_edit(sh.id))
+                {
                     continue;
                 }
                 if !self.snap_bounds(sh).inflate(tol, tol).contains(p) {
@@ -602,9 +710,12 @@ impl App {
     /// The box of `s` (an object of the drawing) for snapping: a symbol
     /// instance's is its symbol's, placed by the instance (see
     /// [`Self::snap_shape`]). It is asked for every object of the page on
-    /// every pointer move, so an instance's box is measured once per
-    /// change of the drawing and kept with the other measured boxes.
+    /// every pointer move, so the box is measured once per change of the
+    /// drawing and kept with the other measured boxes (#3559).
     fn snap_bounds(&self, s: &Shape) -> Rect {
+        if let Some(b) = self.plain_bounds_cached(s) {
+            return b;
+        }
         if !matches!(s.kind, ShapeKind::SymbolInstance { .. }) {
             return s.bounds();
         }
@@ -663,8 +774,9 @@ impl App {
     /// round its circle towards the pointer; near another object's point
     /// the turn aims at that point, and near an edge the point lands
     /// where its circle crosses the edge, so a node turned onto a line
-    /// ends on the line. Returns where the turn aims (only its direction
-    /// from `center` counts).
+    /// ends on the line; a guideline takes it the same way (#3056).
+    /// Returns where the turn aims (only its direction from `center`
+    /// counts).
     pub fn snap_turn_grab(
         &self,
         center: Point,
@@ -682,28 +794,80 @@ impl App {
         if !self.snap_enabled() {
             return q;
         }
-        let Some(t) = self.object_snap(q, exclude, &[], true, true) else {
-            return q;
-        };
-        if t.mode.is_point() {
-            self.snap_mark.set(Some(t));
-            return t.point;
-        }
         let reach = 2.0 * self.snap_tolerance();
-        match t.edge.and_then(|seg| circle_crossing(seg, center, r, q)) {
-            Some(x) if (x - q).hypot() <= reach => {
-                self.snap_mark.set(Some(Target { point: x, ..t }));
-                x
+        let mut best: Option<Target> = None;
+        if let Some(t) = self.object_snap(q, exclude, &[], true, true) {
+            if t.mode.is_point() {
+                self.snap_mark.set(Some(t));
+                return t.point;
             }
-            _ => q,
+            if let Some(x) = t.edge.and_then(|seg| circle_crossing(seg, center, r, q)) {
+                if (x - q).hypot() <= reach {
+                    best = Some(Target { point: x, ..t });
+                }
+            }
         }
+        // Guidelines: the point lands where its circle crosses the
+        // nearest one, as on an object's edge (#3056).
+        if let Some(x) = self.guide_circle_crossing(center, r, q) {
+            if (x - q).hypot() <= reach
+                && best.is_none_or(|b| (x - q).hypot() < (b.point - q).hypot())
+            {
+                best = Some(Target {
+                    point: x,
+                    mode: crate::snap_points::SnapMode::Guideline,
+                    edge: None,
+                });
+            }
+        }
+        match best {
+            Some(t) => {
+                self.snap_mark.set(Some(t));
+                t.point
+            }
+            None => q,
+        }
+    }
+
+    /// Where the circle about `center` of radius `r` crosses a guideline
+    /// of the page (or its master page), the crossing nearest `near`;
+    /// `None` with Snap to Guidelines off.
+    fn guide_circle_crossing(&self, center: Point, r: f64, near: Point) -> Option<Point> {
+        if !self.snap.guides {
+            return None;
+        }
+        let guides = self.doc().guides_on_page(self.page).ok()?;
+        let mut best: Option<(f64, Point)> = None;
+        for g in &guides {
+            let (o, dir) = g.line.point_and_direction();
+            let dl = dir.hypot();
+            if dl < 1e-12 {
+                continue;
+            }
+            let dir = dir / dl;
+            // Foot of the perpendicular from the centre, then the two
+            // crossings either side of it.
+            let foot = o + dir * (center - o).dot(dir);
+            let h2 = r * r - (foot - center).hypot2();
+            if h2 < 0.0 {
+                continue;
+            }
+            let h = h2.sqrt();
+            for x in [foot + dir * h, foot - dir * h] {
+                let dist = (x - near).hypot();
+                if best.is_none_or(|(bd, _)| dist < bd) {
+                    best = Some((dist, x));
+                }
+            }
+        }
+        best.map(|(_, x)| x)
     }
 
     /// [`App::snap_point_excluding`], with `own` snapping geometry of the
     /// excluded objects that stays put meanwhile (a node being dragged
     /// snaps to the other nodes and segments of its own curve, #673).
     pub fn snap_point_with(&self, p: Point, exclude: &[ShapeId], own: &[&Geo]) -> Point {
-        if self.snap.off {
+        if self.snaps_off() {
             return p;
         }
         let enabled = self.snap_enabled();
@@ -713,12 +877,28 @@ impl App {
                 self.snap_mark.set(Some(t));
                 return t.point;
             }
+            if self.is_dimension_tool() {
+                if let Some(t) = self.object_snap(p, exclude, own, false, true) {
+                    self.snap_mark.set(Some(t));
+                    return t.point;
+                }
+            }
         }
         if let Some(q) = self.live_guide_point(p, exclude, enabled) {
             return q;
         }
         if !enabled {
             return p;
+        }
+        // Where an angled guideline crosses another guideline: a point,
+        // before either line alone takes the pointer (#4234).
+        if let Some(q) = self.guide_crossing_near(p) {
+            self.snap_mark.set(Some(crate::snap_points::Target {
+                point: q,
+                mode: crate::snap_points::SnapMode::Guideline,
+                edge: None,
+            }));
+            return q;
         }
         let (xs, ys) = self.snap_candidates(exclude, true, false);
         let axis = Point::new(
@@ -758,6 +938,47 @@ impl App {
         self.edge_snap(p, exclude, own)
     }
 
+    /// The crossing nearest `p`, within the snap tolerance, of an angled
+    /// guideline with another guideline of the page (#4234); crossings of
+    /// two straight ones are found by the axes already.
+    pub(crate) fn guide_crossing_near(&self, p: Point) -> Option<Point> {
+        if !self.snap.guides {
+            return None;
+        }
+        let guides = self.doc().guides_on_page(self.page).ok()?;
+        let tol = self.snap_tolerance();
+        let lines: Vec<(bool, Point, tracedraw_core::geometry::Vec2)> = guides
+            .iter()
+            .map(|g| {
+                let (o, d) = g.line.point_and_direction();
+                (matches!(g.line, GuideLine::Angled { .. }), o, d)
+            })
+            .collect();
+        let mut best: Option<(f64, Point)> = None;
+        for (i, &(ai, oa, da)) in lines.iter().enumerate() {
+            // Only lines that pass near the pointer can cross near it.
+            if (p - oa).cross(da).abs() > tol {
+                continue;
+            }
+            for &(bi, ob, db) in &lines[i + 1..] {
+                if !(ai || bi) {
+                    continue;
+                }
+                let den = da.cross(db);
+                if den.abs() < 1e-9 {
+                    continue;
+                }
+                let t = (ob - oa).cross(db) / den;
+                let q = oa + da * t;
+                let d = (q - p).hypot();
+                if d <= tol && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, q));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
     /// The pointer at `p` snapped to `q` along the axes: mark it, with its
     /// screen tip, when a guideline or the grid took it (guidelines first);
     /// the page's and objects' bounds are not marked.
@@ -778,14 +999,13 @@ impl App {
                 return false;
             }
             let grid = self.doc().metadata.grid;
-            let rulers = &self.doc().metadata.rulers;
+            let o = self.grid_origin();
             let on = |v: f64, step: f64, origin: f64| {
                 let step = step.max(0.001);
                 let k = (v - origin) / step;
                 (k - k.round()).abs() * step < 1e-9
             };
-            (moved_x && on(q.x, grid.spacing_x, rulers.origin_x))
-                || (moved_y && on(q.y, grid.spacing_y, rulers.origin_y))
+            (moved_x && on(q.x, grid.spacing_x, o.x)) || (moved_y && on(q.y, grid.spacing_y, o.y))
         };
         let on_baseline = || {
             self.snap.baseline_grid
@@ -806,49 +1026,61 @@ impl App {
         }));
     }
 
-    /// Where the centre of rotation goes for the pointer at `p`: when
-    /// snapping is on, the nearest within the snap radius of the
-    /// selection's box (corners, middles of the sides, centre) and of the
-    /// points the pointer snaps to (nodes and points of every object, the
-    /// selection's own included, guidelines, the grid, the page).
+    /// Where the centre of rotation goes for the pointer at `p`. Unless
+    /// snapping is off, it takes the nearest point within the snap radius
+    /// of the selection's box (corners, middles of the sides, centre) and
+    /// of the objects of the page, the selection's own included (nodes,
+    /// midpoints, quadrants, centres), whether or not Snap to Objects is
+    /// on, so it can be put on the centre or an edge of an object
+    /// exactly (#2352); the point it takes is marked with its name. Else
+    /// it snaps as the pointer does (guidelines, the grid, the page).
     pub fn snap_pivot(&self, p: Point) -> Point {
+        if self.snaps_off() {
+            return p;
+        }
+        let tol = self.snap_tolerance();
+        let mut g = Vec::new();
+        if let Some(b) = self.selection_bounds() {
+            if b.inflate(tol, tol).contains(p) {
+                g.push(Geo::Outline {
+                    path: tracedraw_core::geometry::Shape::to_path(&b, 0.01),
+                    points: true,
+                });
+                g.push(Geo::Center(b.center()));
+            }
+        }
+        let clean_sheet = self.symbol_edit_index().is_some();
+        for sh in self
+            .page_layers()
+            .into_iter()
+            .filter(|l| l.visible)
+            .flat_map(|l| &l.shapes)
+        {
+            if !sh.visible
+                || (clean_sheet && self.outside_clip_edit(sh.id))
+                || !self.snap_bounds(sh).inflate(tol, tol).contains(p)
+            {
+                continue;
+            }
+            snap_points::object_geometry(&self.snap_shape(sh), &text_baselines, &mut g);
+        }
+        let found = snap_points::targets(&g, p, tol, None, &self.settings.snap.modes);
+        if let Some(t) = snap_points::best(&found, true, false) {
+            self.snap_mark.set(Some(t));
+            return t.point;
+        }
         if !self.snap_enabled() {
             return p;
         }
-        let snapped = self.snap_point(p);
-        let tol = self.snap_tolerance();
-        let boxed = self.selection_bounds().and_then(|b| {
-            let (x0, x1, y0, y1) = (b.x0, b.x1, b.y0, b.y1);
-            let c = b.center();
-            [
-                Point::new(x0, y0),
-                Point::new(x1, y0),
-                Point::new(x0, y1),
-                Point::new(x1, y1),
-                Point::new(c.x, y0),
-                Point::new(c.x, y1),
-                Point::new(x0, c.y),
-                Point::new(x1, c.y),
-                c,
-            ]
-            .into_iter()
-            .map(|q| (q, (q - p).hypot()))
-            .filter(|(_, d)| *d <= tol)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-        });
-        match boxed {
-            Some((q, d)) if snapped == p || d < (snapped - p).hypot() => {
-                self.snap_mark.set(None);
-                q
-            }
-            _ => snapped,
-        }
+        self.snap_point(p)
     }
 
     /// Where the point of the selection box that a scale handle stands for
     /// goes for `raw` (the pointer less its grab), and whether snapping
     /// put it there on the x and on the y axis (#2004). The point snaps as
-    /// the pointer does, to everything but the selection; a side it moves
+    /// the pointer does, to everything but the selection as it changes,
+    /// and, once it has left its start, to the selection's own nodes and
+    /// edges where they stood (#3074); a side it moves
     /// that found nothing then stops on the points of other objects (a
     /// node, a midpoint, a centre) and on their lines (a straight side
     /// along it, the outermost point of a curve) that it meets along its
@@ -861,12 +1093,19 @@ impl App {
             anchor,
             start_bounds,
             mods,
+            start_geometry,
             ..
         } = &self.drag
         else {
             return (raw, (false, false));
         };
-        let mut q = self.snap_point_excluding(raw, &self.selection);
+        // Once away from its start, the selection's own nodes and edges
+        // where they stood count as another object's (#3074).
+        let own = match start_geometry {
+            Some(g) => self.still_near(g, raw),
+            None => Vec::new(),
+        };
+        let mut q = self.snap_point_with(raw, &self.selection, &own);
         let (moves_x, moves_y) = match handle {
             Handle::E | Handle::W => (true, false),
             Handle::N | Handle::S => (false, true),
@@ -964,7 +1203,7 @@ impl App {
         d: Vec2,
         start: Option<&StillGeometry>,
     ) -> Vec2 {
-        if self.snap.off {
+        if self.snaps_off() {
             return d;
         }
         let enabled = self.snap_enabled();
@@ -979,10 +1218,10 @@ impl App {
                 return t.point - src;
             }
         }
-        let mut snapped = if enabled {
-            self.snap_move(bounds, d)
+        let (mut snapped, mut caught) = if enabled {
+            self.snap_move_caught(bounds, d)
         } else {
-            d
+            (d, false)
         };
         // The grabbed point (a node under the pointer) lands on a
         // guideline, a baseline or a grid line it comes near, on each
@@ -1002,16 +1241,24 @@ impl App {
             }
             if hit {
                 self.mark_axis_snap(q, src + snapped);
+                caught = true;
             }
         }
-        self.live_guide_move(source, bounds, d, snapped)
+        self.live_guide_move(source, bounds, d, snapped, caught)
     }
 
     /// Alignment guides on a move (edges, centres, margins and equal
     /// gaps, which win over the grid and guidelines on their axis), else
     /// a dynamic guide for the grabbed point (the selection's snap point,
     /// else its centre); the guides to draw at the place reached.
-    fn live_guide_move(&self, source: Option<Point>, bounds: Rect, d: Vec2, snapped: Vec2) -> Vec2 {
+    fn live_guide_move(
+        &self,
+        source: Option<Point>,
+        bounds: Rect,
+        d: Vec2,
+        snapped: Vec2,
+        caught: bool,
+    ) -> Vec2 {
         let o = &self.settings.snap.align;
         let tol = self.snap_tolerance();
         let mut out = snapped;
@@ -1036,7 +1283,10 @@ impl App {
                 aligned = true;
             }
         }
-        if !aligned && self.dynamic_guides_on() {
+        // A move already caught by a guideline, the grid or an edge on
+        // either axis stays there: a dynamic guide would pull it off a
+        // guideline crossing onto a slanted line (#3952).
+        if !aligned && !caught && self.dynamic_guides_on() {
             let grab = source.unwrap_or_else(|| bounds.center());
             let mut anchors = self.dynamic_anchors();
             live_guides::acquire(&mut anchors, grab, MAX_ANCHORS + 1);
@@ -1068,11 +1318,11 @@ impl App {
     }
 
     pub fn alignment_guides_on(&self) -> bool {
-        self.snap.alignment_guides && !self.snap.off
+        self.snap.alignment_guides && !self.snaps_off()
     }
 
     pub fn dynamic_guides_on(&self) -> bool {
-        self.snap.dynamic_guides && !self.snap.off
+        self.snap.dynamic_guides && !self.snaps_off()
     }
 
     fn set_overlay(
@@ -1339,13 +1589,22 @@ impl App {
     }
 
     /// Snap a translation of the selection so an edge or centre of its
-    /// bounds lands on a candidate.
+    /// bounds lands on a candidate: a guideline, the grids, the page, or
+    /// an edge or centre of an object it faces (see
+    /// [`App::snap_candidates_near`]).
     pub fn snap_move(&self, bounds: Rect, d: Vec2) -> Vec2 {
         if !self.snap_enabled() {
             return d;
         }
-        let (xs, ys) = self.snap_candidates(&self.selection, true, true);
+        self.snap_move_caught(bounds, d).0
+    }
+
+    /// [`App::snap_move`], and whether an edge or the centre lies on a
+    /// candidate on either axis (also when the pointer put it exactly
+    /// there).
+    fn snap_move_caught(&self, bounds: Rect, d: Vec2) -> (Vec2, bool) {
         let moved = bounds + d;
+        let (xs, ys) = self.snap_candidates_near(&self.selection, true, true, Some(moved));
         let mut best_dx: Option<f64> = None;
         for edge in [moved.x0, moved.x1, moved.center().x] {
             if let Some(t) = self.snap_axis(edge, &xs, true) {
@@ -1364,11 +1623,61 @@ impl App {
                 }
             }
         }
-        Vec2::new(d.x + best_dx.unwrap_or(0.0), d.y + best_dy.unwrap_or(0.0))
+        (
+            Vec2::new(d.x + best_dx.unwrap_or(0.0), d.y + best_dy.unwrap_or(0.0)),
+            best_dx.is_some() || best_dy.is_some(),
+        )
+    }
+
+    /// All snapping off: Alt+Q, or Q held down on its own for the
+    /// moment (#3072).
+    pub fn snaps_off(&self) -> bool {
+        self.snap.off || self.snap_held_off
+    }
+
+    /// The guidelines what is being dragged lies on: the edges and
+    /// centre of the selection being moved or scaled, or of the box
+    /// being drawn, with Snap to Guidelines on. The drawing window
+    /// shows them highlighted, so a snap to a guideline is seen in a
+    /// cluttered drawing (#3073).
+    pub fn snapped_guides(&self) -> Vec<GuideLine> {
+        use crate::app::Drag;
+        if self.snaps_off() || !self.snap.guides {
+            return Vec::new();
+        }
+        let b = match &self.drag {
+            Drag::Move {
+                start_bounds,
+                total,
+                ..
+            } => *start_bounds + *total,
+            Drag::Scale { start_bounds, .. } => match self.preview_transform_of(&self.drag) {
+                Some(t) => t.transform_rect_bbox(*start_bounds),
+                None => return Vec::new(),
+            },
+            Drag::Box { start, current, .. } | Drag::ThreePointBase { start, current } => {
+                Rect::from_points(*start, *current)
+            }
+            _ => return Vec::new(),
+        };
+        let Ok(guides) = self.doc().guides_on_page(self.page) else {
+            return Vec::new();
+        };
+        let on = |v: f64, edges: [f64; 3]| edges.iter().any(|e| (e - v).abs() < 1e-6);
+        let (xs, ys) = ([b.x0, b.x1, b.center().x], [b.y0, b.y1, b.center().y]);
+        guides
+            .iter()
+            .map(|g| g.line)
+            .filter(|line| match *line {
+                GuideLine::Vertical { x } => on(x, xs),
+                GuideLine::Horizontal { y } => on(y, ys),
+                GuideLine::Angled { .. } => false,
+            })
+            .collect()
     }
 
     pub fn snap_enabled(&self) -> bool {
-        !self.snap.off
+        !self.snaps_off()
             && (self.snap.grid
                 || self.snap.guides
                 || self.snaps_to_objects()
@@ -1443,6 +1752,34 @@ fn circle_crossing(
         .filter(|x| x.x.is_finite() && x.y.is_finite())
 }
 
+/// The straight upright (`true`, at an x) and level (`false`, at a y)
+/// sides of `s` on the page that lie inside its box `b`, with the span
+/// they cover across: what a moved box snaps to besides the box (#3970).
+/// Outlines of very many segments are left to their box.
+fn inner_sides(s: &Shape, b: Rect, out: &mut impl FnMut(bool, f64, f64, f64)) {
+    use tracedraw_core::geometry::PathSeg;
+    let path = s.page_path();
+    if path.elements().len() > 2000 {
+        return;
+    }
+    let eps = 1e-6 * (1.0 + b.width().max(b.height()));
+    for seg in path.segments() {
+        let PathSeg::Line(l) = seg else { continue };
+        let (a, z) = (l.p0, l.p1);
+        if (a.x - z.x).abs() <= eps && (a.y - z.y).abs() > eps {
+            if a.x > b.x0 + eps && a.x < b.x1 - eps {
+                out(true, a.x, a.y.min(z.y), a.y.max(z.y));
+            }
+        } else if (a.y - z.y).abs() <= eps
+            && (a.x - z.x).abs() > eps
+            && a.y > b.y0 + eps
+            && a.y < b.y1 - eps
+        {
+            out(false, a.y, a.x.min(z.x), a.x.max(z.x));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1459,6 +1796,54 @@ mod tests {
             ..SnapSettings::default()
         };
         app
+    }
+
+    /// #4234: an angled guideline crossing a vertical one gives a point
+    /// the pointer snaps to; two straight guidelines are left to the axes.
+    #[test]
+    fn an_angled_guideline_crossing_another_is_a_snap_point() {
+        let mut app = app();
+        let page = app.page;
+        for line in [
+            GuideLine::Vertical { x: 50.0 },
+            GuideLine::Angled { x: 0.0, y: 0.0, angle: 45.0 },
+        ] {
+            app.run(Command::AddGuide { page, guide: line.into() });
+        }
+        let q = app.guide_crossing_near(Point::new(50.4, 49.7)).expect("crossing");
+        assert!((q - Point::new(50.0, 50.0)).hypot() < 1e-9, "{q:?}");
+        assert!(app.guide_crossing_near(Point::new(80.0, 20.0)).is_none());
+    }
+
+    /// A new drawing's grid starts at the page's top-left corner, so a
+    /// page whose height is not a whole number of grid squares has its
+    /// part row at the bottom (#2990); a ruler origin moved elsewhere
+    /// still has the grid pass through it.
+    #[test]
+    fn the_grid_starts_at_the_top_of_the_page() {
+        let mut app = App::headless();
+        app.view.zoom = 1.0;
+        app.snap = SnapSettings {
+            grid: true,
+            page: false,
+            guides: false,
+            objects: false,
+            off: false,
+            ..SnapSettings::default()
+        };
+        let top = app.page_size().height;
+        assert_eq!(app.doc().metadata.rulers.origin_y, 0.0);
+        assert_eq!(app.grid_origin(), Point::new(0.0, top));
+        // A4 is 297 mm tall: lines at 287, 277, ... 7, not at 290 or 10.
+        let p = app.snap_point_without_guides(Point::new(30.4, top - 19.6));
+        assert!((p.y - (top - 20.0)).abs() < 1e-9, "{p:?}");
+        assert!((p.x - 30.0).abs() < 1e-9, "{p:?}");
+        let mut metadata = app.doc().metadata.clone();
+        metadata.rulers.origin_y = 5.0;
+        app.run(Command::SetMetadata { metadata });
+        assert_eq!(app.grid_origin(), Point::new(0.0, 5.0));
+        let p = app.snap_point_without_guides(Point::new(30.4, 24.6));
+        assert!((p.y - 25.0).abs() < 1e-9, "{p:?}");
     }
 
     fn rect(app: &mut App, x0: f64, y0: f64, x1: f64, y1: f64) -> ShapeId {
@@ -1497,6 +1882,34 @@ mod tests {
         assert!(mode(&app, 130.0, 110.0).is_none());
         app.snap.objects = false;
         assert!(mode(&app, 130.0, 120.5).is_none());
+    }
+
+    /// A horizontal guideline dragged onto one of a row of rectangles
+    /// about level with each other lands on the top of the one the
+    /// pointer is over, not on a closer-lined-up top far away (#3359).
+    #[test]
+    fn a_dragged_guideline_snaps_to_the_object_under_the_pointer() {
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        // Tops at 60, 61 and 59.
+        rect(&mut app, 10.0, 20.0, 40.0, 60.0);
+        rect(&mut app, 110.0, 20.0, 140.0, 61.0);
+        rect(&mut app, 210.0, 20.0, 240.0, 59.0);
+        // The pointer over the middle one at y 60.2: its top, 61, though
+        // the first one's 60 is nearer the pointer's height.
+        assert!((app.snap_guide_near(60.2, false, 125.0) - 61.0).abs() < 1e-9);
+        // Over the last one: 59.
+        assert!((app.snap_guide_near(60.2, false, 225.0) - 59.0).abs() < 1e-9);
+        // Over the first one: 60.
+        assert!((app.snap_guide_near(60.2, false, 25.0) - 60.0).abs() < 1e-9);
+        // Between objects, the nearest object along the line counts.
+        assert!((app.snap_guide_near(60.2, false, 190.0) - 59.0).abs() < 1e-9);
+        // Without the pointer the nearest top along the axis, as before.
+        assert!((app.snap_y_without_guides(60.2) - 60.0).abs() < 1e-9);
+        // A vertical guideline: the rectangle the pointer is beside.
+        rect(&mut app, 39.0, 100.0, 80.0, 130.0);
+        assert!((app.snap_guide_near(39.6, true, 115.0) - 39.0).abs() < 1e-9);
+        assert!((app.snap_guide_near(39.6, true, 40.0) - 40.0).abs() < 1e-9);
     }
 
     /// A guideline dragged near a node of a curve lands on the node, not
@@ -1590,11 +2003,48 @@ mod tests {
         assert!((b.x1 + d.x - 50.0).abs() < 1e-9, "{d:?}");
     }
 
-    /// At first a node near the pointer does not pull it, the page does;
-    /// with objects on, the 10 px radius catches a node 9 px away and
-    /// leaves the pointer alone 11 px away (#1814).
+    /// A box moved into the corner of a vertical and a horizontal
+    /// guideline lands on both, also with dynamic guides on: a slanted
+    /// dynamic guide through an earlier snap point no longer pulls it
+    /// off the crossing onto one line, or onto none (#3952).
     #[test]
-    fn a_first_start_snaps_to_the_page_not_to_objects_within_10_px() {
+    fn a_box_lands_on_two_crossing_guidelines_at_once() {
+        let mut app = app();
+        let page = app.page;
+        app.snap.dynamic_guides = true;
+        app.run(Command::AddGuide {
+            page,
+            guide: Guide::vertical(175.0),
+        });
+        app.run(Command::AddGuide {
+            page,
+            guide: Guide::horizontal(130.0),
+        });
+        let id = rect(&mut app, 20.0, 20.0, 120.0, 80.0);
+        app.select(vec![id]);
+        // Points snapped to before, which dynamic guides start from.
+        app.guide_anchors
+            .borrow_mut()
+            .extend([Point::new(50.0, 200.0), Point::new(178.0, 20.0)]);
+        let b = app.selection_bounds().unwrap();
+        let corner = Point::new(b.x1, b.y1);
+        for grab in [None, Some(corner), Some(b.center())] {
+            for (ox, oy) in [(0.0, 0.0), (-5.0, 3.0), (6.0, -4.0), (-2.0, -7.0)] {
+                let d = Vec2::new(175.0 - b.x1 + ox, 130.0 - b.y1 + oy);
+                let m = b + app.snap_move_from(grab, b, d, None);
+                assert!(
+                    (m.x1 - 175.0).abs() < 1e-9 && (m.y1 - 130.0).abs() < 1e-9,
+                    "{grab:?} {ox} {oy}: {m:?}"
+                );
+            }
+        }
+    }
+
+    /// At first objects snap as the page does, within 10 px: a node
+    /// 9 px from the pointer catches it, one 11 px away leaves it alone;
+    /// with snapping to objects turned off, only the page does (#1814).
+    #[test]
+    fn a_first_start_snaps_to_objects_and_the_page_within_10_px() {
         let mut app = app();
         app.snap = SnapSettings::default();
         app.settings.snap = crate::settings::SnapPrefs::default();
@@ -1602,16 +2052,57 @@ mod tests {
         // A rectangle well inside the page, far from its points.
         let (x, y) = (page.x0 + 100.0, page.y0 + 100.0);
         rect(&mut app, x, y, x + 40.0, y + 20.0);
-        let near = Point::new(x + 3.0, y + 4.0);
-        assert_eq!(app.snap_point(near), near, "objects do not snap at first");
         let corner = Point::new(page.x0 + 3.0, page.y0 + 4.0);
         assert_eq!(app.snap_point(corner), Point::new(page.x0, page.y0));
-        // Objects on: 9 px from the node snaps, 11 px does not.
-        app.snap.objects = true;
+        // 9 px from the node snaps, 11 px does not.
         let p = Point::new(x + 9.0, y - 0.5);
         assert_eq!(app.snap_point(p), Point::new(x, y));
         let far = Point::new(x - 11.0, y - 11.0);
         assert_eq!(app.snap_point(far), far);
+        // Objects off (Alt+Z): the node no longer pulls, the page still does.
+        app.snap.objects = false;
+        assert_eq!(app.snap_point(p), p, "objects off do not snap");
+        assert_eq!(app.snap_point(corner), Point::new(page.x0, page.y0));
+    }
+
+    /// A moved box snaps to the edges and centres of the objects it
+    /// faces, and only to those: an object far above it, one of whose
+    /// sides is level with the box's right side, leaves the move as the
+    /// pointer makes it; one beside it catches the side, at first, with
+    /// no setting changed. This is what made a first start feel sticky
+    /// before snapping to objects was turned off at first (#1814).
+    #[test]
+    fn a_moved_box_snaps_only_to_the_objects_it_faces() {
+        let mut app = app();
+        app.snap = SnapSettings::default();
+        app.settings.snap = crate::settings::SnapPrefs::default();
+        // Snapping radius 3 mm at 1 px per mm.
+        app.settings.snap.threshold_px = 3.0;
+        let page = app.page_rect();
+        let (x, y) = (page.x0 + 20.0, page.y0 + 20.0);
+        let id = rect(&mut app, x, y, x + 20.0, y + 20.0);
+        // Far above, its left side at x + 42.
+        rect(&mut app, x + 42.0, y + 180.0, x + 70.0, y + 200.0);
+        app.select(vec![id]);
+        let b = app.selection_bounds().expect("the square's box");
+        // The right side moved to x + 41, 1 mm off the far object's
+        // left side: nothing pulls it.
+        let d = app.snap_move_from(None, b, Vec2::new(21.0, 0.0), None);
+        assert!((d.x - 21.0).abs() < 1e-9 && d.y.abs() < 1e-9, "{d:?}");
+        // The same object brought down beside the square: the right side
+        // lands on its left side.
+        let beside = rect(&mut app, x + 42.0, y + 5.0, x + 70.0, y + 25.0);
+        let d = app.snap_move_from(None, b, Vec2::new(21.0, 0.0), None);
+        assert!((d.x - 22.0).abs() < 1e-9 && d.y.abs() < 1e-9, "{d:?}");
+        // Just under it, within the radius, still faces it: the square
+        // stacked below lines its left side up with the object's.
+        app.run(Command::DeleteShapes {
+            shapes: vec![beside],
+        });
+        rect(&mut app, x + 30.0, y + 41.5, x + 60.0, y + 60.0);
+        let d = app.snap_move_from(None, b, Vec2::new(31.0, 20.0), None);
+        assert!((d.x - 30.0).abs() < 1e-9, "left sides line up: {d:?}");
+        assert!((d.y - 21.5).abs() < 1e-9, "top meets bottom: {d:?}");
     }
 
     #[test]
@@ -1648,6 +2139,168 @@ mod tests {
         app.snap_mark.set(None);
         let q = app.snap_point(Point::new(103.0, 118.0));
         assert_ne!(q, Point::new(100.0, 120.0));
+    }
+
+    /// A box moved inside a frame (a rectangle with a rectangular hole,
+    /// made by Combine) snaps to the inner edges, not only to the frame's
+    /// outer box (#3970).
+    #[test]
+    fn a_moved_box_snaps_to_the_inner_edges_of_a_frame() {
+        use tracedraw_core::BezPath;
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        app.snap = SnapSettings {
+            grid: false,
+            guides: false,
+            objects: true,
+            page: false,
+            pixels: false,
+            baseline_grid: false,
+            alignment_guides: false,
+            dynamic_guides: false,
+            off: false,
+        };
+        let mut path = BezPath::new();
+        for (x0, y0, x1, y1) in [(100.0, 100.0, 200.0, 200.0), (120.0, 120.0, 180.0, 180.0)] {
+            path.move_to((x0, y0));
+            path.line_to((x1, y0));
+            path.line_to((x1, y1));
+            path.line_to((x0, y1));
+            path.close_path();
+        }
+        app.new_shape(ShapeKind::Path { path, closed: true })
+            .expect("frame");
+        let small = rect(&mut app, 140.0, 140.0, 150.0, 150.0);
+        app.select(vec![small]);
+        let b = Rect::new(140.0, 140.0, 150.0, 150.0);
+        // Its left side brought within a millimetre of the inner left edge,
+        // its bottom near the inner bottom edge.
+        let d = app.snap_move(b, Vec2::new(-19.0, -18.5));
+        assert_eq!(d, Vec2::new(-20.0, -20.0));
+        // The inner right edge, by its right side.
+        let d = app.snap_move(b, Vec2::new(29.2, 0.0));
+        assert!((d.x - 30.0).abs() < 1e-9, "{d:?}");
+    }
+
+    /// The centre of rotation snaps to the centre, the corners and the
+    /// middles of the sides of the selection and to the centre of another
+    /// object, even with Snap to Objects off, and names the point it
+    /// took; with snapping off it goes where it is put (#2352).
+    #[test]
+    fn the_centre_of_rotation_snaps_to_object_centres_and_edges() {
+        let mut app = app();
+        app.snap = SnapSettings {
+            objects: false,
+            ..SnapSettings::default()
+        };
+        app.settings.snap = crate::settings::SnapPrefs::default();
+        let page = app.page_rect();
+        let (x, y) = (page.x0 + 60.0, page.y0 + 60.0);
+        let square = rect(&mut app, x, y, x + 30.0, y + 30.0);
+        let circle = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(x, y + 60.0, x + 30.0, y + 90.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.select(vec![square]);
+        app.rotate_mode = true;
+        // The other object's centre.
+        let c = Point::new(x + 15.0, y + 75.0);
+        assert_eq!(app.snap_pivot(c + Vec2::new(3.0, -2.0)), c);
+        assert_eq!(app.snap_mark.get().map(|m| m.mode), Some(SnapMode::Center));
+        // The selection's own centre, a corner and the middle of a side.
+        app.snap_mark.set(None);
+        let mid = Point::new(x + 15.0, y + 15.0);
+        assert_eq!(app.snap_pivot(mid + Vec2::new(-2.0, 2.5)), mid);
+        assert!(app.snap_mark.get().is_some(), "the point is named");
+        let corner = Point::new(x + 30.0, y);
+        assert_eq!(app.snap_pivot(corner + Vec2::new(2.0, -1.0)), corner);
+        let side = Point::new(x + 15.0, y + 30.0);
+        assert_eq!(app.snap_pivot(side + Vec2::new(1.5, 2.0)), side);
+        // Far from every point it stays where it is put.
+        let free = Point::new(x + 7.0, y + 45.0);
+        assert_eq!(app.snap_pivot(free), free);
+        // Snapping off: no snap at all.
+        app.snap.off = true;
+        let near = c + Vec2::new(3.0, -2.0);
+        assert_eq!(app.snap_pivot(near), near);
+        let _ = circle;
+    }
+
+    /// Rotate mode, the selection turned by one of its nodes: the node
+    /// stops where its circle crosses a guideline it comes near, as it
+    /// does on another object's edge (#3056).
+    #[test]
+    fn a_node_turned_onto_a_guideline_ends_on_it() {
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        let page = app.page;
+        app.run(Command::AddGuide {
+            page,
+            guide: Guide::vertical(32.0),
+        });
+        let id = rect(&mut app, 10.0, 10.0, 30.0, 30.0);
+        app.select(vec![id]);
+        app.rotate_mode = true;
+        let center = Point::new(20.0, 20.0);
+        let grab = Point::new(30.0, 30.0);
+        let r = (grab - center).hypot();
+        // The circle crosses x = 32 at y = 20 - sqrt(r² - 144).
+        let cross = Point::new(32.0, 20.0 - (r * r - 144.0).sqrt());
+        let v = cross - center;
+        let (sn, cs) = 0.03_f64.sin_cos();
+        let near = center + Vec2::new(v.x * cs - v.y * sn, v.x * sn + v.y * cs);
+        let t = app.snap_turn_grab(center, grab, near, &[id]);
+        assert!((t - cross).hypot() < 1e-9, "{t:?} should be {cross:?}");
+        assert_eq!(
+            app.snap_mark.get().map(|m| m.mode),
+            Some(SnapMode::Guideline)
+        );
+        // Snap to Guidelines off: the node follows the pointer.
+        app.snap.guides = false;
+        let t = app.snap_turn_grab(center, grab, near, &[id]);
+        assert!((t - cross).hypot() > 0.1, "{t:?}");
+        assert!(((t - center).hypot() - r).abs() < 1e-9);
+    }
+
+    /// A moved object snaps at its new place at once: the boxes snapping
+    /// reads are measured once per revision of the drawing, and a move
+    /// bumps the revision, so no stale box survives (#3559).
+    #[test]
+    fn snapped_bounds_follow_a_moved_object() {
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        let id = rect(&mut app, 100.0, 100.0, 110.0, 110.0);
+        // Measured now: this ask fills the cache.
+        let p = app.snap_point(Point::new(101.0, 101.0));
+        assert_eq!(p, Point::new(100.0, 100.0), "the near corner");
+        app.run(Command::TransformShapes {
+            shapes: vec![id],
+            transform: Affine::translate(Vec2::new(50.0, 0.0)),
+        });
+        let p = app.snap_point(Point::new(101.0, 101.0));
+        assert_eq!(p, Point::new(101.0, 101.0), "no snap where it was");
+        let p = app.snap_point(Point::new(151.0, 101.0));
+        assert_eq!(p, Point::new(150.0, 100.0), "snaps where it is");
+    }
+
+    /// An excluded selection of thousands costs a set membership per
+    /// object, not a scan of the whole exclusion per object (#3559).
+    #[test]
+    fn snapping_with_a_large_exclusion_still_finds_others() {
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        let mut excluded = Vec::new();
+        for i in 0..2000u32 {
+            let x = 400.0 + f64::from(i) * 15.0;
+            excluded.push(rect(&mut app, x, 0.0, x + 10.0, 10.0));
+        }
+        rect(&mut app, 100.0, 100.0, 110.0, 110.0);
+        let p = app.snap_point_excluding(Point::new(101.0, 101.0), &excluded);
+        assert_eq!(p, Point::new(100.0, 100.0), "the kept object snaps");
+        let p = app.snap_point_excluding(Point::new(406.0, 6.0), &excluded);
+        assert_eq!(p, Point::new(406.0, 6.0), "the excluded one does not");
     }
 
     #[test]
@@ -1771,6 +2424,44 @@ mod tests {
         // Far from it, it lets go.
         let d = app.snap_move_from(src, b, Vec2::new(50.0, 60.0), None);
         assert!((d.x - 50.0).abs() < 1e-9, "{d:?}");
+    }
+
+    /// A scale handle snaps to the selection's own nodes, midpoints and
+    /// centre where they stood when it was grabbed, once it has left its
+    /// start (#3074): before, it left the selection out altogether.
+    #[test]
+    fn a_scale_handle_snaps_to_where_the_selection_stood() {
+        use crate::app::{Drag, Handle};
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        let id = rect(&mut app, 20.0, 20.0, 60.0, 40.0);
+        app.select(vec![id]);
+        let b = app.selection_bounds().unwrap();
+        let drag = |g: Option<std::rc::Rc<StillGeometry>>| Drag::Scale {
+            handle: Handle::E,
+            anchor: Point::new(b.x0, b.center().y),
+            start_bounds: b,
+            current: Point::new(b.x1, b.center().y),
+            grab: Vec2::ZERO,
+            mods: Default::default(),
+            snapped: (false, false),
+            flat: (false, false),
+            start_geometry: g,
+        };
+        // Without its start geometry the right side passes the middle of
+        // the box freely.
+        app.drag = drag(None);
+        let raw = Point::new(40.6, 30.4);
+        let (q, _) = app.snap_scale_handle(raw);
+        assert!((q.x - 40.6).abs() < 1e-9, "{q:?}");
+        // With it, the side stops on where the box's centre was.
+        app.drag = drag(Some(std::rc::Rc::new(app.selection_start_geometry())));
+        let (q, (sx, _)) = app.snap_scale_handle(raw);
+        assert_eq!(q.x, 40.0, "{q:?}");
+        assert!(sx);
+        // And on where its top right corner was, dragged past it and back.
+        let (q, _) = app.snap_scale_handle(Point::new(60.5, 39.6));
+        assert_eq!(q, Point::new(60.0, 40.0));
     }
 
     /// A move snaps to where the selection itself was when it began (its
@@ -1919,6 +2610,8 @@ mod tests {
             grab: Vec2::ZERO,
             mods: Default::default(),
             snapped: (false, false),
+            flat: (false, false),
+            start_geometry: None,
         };
         let q = app.snap_point_excluding(Point::new(49.0, 21.0), &[id]);
         assert_eq!(q, Point::new(50.0, 21.0));
@@ -2085,6 +2778,8 @@ mod tests {
             grab: Vec2::ZERO,
             mods: Default::default(),
             snapped: (false, false),
+            flat: (false, false),
+            start_geometry: None,
         };
         app.drag = scale(b, 20.0);
         let (q, axes) = app.snap_scale_handle(Point::new(49.0, 20.0));
@@ -2094,6 +2789,53 @@ mod tests {
         app.drag = scale(Rect::new(10.0, 20.0, 30.0, 30.0), 25.0);
         let (q, axes) = app.snap_scale_handle(Point::new(49.0, 25.0));
         assert_eq!((q, axes), (Point::new(49.0, 25.0), (false, false)));
+    }
+
+    /// An object moved onto guidelines shows them highlighted: the ones
+    /// its edges or centre lie on, and only while Snap to Guidelines is
+    /// on (#3073).
+    #[test]
+    fn guidelines_an_object_snapped_to_are_highlighted() {
+        use crate::app::Drag;
+        let mut app = app();
+        let page = app.page;
+        for guide in [
+            Guide::vertical(50.0),
+            Guide::horizontal(100.0),
+            Guide::vertical(80.0),
+        ] {
+            app.run(Command::AddGuide { page, guide });
+        }
+        let id = rect(&mut app, 10.0, 10.0, 30.0, 30.0);
+        app.select(vec![id]);
+        let b = app.selection_bounds().expect("bounds");
+        let moved = |total: Vec2| Drag::Move {
+            start: Point::ZERO,
+            last: Point::ZERO,
+            total,
+            start_bounds: b,
+            source: None,
+            start_geometry: None,
+        };
+        // The left edge onto x = 50, the top onto y = 100.
+        app.drag = moved(Vec2::new(50.0 - b.x0, 100.0 - b.y1));
+        assert_eq!(
+            app.snapped_guides(),
+            vec![
+                GuideLine::Vertical { x: 50.0 },
+                GuideLine::Horizontal { y: 100.0 }
+            ]
+        );
+        // Off the guidelines: none.
+        app.drag = moved(Vec2::new(3.0, 3.0));
+        assert!(app.snapped_guides().is_empty());
+        // Snap to Guidelines off: none.
+        app.drag = moved(Vec2::new(50.0 - b.x0, 100.0 - b.y1));
+        app.snap.guides = false;
+        assert!(app.snapped_guides().is_empty());
+        app.snap.guides = true;
+        app.drag = Drag::None;
+        assert!(app.snapped_guides().is_empty());
     }
 
     /// A corner keeping the proportions, snapped onto a vertical
@@ -2122,6 +2864,8 @@ mod tests {
                 grab: Vec2::ZERO,
                 mods: Default::default(),
                 snapped: (false, false),
+                flat: (false, false),
+                start_geometry: None,
             };
             let (q, snapped) = app.snap_scale_handle(Point::new(49.5, y));
             assert_eq!(snapped, (true, false), "{y}");

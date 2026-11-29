@@ -4,7 +4,10 @@
 //! through a menu. A small handle floats over the right edge of the
 //! drawing: a tap unfolds a strip of buttons, one per panel, each showing
 //! or hiding its panel at once, and "Full" hides every panel (and puts
-//! back the ones that were shown) so the drawing has the whole screen.
+//! back the ones that were shown) so the drawing has the whole screen. In
+//! Full the menu bar, the tabs and the scrollbars are away too, and any
+//! panel can still be called back by its button (the toolbox, say) with
+//! the drawing staying full screen; the Full button ends it.
 //! The handle can be dragged up and down the edge out of the way. It is
 //! offered where the keys on the drawing are (`touch_modifiers::offered`).
 //! See docs/behavior/android.md.
@@ -40,6 +43,9 @@ pub struct TouchPanels {
     pub open: bool,
     pub y: f32,
     pub stash: Option<Stash>,
+    /// Full is on: the menu bar, the tabs and the scrollbars are away,
+    /// whichever panels were called back since.
+    pub full: bool,
 }
 
 impl Default for TouchPanels {
@@ -48,6 +54,7 @@ impl Default for TouchPanels {
             open: false,
             y: 0.35,
             stash: None,
+            full: false,
         }
     }
 }
@@ -62,10 +69,11 @@ pub fn all_hidden(app: &App) -> bool {
         && BARS.iter().all(|(b, _, _)| !b.visible(app))
 }
 
-/// Whether "Full" has the drawing alone on the screen: no panel, no
-/// menu bar, no tabs and no scrollbars.
+/// Whether "Full" is on with a drawing open: no menu bar, no tabs and no
+/// scrollbars, and the panels the strip's buttons call back are the only
+/// ones shown.
 pub fn immersive(app: &App) -> bool {
-    app.touch_panels.stash.is_some() && all_hidden(app) && app.has_document() && !app.show_welcome
+    app.touch_panels.full && app.has_document() && !app.show_welcome
 }
 
 /// Hide every panel, keeping what was shown for [`restore`].
@@ -91,11 +99,13 @@ pub fn hide_all(app: &mut App) {
     });
     app.show_dockers = false;
     app.show_rulers = false;
+    app.touch_panels.full = true;
 }
 
 /// Show the panels that [`hide_all`] hid; with none kept (every panel
 /// was hidden one by one), the toolbox, the bars and the palette.
 pub fn restore(app: &mut App) {
+    app.touch_panels.full = false;
     match app.touch_panels.stash.take() {
         Some(s) => {
             for (on, (bar, _, _)) in s.bars.iter().zip(BARS.iter()) {
@@ -117,7 +127,7 @@ pub fn restore(app: &mut App) {
 
 /// The "Full" button: every panel away, or back.
 pub fn toggle_full(app: &mut App) {
-    if all_hidden(app) {
+    if app.touch_panels.full || all_hidden(app) {
         restore(app);
     } else {
         hide_all(app);
@@ -125,121 +135,18 @@ pub fn toggle_full(app: &mut App) {
 }
 
 
-/// The strip's icons, drawn as simple line glyphs (no font needed).
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Glyph {
-    Tools,
-    Props,
-    Bar,
-    Colors,
-    Status,
-    Docker,
-    Full,
-}
-
-fn glyph_of(bar: Bar) -> Glyph {
-    match bar {
-        Bar::Toolbox => Glyph::Tools,
-        Bar::Property => Glyph::Props,
-        Bar::Standard => Glyph::Bar,
-        Bar::Palette => Glyph::Colors,
-        _ => Glyph::Status,
-    }
-}
-
-fn paint_glyph(p: &egui::Painter, r: egui::Rect, g: Glyph, col: egui::Color32) {
-    let st = egui::Stroke::new(1.6, col);
-    let c = r.center();
-    let u = r.width() / 24.0;
-    let pt = |x: f32, y: f32| egui::pos2(c.x + x * u, c.y + y * u);
-    match g {
-        Glyph::Tools => {
-            // A selection arrow.
-            p.add(egui::Shape::convex_polygon(
-                vec![pt(-6.0, -9.0), pt(-6.0, 7.0), pt(-2.0, 3.0), pt(1.0, 9.0), pt(4.0, 7.5), pt(1.0, 2.0), pt(7.0, 2.0)],
-                col,
-                egui::Stroke::NONE,
-            ));
-        }
-        Glyph::Props => {
-            for (y, k) in [(-6.0, -3.0), (0.0, 4.0), (6.0, -1.0)] {
-                p.line_segment([pt(-8.0, y), pt(8.0, y)], st);
-                p.circle_filled(pt(k, y), 2.6 * u, col);
-            }
-        }
-        Glyph::Bar => {
-            for (x, y) in [(-8.0, -8.0), (1.0, -8.0), (-8.0, 1.0), (1.0, 1.0)] {
-                p.rect_stroke(
-                    egui::Rect::from_min_size(pt(x, y), egui::vec2(7.0 * u, 7.0 * u)),
-                    1.5,
-                    st,
-                    egui::StrokeKind::Inside,
-                );
-            }
-        }
-        Glyph::Colors => {
-            p.circle_stroke(pt(0.0, 0.0), 9.0 * u, st);
-            for (x, y) in [(-3.5, -3.0), (3.0, -3.5), (-2.0, 4.0)] {
-                p.circle_filled(pt(x, y), 2.2 * u, col);
-            }
-        }
-        Glyph::Status => {
-            p.rect_stroke(
-                egui::Rect::from_center_size(c, egui::vec2(20.0 * u, 8.0 * u)),
-                2.0,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            p.circle_filled(pt(-5.0, 0.0), 1.8 * u, col);
-            p.line_segment([pt(-1.0, 0.0), pt(6.0, 0.0)], st);
-        }
-        Glyph::Docker => {
-            for y in [-6.0, 0.0, 6.0] {
-                p.rect_stroke(
-                    egui::Rect::from_center_size(pt(0.0, y), egui::vec2(16.0 * u, 4.5 * u)),
-                    1.5,
-                    st,
-                    egui::StrokeKind::Inside,
-                );
-            }
-        }
-        Glyph::Full => {
-            // Four corner brackets: the drawing alone.
-            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = pt(sx * 8.0, sy * 8.0);
-                p.line_segment([corner, pt(sx * 8.0, sy * 3.0)], st);
-                p.line_segment([corner, pt(sx * 3.0, sy * 8.0)], st);
-            }
-        }
-    }
-}
-
-/// A square icon button; true when tapped.
-fn icon_button(ui: &mut egui::Ui, g: Glyph, on: bool, tip: String) -> bool {
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
-    let p = ui.painter();
-    if on {
-        p.rect_filled(r, 6.0, crate::theme::Tokens::tool_active());
-    } else if resp.hovered() {
-        p.rect_filled(r, 6.0, crate::theme::Tokens::tool_hover());
-    }
-    paint_glyph(p, r.shrink(8.0), g, crate::theme::Tokens::icon());
-    resp.on_hover_text(tip).clicked()
-}
-
 /// The edge handle and, unfolded, its strip of buttons.
 pub fn on_drawing(app: &mut App, ui: &mut egui::Ui, canvas: egui::Rect) {
-    // The selection handles grow for a finger (`App::handle_size`).
-    app.touch_ui = crate::touch_modifiers::offered(ui.ctx());
-    if !app.touch_ui || canvas.height() < 120.0 {
+    if !crate::touch_modifiers::offered(ui.ctx()) || canvas.height() < 120.0 {
         return;
     }
     let ctx = ui.ctx().clone();
+    let side = egui::vec2(44.0, 44.0);
     let at = egui::pos2(
         canvas.right() - 26.0,
         canvas.top() + 8.0 + app.touch_panels.y.clamp(0.0, 1.0) * (canvas.height() - 16.0),
     );
-    let hidden = all_hidden(app);
+    let hidden = app.touch_panels.full;
     egui::Area::new(egui::Id::new("touch_panels_on_drawing"))
         .order(egui::Order::Middle)
         .pivot(egui::Align2::RIGHT_TOP)
@@ -272,30 +179,44 @@ pub fn on_drawing(app: &mut App, ui: &mut egui::Ui, canvas: egui::Rect) {
                         if !app.touch_panels.open {
                             return;
                         }
-                        for (bar, _, tip) in BARS {
+                        for (bar, label, tip) in BARS {
                             let on = bar.visible(app);
-                            if bar == Bar::Palette {
-                                // Colours open as a card over the drawing.
-                                let open = app.touch_paint_open;
-                                if icon_button(ui, Glyph::Colors, open, tr(tip)) {
-                                    app.touch_paint_open = !open;
-                                    bar.set_visible(app, false);
-                                    app.touch_panels.stash = None;
-                                }
-                                continue;
-                            }
-                            if icon_button(ui, glyph_of(bar), on, tr(tip)) {
+                            let b = egui::Button::new(tr(label)).min_size(side).selected(on);
+                            if ui.add(b).on_hover_text(tr(tip)).clicked() {
+                                // In Full the drawing stays full screen.
                                 bar.set_visible(app, !on);
-                                // One panel by hand ends what "Full" kept.
-                                app.touch_panels.stash = None;
                             }
                         }
                         let on = app.show_dockers;
-                        if icon_button(ui, Glyph::Docker, on, tr("touch_panels.docker_tip")) {
+                        let b = egui::Button::new(tr("touch_panels.docker"))
+                            .min_size(side)
+                            .selected(on);
+                        if ui
+                            .add(b)
+                            .on_hover_text(tr("touch_panels.docker_tip"))
+                            .clicked()
+                        {
                             app.show_dockers = !on;
-                            app.touch_panels.stash = None;
                         }
-                        if icon_button(ui, Glyph::Full, hidden, tr("touch_panels.full_tip")) {
+                        let on = app.settings.touch_keys;
+                        let b = egui::Button::new(tr("touch_panels.keys"))
+                            .min_size(egui::vec2(44.0, 44.0))
+                            .selected(on);
+                        if ui
+                            .add(b)
+                            .on_hover_text(tr("touch_panels.keys_tip"))
+                            .clicked()
+                        {
+                            app.settings.touch_keys = !on;
+                        }
+                        let b = egui::Button::new(tr("touch_panels.full"))
+                            .min_size(side)
+                            .selected(hidden);
+                        if ui
+                            .add(b)
+                            .on_hover_text(tr("touch_panels.full_tip"))
+                            .clicked()
+                        {
                             toggle_full(app);
                         }
                     });
@@ -327,6 +248,27 @@ mod tests {
         assert!(app.show_dockers);
         assert!(!app.show_status_bar && !app.show_rulers);
         assert!(app.touch_panels.stash.is_none());
+        assert!(!app.touch_panels.full);
+    }
+
+    /// A panel called back in Full leaves the menu bar, the tabs and the
+    /// scrollbars away; Full again puts everything back.
+    #[test]
+    fn a_panel_called_back_in_full_keeps_the_screen_full() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.show_toolbox = true;
+        app.show_property_bar = true;
+        toggle_full(&mut app);
+        assert!(app.touch_panels.full);
+        assert_eq!(immersive(&app), app.has_document());
+        Bar::Toolbox.set_visible(&mut app, true);
+        assert!(Bar::Toolbox.visible(&app));
+        assert!(app.touch_panels.full, "the toolbox does not end Full");
+        assert_eq!(immersive(&app), app.has_document());
+        toggle_full(&mut app);
+        assert!(!app.touch_panels.full && !immersive(&app));
+        assert!(app.show_toolbox && app.show_property_bar);
     }
 
     /// With everything hidden by hand, "Full" shows the working panels.

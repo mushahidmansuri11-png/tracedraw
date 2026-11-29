@@ -14,7 +14,7 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 /// Height of the bottom row and width of the vertical scrollbar.
 pub const BAR: f32 = 17.0;
 /// One click on a scroll arrow moves the view this many pixels.
-const LINE: f32 = 40.0;
+pub(crate) const LINE: f32 = 40.0;
 
 /// Draw the scrollbars, the navigator row and the corner button around
 /// `canvas` inside `full`.
@@ -217,7 +217,7 @@ fn vertical(app: &mut App, ui: &mut Ui, bar: Rect, canvas: Rect) {
 }
 
 #[derive(Clone, Copy)]
-enum Dir {
+pub(crate) enum Dir {
     Left,
     Right,
     Up,
@@ -225,7 +225,7 @@ enum Dir {
 }
 
 /// A scroll arrow; repeats while held (after a short delay).
-fn arrow_button(ui: &mut Ui, r: Rect, id: &str, dir: Dir) -> bool {
+pub(crate) fn arrow_button(ui: &mut Ui, r: Rect, id: &str, dir: Dir) -> bool {
     let key = match dir {
         Dir::Left => "view.scroll_left",
         Dir::Right => "view.scroll_right",
@@ -340,14 +340,22 @@ pub fn page_navigator(app: &mut App, ui: &mut Ui) {
         if nav_button(ui, Glyph::Previous, &tr("status.previous_page")) && idx > 0 {
             app.goto_page(idx - 1);
         }
-        ui.label(
-            egui::RichText::new(trf(
-                "status.page_n_of_m",
-                &[("n", &(idx + 1).to_string()), ("m", &n.to_string())],
-            ))
-            .size(11.0)
-            .color(Tokens::text_dim()),
+        let counter = ui.add(
+            egui::Label::new(
+                egui::RichText::new(trf(
+                    "status.page_n_of_m",
+                    &[("n", &(idx + 1).to_string()), ("m", &n.to_string())],
+                ))
+                .size(11.0)
+                .color(Tokens::text_dim()),
+            )
+            .sense(Sense::click()),
         );
+        // A double click on "1 of N" opens Go to Page, when there is
+        // another page to go to (#3780).
+        if counter.double_clicked() && n > 1 {
+            app.dialog = crate::ui::dialogs::Dialog::GoToPage { page: idx + 1 };
+        }
         if nav_button(ui, Glyph::Next, &tr("status.next_page")) {
             app.goto_page(idx + 1);
         }
@@ -504,6 +512,10 @@ fn nav_button(ui: &mut Ui, g: Glyph, tip: &str) -> bool {
     resp.rich_tip(tip).clicked()
 }
 
+/// The longer side of the page miniature in a page tab's tip, points
+/// (#2932).
+const TAB_THUMB: f32 = 140.0;
+
 /// One tab per page, slanted at the sides; the current page's tab is white.
 /// The tabs that fit are shown from `App::page_tabs_first`: they slide so
 /// the current page's tab shows whenever the page changes, and the mouse
@@ -566,49 +578,130 @@ fn page_tabs(app: &mut App, ui: &mut Ui, area: Rect) {
         }
     }
     app.page_tabs_first = first;
-    let mut x = area.min.x + 4.0;
+    // A tab being dragged along the row (#2064): the page it came from
+    // and where the pointer took hold of it. While it is held the other
+    // tabs slide aside to show where it will land, and it follows the
+    // pointer (#2712).
+    let drag_key = egui::Id::new("page_tab_drag");
+    let (pointer_x, released, down) = ui.input(|inp| {
+        (
+            inp.pointer.latest_pos().map(|p| p.x),
+            inp.pointer.any_released(),
+            inp.pointer.any_down(),
+        )
+    });
+    let mut held = ui
+        .ctx()
+        .data(|d| d.get_temp::<(usize, f32)>(drag_key))
+        .filter(|(from, _)| *from < n && *from >= first);
+    if held.is_some() && !down && !released {
+        // A drag that ended without its tab seeing it (the tab went).
+        ui.ctx()
+            .data_mut(|d| d.remove_temp::<(usize, f32)>(drag_key));
+        held = None;
+    }
+    let start_x = area.min.x + 4.0;
+    let held_to = held.zip(pointer_x).map(|((from, grab), px)| {
+        let others: Vec<f32> = (first..n)
+            .filter(|j| *j != from)
+            .map(|j| width(ui, &names[j]) - SLANT)
+            .collect();
+        let held_w = width(ui, &names[from]) - SLANT;
+        // The dragged tab's middle decides, not the pointer's spot on it.
+        let mid = px - grab + held_w / 2.0;
+        (from, first + tab_drop_slot(&others, start_x, mid))
+    });
+    let order = match held_to {
+        Some((from, to)) => tab_order(n, from, to),
+        None => (0..n).collect(),
+    };
+    let mut floating: Option<(usize, Rect)> = None;
+    let mut x = start_x;
     let mut pending_move: Option<(tracedraw_core::PageId, usize)> = None;
     let mut clicked = None;
     let mut double = None;
-    for (i, name) in names.iter().enumerate().skip(first) {
+    for &i in order.iter().skip(first) {
+        let name = &names[i];
         let galley = ui
             .painter()
             .layout_no_wrap(name.clone(), font.clone(), Tokens::text());
         let w = galley.size().x + 24.0;
-        let r = Rect::from_min_max(Pos2::new(x, area.min.y), Pos2::new(x + w, area.max.y - 1.0));
-        if r.min.x > area.max.x {
-            break;
+        let slot = Rect::from_min_max(Pos2::new(x, area.min.y), Pos2::new(x + w, area.max.y - 1.0));
+        if slot.min.x > area.max.x && held_to.is_none_or(|(from, _)| from != i) {
+            continue;
         }
-        let resp = ui
-            .interact(r, egui::Id::new(("page_tab", i)), Sense::click_and_drag())
-            .rich_tip(format!("{name}\n{}", tr("view.page_tab_desc")));
-        // A tab dragged along the row and let go over another moves its
-        // page there (#2064).
+        let held_here = held.filter(|(from, _)| *from == i);
+        // The dragged tab is drawn where the pointer holds it; its slot
+        // shows where it will go.
+        let r = match (held_here, pointer_x) {
+            (Some((_, grab)), Some(px)) => {
+                let left = (px - grab).clamp(area.min.x, (area.max.x - w).max(area.min.x));
+                Rect::from_min_max(
+                    Pos2::new(left, area.min.y),
+                    Pos2::new(left + w, area.max.y - 1.0),
+                )
+            }
+            _ => slot,
+        };
+        // The tip shows the page's miniature above its name, so the page
+        // is found without going to it (#2932).
+        let page_id = app.doc().pages.get(i).map(|p| (p.id, p.size));
+        let revision = app.engine.revision();
+        let resp = crate::ui::tips::rich_tip_with_picture(
+            ui.interact(r, egui::Id::new(("page_tab", i)), Sense::click_and_drag()),
+            format!("{name}\n{}", tr("view.page_tab_desc")),
+            |ui| {
+                if let Some((id, size)) = page_id {
+                    let thumb = crate::ui::preview::page_thumb(
+                        ui,
+                        app.doc(),
+                        revision,
+                        id,
+                        TAB_THUMB,
+                    );
+                    let aspect = (size.width / size.height.max(1e-6)) as f32;
+                    let box_size = if aspect >= 1.0 {
+                        Vec2::new(TAB_THUMB, TAB_THUMB / aspect.min(8.0))
+                    } else {
+                        Vec2::new(TAB_THUMB * aspect.max(0.125), TAB_THUMB)
+                    };
+                    let (rect, _) = ui.allocate_exact_size(box_size, Sense::hover());
+                    crate::ui::preview::paint_page_thumb(ui, rect, thumb, size);
+                    ui.add_space(4.0);
+                }
+            },
+        );
+        // A tab dragged along the row and let go moves its page to the
+        // place the other tabs made for it (#2064, #2712).
         if resp.drag_started() {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::new("page_tab_drag"), i));
+            let grab = pointer_x.map_or(w / 2.0, |px| px - r.min.x);
+            ui.ctx().data_mut(|d| d.insert_temp(drag_key, (i, grab)));
         }
         if resp.drag_stopped() {
-            let from = ui
-                .ctx()
-                .data_mut(|d| d.remove_temp::<usize>(egui::Id::new("page_tab_drag")));
-            let at = ui.ctx().input(|inp| inp.pointer.latest_pos());
-            if let (Some(from), Some(at)) = (from, at) {
-                if let Some(to) = app
-                    .page_tab_rects
-                    .iter()
-                    .chain(std::iter::once(&(i, r)))
-                    .find(|(_, tr)| tr.contains(at))
-                    .map(|(j, _)| *j)
-                    .or_else(|| (at.x > area.max.x - 8.0).then_some(n - 1))
-                {
-                    if to != from {
-                        if let Some(id) = app.doc().pages.get(from).map(|p| p.id) {
-                            pending_move = Some((id, to));
-                        }
+            ui.ctx()
+                .data_mut(|d| d.remove_temp::<(usize, f32)>(drag_key));
+            if let Some((from, to)) = held_to.filter(|(from, _)| *from == i) {
+                if to != from {
+                    if let Some(id) = app.doc().pages.get(from).map(|p| p.id) {
+                        pending_move = Some((id, to));
                     }
                 }
             }
+        }
+        if held_here.is_some() {
+            // An empty slot where the tab will land; the tab itself is
+            // drawn last, over its neighbours.
+            let p = ui.painter();
+            p.rect_stroke(
+                slot.shrink2(Vec2::new(SLANT, 2.0)),
+                2.0,
+                Stroke::new(1.0, Tokens::text_dim()),
+                egui::StrokeKind::Inside,
+            );
+            app.page_tab_rects.push((i, slot.intersect(area)));
+            floating = Some((i, r));
+            x += w - SLANT;
+            continue;
         }
         // A selection moved onto the tab goes to its page (#1346).
         app.page_tab_rects.push((i, r.intersect(area)));
@@ -659,11 +752,51 @@ fn page_tabs(app: &mut App, ui: &mut Ui, area: Rect) {
             app.goto_page(i);
         }
         let mut action = None;
-        resp.context_menu(|ui| action = page_tab_menu(app, ui));
+        crate::ui::context_menus::filter_popup(
+            egui::Popup::context_menu(&resp),
+            &app.settings.context_menus,
+            "page_tabs",
+        )
+        .show(|ui| {
+            let _scope =
+                crate::ui::context_menus::Scope::new(&app.settings.context_menus, "page_tabs");
+            action = page_tab_menu(app, ui);
+        });
         if let Some(a) = action {
             apply_page_tab_action(app, a);
         }
         x += w - slant;
+    }
+    if let Some((i, r)) = floating {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(names[i].clone(), font.clone(), Tokens::text());
+        let shape = vec![
+            Pos2::new(r.min.x, r.min.y),
+            Pos2::new(r.max.x, r.min.y),
+            Pos2::new(r.max.x - SLANT, r.max.y),
+            Pos2::new(r.min.x + SLANT, r.max.y),
+        ];
+        let p = ui.painter();
+        let fill = if i == current {
+            crate::theme::Tokens::tab_active()
+        } else {
+            Tokens::tool_hover()
+        };
+        p.add(egui::epaint::PathShape::convex_polygon(
+            shape.clone(),
+            fill,
+            Stroke::new(1.0, Tokens::text_dim()),
+        ));
+        p.galley(
+            Pos2::new(
+                r.center().x - galley.size().x / 2.0,
+                r.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            Tokens::text(),
+        );
+        ui.ctx().request_repaint();
     }
     // A moved selection resting on another page's tab goes there.
     let (time, ctrl) = ui.input(|i| (i.time, i.modifiers.command || i.modifiers.ctrl));
@@ -691,6 +824,30 @@ fn page_tabs(app: &mut App, ui: &mut Ui, area: Rect) {
     }
 }
 
+/// Where a dragged page tab lands among the other tabs (#2712): the
+/// number of `others` (their widths along the row, from `start`) whose
+/// middle lies left of `mid`, the dragged tab's middle.
+pub(crate) fn tab_drop_slot(others: &[f32], start: f32, mid: f32) -> usize {
+    let mut x = start;
+    for (k, w) in others.iter().enumerate() {
+        if mid < x + w / 2.0 {
+            return k;
+        }
+        x += w;
+    }
+    others.len()
+}
+
+/// The order the `n` page tabs are drawn in while tab `from` is dragged
+/// to place `to`: the others keep their order and make room for it.
+pub(crate) fn tab_order(n: usize, from: usize, to: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).filter(|j| *j != from).collect();
+    if from < n {
+        order.insert(to.min(order.len()), from);
+    }
+    order
+}
+
 /// What the page tab menu asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PageTabAction {
@@ -698,6 +855,7 @@ pub(crate) enum PageTabAction {
     InsertAfter,
     InsertBefore,
     Duplicate,
+    DuplicateToNewDocument,
     Delete,
     SwitchOrientation,
 }
@@ -706,11 +864,15 @@ pub(crate) enum PageTabAction {
 /// row has a picture and the menu has no separators; the page size and
 /// background stay in the Layout menu. An ellipsis marks the rows that
 /// open a dialog.
-pub(crate) const PAGE_TAB_MENU: [(&str, PageTabAction); 6] = [
+pub(crate) const PAGE_TAB_MENU: [(&str, PageTabAction); 7] = [
     ("menu.layout.rename_page", PageTabAction::Rename),
     ("page_tab.insert_after", PageTabAction::InsertAfter),
     ("page_tab.insert_before", PageTabAction::InsertBefore),
     ("menu.layout.duplicate_page", PageTabAction::Duplicate),
+    (
+        "page_tab.duplicate_to_new_document",
+        PageTabAction::DuplicateToNewDocument,
+    ),
     ("page_tab.delete", PageTabAction::Delete),
     (
         "menu.layout.switch_orientation",
@@ -721,7 +883,18 @@ pub(crate) const PAGE_TAB_MENU: [(&str, PageTabAction); 6] = [
 /// The menu of a page tab, for the current page.
 pub(crate) fn page_tab_menu(app: &App, ui: &mut Ui) -> Option<PageTabAction> {
     let mut out = None;
-    for (key, action) in PAGE_TAB_MENU {
+    let keys = PAGE_TAB_MENU.map(|(key, _)| key);
+    for key in crate::ui::context_menu_filter::ordered_keys(&keys)
+        .iter()
+        .copied()
+    {
+        let Some((_, action)) = PAGE_TAB_MENU
+            .iter()
+            .copied()
+            .find(|(candidate, _)| *candidate == key)
+        else {
+            continue;
+        };
         let enabled = action != PageTabAction::Delete || app.doc().pages.len() > 1;
         // A clicked row closes the menu itself.
         if crate::ui::menus::item(ui, key, "", enabled) {
@@ -734,7 +907,6 @@ pub(crate) fn page_tab_menu(app: &App, ui: &mut Ui) -> Option<PageTabAction> {
 /// Carry out a page tab menu command on the current page.
 pub(crate) fn apply_page_tab_action(app: &mut App, action: PageTabAction) {
     use crate::ui::dialogs::Dialog;
-    use tracedraw_core::Command;
     match action {
         PageTabAction::Rename => {
             let name = app
@@ -747,6 +919,7 @@ pub(crate) fn apply_page_tab_action(app: &mut App, action: PageTabAction) {
         PageTabAction::InsertBefore => app.insert_page(false),
         PageTabAction::InsertAfter => app.insert_page(true),
         PageTabAction::Duplicate => app.dialog = Dialog::duplicate_page(),
+        PageTabAction::DuplicateToNewDocument => app.duplicate_page_to_new_document(),
         PageTabAction::Delete => {
             if app.doc().pages.len() > 1 {
                 app.delete_page();
@@ -755,10 +928,8 @@ pub(crate) fn apply_page_tab_action(app: &mut App, action: PageTabAction) {
         PageTabAction::SwitchOrientation => {
             let s = app.page_size();
             let page = app.page;
-            app.run(Command::ResizePage {
-                page,
-                size: tracedraw_core::geometry::Size::new(s.height, s.width),
-            });
+            let size = tracedraw_core::geometry::Size::new(s.height, s.width);
+            app.resize_pages_about_centre(&[page], size, "Switch Page Orientation");
             app.fit_pending = true;
         }
     }
@@ -767,6 +938,94 @@ pub(crate) fn apply_page_tab_action(app: &mut App, action: PageTabAction) {
 #[cfg(test)]
 mod tests {
     use crate::app::App;
+
+    #[test]
+    fn a_dragged_page_tab_lands_by_its_middle() {
+        use super::{tab_drop_slot, tab_order};
+        // Three other tabs 50 wide from x = 0.
+        let others = [50.0, 50.0, 50.0];
+        assert_eq!(tab_drop_slot(&others, 0.0, 10.0), 0);
+        assert_eq!(tab_drop_slot(&others, 0.0, 30.0), 1);
+        assert_eq!(tab_drop_slot(&others, 0.0, 120.0), 2);
+        assert_eq!(tab_drop_slot(&others, 0.0, 500.0), 3);
+        // The others keep their order and make room.
+        assert_eq!(tab_order(4, 1, 0), [1, 0, 2, 3]);
+        assert_eq!(tab_order(4, 0, 3), [1, 2, 3, 0]);
+        assert_eq!(tab_order(4, 2, 2), [0, 1, 2, 3]);
+        assert_eq!(tab_order(3, 0, 9), [1, 2, 0]);
+    }
+
+    /// #2712: while "Page 2" is dragged before "Page 1" the tabs swap
+    /// places on the row before the button is let go, and letting go
+    /// moves the page there.
+    #[test]
+    fn page_tabs_slide_aside_while_one_is_dragged() {
+        use egui::{Event, PointerButton, Pos2};
+        crate::i18n::set_language("en");
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.add_page();
+        let frame = |app: &mut App, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+            out.textures_delta.clear();
+        };
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        let rect = |app: &App, i: usize| {
+            app.page_tab_rects
+                .iter()
+                .find(|(j, _)| *j == i)
+                .map(|(_, r)| *r)
+                .expect("tab shown")
+        };
+        let first = app.doc().pages[0].id;
+        let second = app.doc().pages[1].id;
+        let (r0, r1) = (rect(&app, 0), rect(&app, 1));
+        assert!(r0.min.x < r1.min.x);
+        let grab = r1.center();
+        frame(&mut app, vec![Event::PointerMoved(grab)]);
+        frame(&mut app, vec![button(grab, true)]);
+        // Along the row, in steps, to the left of the first tab.
+        let to = Pos2::new(r0.min.x + 2.0, grab.y);
+        for k in 1..=6 {
+            let t = k as f32 / 6.0;
+            let p = Pos2::new(grab.x + (to.x - grab.x) * t, grab.y);
+            frame(&mut app, vec![Event::PointerMoved(p)]);
+        }
+        frame(&mut app, Vec::new());
+        // Still held: the page has not moved, but the first page's tab
+        // made room on the left for the dragged one.
+        assert_eq!(
+            app.doc().pages[0].id,
+            first,
+            "nothing moves before the drop"
+        );
+        assert!(
+            rect(&app, 0).min.x > rect(&app, 1).min.x,
+            "the other tab slid aside: {:?} {:?}",
+            rect(&app, 0),
+            rect(&app, 1)
+        );
+        frame(&mut app, vec![button(to, false)]);
+        frame(&mut app, Vec::new());
+        assert_eq!(app.doc().pages[0].id, second, "dropped first");
+        assert_eq!(app.doc().pages[1].id, first);
+    }
 
     /// Live test of 0.41: the Navigator has a key, N in the shortcut
     /// table under View > Navigator (free there, see
@@ -831,6 +1090,16 @@ mod tests {
         frame(&mut app, vec![key(Key::N, true, Modifiers::SHIFT)]);
         assert!(!app.navigator_open);
         frame(&mut app, vec![key(Key::N, false, Modifiers::SHIFT)]);
+        // Held with the pointer over the drawing: it comes up at the
+        // pointer, not in the corner (#3086).
+        let at = egui::pos2(500.0, 380.0);
+        frame(&mut app, vec![Event::PointerMoved(at)]);
+        frame(&mut app, vec![key(Key::N, true, Modifiers::NONE)]);
+        frame(&mut app, Vec::new());
+        let r = popup(&ctx).expect("the Navigator");
+        assert!(r.contains(at), "{r:?} round {at:?}");
+        frame(&mut app, vec![key(Key::N, false, Modifiers::NONE)]);
+        assert!(!app.navigator_open);
         // The menu row: open until Esc.
         assert!(crate::ui::menus::run_command(
             &mut app,
@@ -1043,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn the_page_tab_menu_has_six_rows_in_order_each_with_a_picture() {
+    fn the_page_tab_menu_has_seven_rows_in_order_each_with_a_picture() {
         use super::PageTabAction as A;
         use crate::i18n::tr;
         let mut app = App::headless();
@@ -1057,6 +1326,7 @@ mod tests {
                 "page_tab.insert_after",
                 "page_tab.insert_before",
                 "menu.layout.duplicate_page",
+                "page_tab.duplicate_to_new_document",
                 "page_tab.delete",
                 "menu.layout.switch_orientation",
             ]
@@ -1069,6 +1339,7 @@ mod tests {
                 A::InsertAfter,
                 A::InsertBefore,
                 A::Duplicate,
+                A::DuplicateToNewDocument,
                 A::Delete,
                 A::SwitchOrientation
             ]
@@ -1106,13 +1377,13 @@ mod tests {
         // With one page, Delete is greyed and cannot be hit.
         let one = App::headless();
         let keys: Vec<String> = replayed_rows(&one).into_iter().map(|(k, _)| k).collect();
-        assert_eq!(keys.len(), 5);
+        assert_eq!(keys.len(), 6);
         assert!(!keys.iter().any(|k| k == "page_tab.delete"));
     }
 
     #[test]
     fn the_page_tab_menu_has_no_separators() {
-        // The menu is exactly as tall as six rows stacked.
+        // The menu is exactly as tall as seven rows stacked.
         let app = App::headless();
         let ctx = crate::theme::ui_context();
         let mut heights = [0.0f32; 3];
@@ -1132,10 +1403,10 @@ mod tests {
             });
         });
         let step = heights[1] - heights[0];
-        let six = heights[0] + 5.0 * step;
+        let seven = heights[0] + 6.0 * step;
         assert!(
-            (heights[2] - six).abs() < 0.5,
-            "menu {} vs six rows {six}",
+            (heights[2] - seven).abs() < 0.5,
+            "menu {} vs seven rows {seven}",
             heights[2]
         );
     }
@@ -1188,6 +1459,44 @@ mod tests {
         assert_eq!(count(&app, 1), 1);
     }
 
+    /// Duplicate Page to New Document (#2510): a new untitled drawing in
+    /// its own tab with a copy of the current page, its size, layers and
+    /// objects; the drawing it came from keeps its pages.
+    #[test]
+    fn duplicate_page_to_new_document_opens_a_copy_of_the_page() {
+        use super::{apply_page_tab_action, PageTabAction};
+        let mut app = App::headless();
+        app.insert_page(true);
+        let second = app.page;
+        app.run(tracedraw_core::Command::ResizePage {
+            page: second,
+            size: tracedraw_core::geometry::Size::new(100.0, 50.0),
+        });
+        app.new_shape(tracedraw_core::ShapeKind::Rect {
+            rect: tracedraw_core::Rect::new(0.0, 0.0, 10.0, 10.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("shape");
+        let tabs = app.docs.len();
+        let layers = app.doc().page(second).map(|p| p.layers.len()).ok();
+        apply_page_tab_action(&mut app, PageTabAction::DuplicateToNewDocument);
+        assert_eq!(app.docs.len(), tabs + 1);
+        assert!(app.file.is_none());
+        assert_eq!(app.doc().pages.len(), 1);
+        let page = &app.doc().pages[0];
+        assert_eq!(app.page, page.id);
+        assert_eq!(Some(page.layers.len()), layers);
+        let shapes: usize = page.layers.iter().map(|l| l.shapes.len()).sum();
+        assert_eq!(shapes, 1);
+        let s = app.page_size();
+        assert!((s.width - 100.0).abs() < 1e-9 && (s.height - 50.0).abs() < 1e-9);
+        assert!(app.engine.undo_label().is_none());
+        // The first drawing keeps both pages.
+        app.switch_document(tabs - 1);
+        assert_eq!(app.doc().pages.len(), 2);
+    }
+
     #[test]
     fn layout_duplicate_page_opens_the_dialog() {
         use crate::ui::dialogs::Dialog;
@@ -1222,6 +1531,16 @@ mod tests {
         assert_eq!(ids.len(), 3);
         assert_eq!(ids[1], first);
         assert_eq!(ids[2], second);
+        // One undo step each: one Undo takes the page away, where it was
+        // a page added at the end and then moved, two steps.
+        let names: Vec<String> = app.doc().pages.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(app.engine.undo_label(), Some("Insert Page"));
+        app.undo();
+        let left: Vec<_> = app.doc().pages.iter().map(|p| p.id).collect();
+        assert_eq!(left, vec![first, second]);
+        app.redo();
+        let back: Vec<String> = app.doc().pages.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(back, names);
     }
 
     #[test]
@@ -1241,5 +1560,103 @@ mod tests {
             &app,
             right_mid + egui::vec2(40.0, 0.0)
         ));
+    }
+}
+
+#[cfg(test)]
+mod context_menu_settings_tests {
+    use super::*;
+
+    #[test]
+    fn reordered_page_tab_context_menu_click_uses_the_visible_row() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.settings.context_menus.set_order(
+            "page_tabs",
+            "",
+            &["menu.layout.switch_orientation", "menu.layout.rename_page"],
+        );
+        let frame = |events| {
+            crate::ui::menus::ROWS.with(|rows| rows.borrow_mut().clear());
+            let mut chosen = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _scope = crate::ui::context_menus::Scope::new(
+                        &app.settings.context_menus,
+                        "page_tabs",
+                    );
+                    chosen = page_tab_menu(&app, ui);
+                },
+            );
+            output.textures_delta.clear();
+            chosen
+        };
+        assert_eq!(frame(Vec::new()), None);
+        let rows = crate::ui::menus::ROWS.with(|rows| rows.borrow().clone());
+        let (key, rect) = rows.first().expect("first page action");
+        assert_eq!(key, "menu.layout.switch_orientation");
+        let pos = rect.center();
+        assert_eq!(
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }
+            ]),
+            None
+        );
+        assert_eq!(
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            Some(PageTabAction::SwitchOrientation)
+        );
+        assert_eq!(app.doc().pages.len(), 1);
+    }
+
+    #[test]
+    fn hidden_page_tab_rows_preserve_all_other_page_actions() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.add_page();
+        for key in ["menu.layout.rename_page", "page_tab.delete"] {
+            app.settings
+                .context_menus
+                .set_visible("page_tabs", key, false);
+        }
+        let draw = |scoped: bool| {
+            crate::ui::menus::ROWS.with(|rows| rows.borrow_mut().clear());
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _scope = scoped.then(|| {
+                    crate::ui::context_menus::Scope::new(&app.settings.context_menus, "page_tabs")
+                });
+                page_tab_menu(&app, ui);
+            });
+            out.textures_delta.clear();
+            crate::ui::menus::ROWS.with(|rows| rows.borrow().clone())
+        };
+        let hidden = draw(true);
+        for (key, _) in PAGE_TAB_MENU {
+            let visible = !["menu.layout.rename_page", "page_tab.delete"].contains(&key);
+            assert_eq!(
+                hidden.iter().any(|(drawn, _)| drawn == key),
+                visible,
+                "{key}"
+            );
+        }
+        let ordinary = draw(false);
+        for (key, _) in PAGE_TAB_MENU {
+            assert!(ordinary.iter().any(|(drawn, _)| drawn == key), "{key}");
+        }
     }
 }

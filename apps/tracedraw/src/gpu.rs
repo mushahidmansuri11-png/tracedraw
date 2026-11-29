@@ -210,6 +210,21 @@ pub fn blind() -> bool {
     BLIND.load(Ordering::SeqCst)
 }
 
+/// Whether an earlier start read the OpenGL renderer back drawn on this
+/// computer (`Settings::gl_drawn`): its frames are not checked again.
+pub fn gl_drawn_before() -> bool {
+    crate::settings::Settings::load().gl_drawn
+}
+
+/// The OpenGL renderer read back drawn: remembered for later starts.
+pub fn note_gl_drawn() {
+    let mut s = crate::settings::Settings::load();
+    if !s.gl_drawn {
+        s.gl_drawn = true;
+        s.save();
+    }
+}
+
 pub fn note_blind() {
     BLIND.store(true, Ordering::SeqCst);
 }
@@ -487,7 +502,11 @@ pub fn watch_start(
                         if let Some(d) = &decline {
                             d.store(true, Ordering::SeqCst);
                         }
+                        // The splash says another way is tried and stays
+                        // until the new start shows its own (#4321).
+                        crate::native_splash::set_status(crate::native_splash::Status::TryingAnother);
                         if spawn_with(n, &args) {
+                            std::thread::sleep(crate::native_splash::HAND_OVER);
                             std::process::exit(0);
                         }
                         log::error!("could not start TraceDraw again with {n:?}");
@@ -525,6 +544,9 @@ fn note_presented(mode: Mode) {
         return;
     }
     end_attempt();
+    // The splash drawn by the system goes: the window shows (#4321).
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::native_splash::close();
     let mut s = crate::settings::Settings::load();
     let remember = remembered(mode, Mode::first(&s));
     if s.working_renderer != remember {
@@ -567,6 +589,11 @@ pub fn note_renderer(cc: &eframe::CreationContext<'_>, mode: Mode) {
     crate::startup_log::quiet_panics(false);
     let what = match cc.wgpu_render_state.as_ref() {
         Some(rs) => {
+            // Shadows may be blurred on the card (Options > General), not
+            // on the software adapter, which is the CPU itself.
+            if mode == Mode::Hardware {
+                crate::gpu_fx::install(&rs.device, &rs.queue);
+            }
             let i = rs.adapter.get_info();
             format!("{} ({:?})", i.name, i.backend)
         }
@@ -588,11 +615,13 @@ pub fn note_renderer(cc: &eframe::CreationContext<'_>, mode: Mode) {
     let _ = IN_USE.set(what);
 }
 
-/// The graphics adapters of this computer by name, software ones last;
-/// looked for once.
-pub fn adapters() -> &'static [String] {
-    static LIST: OnceLock<Vec<String>> = OnceLock::new();
-    LIST.get_or_init(|| {
+/// The graphics adapters of this computer with their rank (`rank`),
+/// best first; looked for once (it takes a moment: Options asks for it,
+/// and the hardware acceleration hint looks on a thread of its own).
+static FOUND: OnceLock<Vec<(u8, String)>> = OnceLock::new();
+
+fn found() -> &'static [(u8, String)] {
+    FOUND.get_or_init(|| {
         if cfg!(test) {
             return Vec::new();
         }
@@ -609,14 +638,52 @@ pub fn adapters() -> &'static [String] {
             })
             .collect();
         list.sort();
+        list
+    })
+}
+
+/// The graphics adapters of this computer by name, software ones last;
+/// looked for once.
+pub fn adapters() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
         let mut names: Vec<String> = Vec::new();
-        for (_, n) in list {
-            if !names.contains(&n) {
-                names.push(n);
+        for (_, n) in found() {
+            if !names.contains(n) {
+                names.push(n.clone());
             }
         }
         names
     })
+}
+
+/// The best graphics card among `list` (rank and name, best first): a
+/// separate or built-in card, never a virtual or software adapter.
+pub fn best_card(list: &[(u8, String)]) -> Option<&str> {
+    list.iter()
+        .find(|(r, n)| *r <= 1 && !is_software_name(n))
+        .map(|(_, n)| n.as_str())
+}
+
+/// The graphics card this computer has, without waiting: the first call
+/// starts looking on a thread of its own, and until it is done (or when
+/// there is none) the answer is None.
+pub fn card_found() -> Option<&'static str> {
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    if let Some(list) = FOUND.get() {
+        return best_card(list);
+    }
+    if !cfg!(test) && !LOOKING.swap(true, Ordering::SeqCst) {
+        let started = std::thread::Builder::new()
+            .name("gpu-adapters".into())
+            .spawn(|| {
+                let _ = found();
+            });
+        if let Err(e) = started {
+            log::warn!("the graphics cards are not looked for: {e}");
+        }
+    }
+    None
 }
 
 /// The one graphics API the Android app draws its window with: OpenGL
@@ -883,18 +950,46 @@ fn args_with(next: Mode, args: &[String]) -> Vec<String> {
     rest
 }
 
+/// A start with another renderer asked for once this one has exited
+/// (Help > Benchmark, to measure with and without the graphics card).
+static RESTART_AFTER_EXIT: std::sync::Mutex<Option<Mode>> = std::sync::Mutex::new(None);
+
+/// Start again with `next` once the window has closed (`None`: not).
+pub fn restart_after_exit(next: Option<Mode>) {
+    match RESTART_AFTER_EXIT.lock() {
+        Ok(mut g) => *g = next,
+        Err(p) => *p.into_inner() = next,
+    }
+}
+
+/// The renderer to start again with, once; `None` when no start was
+/// asked for.
+pub fn take_restart_after_exit() -> Option<Mode> {
+    match RESTART_AFTER_EXIT.lock() {
+        Ok(mut g) => g.take(),
+        Err(p) => p.into_inner().take(),
+    }
+}
+
 /// Run TraceDraw again with `next`, the other arguments kept, until it
-/// ends; false when it did not start.
-pub fn restart_with(next: Mode, args: &[String]) -> bool {
+/// ends; false when it did not start. `retry`: the renderer of this start
+/// failed, and the new start's splash says another way is tried, this
+/// start's splash staying up until that one shows (#4321).
+pub fn restart_with(next: Mode, args: &[String], retry: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     hand_over();
     let args = crate::instance::with_files_opened_by_system(args);
-    std::process::Command::new(exe)
-        .args(args_with(next, &args))
-        .status()
-        .is_ok()
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args_with(next, &args));
+    if retry {
+        cmd.env(crate::native_splash::RETRY_ENV, "1");
+        crate::native_splash::hand_over();
+    } else {
+        cmd.env_remove(crate::native_splash::RETRY_ENV);
+    }
+    cmd.status().is_ok()
 }
 
 /// Start TraceDraw again with `next` without waiting for it; false when
@@ -906,6 +1001,7 @@ fn spawn_with(next: Mode, args: &[String]) -> bool {
     let args = crate::instance::with_files_opened_by_system(args);
     std::process::Command::new(exe)
         .args(args_with(next, &args))
+        .env(crate::native_splash::RETRY_ENV, "1")
         .spawn()
         .is_ok()
 }
@@ -925,6 +1021,27 @@ mod eframe_fixed_function_geometry;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hint_names_a_real_card_only() {
+        let list = |l: &[(u8, &str)]| -> Vec<(u8, String)> {
+            l.iter().map(|(r, n)| (*r, n.to_string())).collect()
+        };
+        let found = list(&[
+            (0, "NVIDIA GeForce RTX 3050"),
+            (1, "Intel(R) UHD Graphics"),
+            (4, "Microsoft Basic Render Driver"),
+        ]);
+        assert_eq!(best_card(&found), Some("NVIDIA GeForce RTX 3050"));
+        let built_in = list(&[(1, "Intel(R) UHD Graphics"), (4, "llvmpipe")]);
+        assert_eq!(best_card(&built_in), Some("Intel(R) UHD Graphics"));
+        // A virtual machine's adapter or a software one is no card.
+        let none = list(&[(2, "VMware SVGA 3D"), (4, "Microsoft Basic Render Driver")]);
+        assert_eq!(best_card(&none), None);
+        let named = list(&[(1, "llvmpipe (LLVM 15.0.7, 256 bits)")]);
+        assert_eq!(best_card(&named), None);
+        assert_eq!(card_found(), None);
+    }
 
     /// The Android window is drawn with one graphics API, OpenGL ES, and
     /// the Android entry asks for that one only.

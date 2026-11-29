@@ -4,6 +4,7 @@
 //! bitmap (`before_after.rs`) at the left and its settings at the right.
 //! OK converts every selected bitmap in one undo step.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::bitmap_modes::{
     black_and_white, build_palette, duotone, paletted, BwMethod, BwSettings, Dither,
@@ -114,10 +115,9 @@ pub fn bw_dialog(app: &mut App, ctx: &Context, s: &mut BwSettings, close: &mut b
             );
         });
         if super::dialogs::ok_cancel(ui, close) {
+            // Stored as 1-bit bitmaps, no longer RGB (#2922).
             let settings = *s;
-            app.apply_to_bitmaps("Black and White", move |img, dpi| {
-                black_and_white(img, &settings, dpi)
-            });
+            app.black_and_white_bitmaps(&settings);
         }
     });
 }
@@ -303,7 +303,7 @@ fn duotone_settings(ui: &mut Ui, app: &mut App, st: &mut DuotoneState) {
         before_after::rule(ui);
         ui.horizontal(|ui| {
             if ui
-                .button(tr("dialog.load"))
+                .ibutton("dialog.load")
                 .rich_tip(crate::ui::tips::pair(
                     "dialog.load",
                     "dialog.duotone_load_desc",
@@ -315,7 +315,7 @@ fn duotone_settings(ui: &mut Ui, app: &mut App, st: &mut DuotoneState) {
                     .pick_into("duotone_inks");
             }
             if ui
-                .button(tr("dialog.save"))
+                .ibutton("dialog.save")
                 .rich_tip(crate::ui::tips::pair(
                     "dialog.save",
                     "dialog.duotone_save_desc",
@@ -401,7 +401,7 @@ pub fn paletted_dialog(app: &mut App, ctx: &Context, s: &mut PalettedSettings, c
         });
         if super::dialogs::ok_cancel(ui, close) {
             let settings = s.clone();
-            app.apply_to_bitmaps("Paletted", move |img, _| paletted(img, &settings));
+            app.paletted_bitmaps(&settings);
         }
     });
 }
@@ -488,12 +488,180 @@ fn paletted_settings(ui: &mut Ui, s: &mut PalettedSettings, thumb: Option<&RgbaI
 /// The Remove Background dialog's state: the settings, whether a click
 /// on the preview picks a colour, and what a plain click picks: the
 /// colour of list entry `row`, or a new entry while `adding`.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BgRemoveState {
     pub settings: crate::bg_remove::BgSettings,
     pub picking: bool,
     pub adding: bool,
     pub row: usize,
+    /// The brush painting on the preview: Some(true) Restore,
+    /// Some(false) Erase, None for no brush (#1723, #1915).
+    pub brush: Option<bool>,
+    /// The brush's size, a percentage of the picture's larger side.
+    pub brush_size: f32,
+    /// The stroke being painted, until the pointer is let go.
+    pub stroke: Vec<[f32; 2]>,
+}
+
+impl Default for BgRemoveState {
+    fn default() -> Self {
+        BgRemoveState {
+            settings: Default::default(),
+            picking: false,
+            adding: false,
+            row: 0,
+            brush: None,
+            brush_size: 3.0,
+            stroke: Vec::new(),
+        }
+    }
+}
+
+/// The brush's radius as a fraction of the picture's larger side.
+fn bg_brush_radius(st: &BgRemoveState) -> f32 {
+    (st.brush_size / 100.0).clamp(0.001, 0.5)
+}
+
+/// The settings the preview shows: the dialog's, with the stroke being
+/// painted as their last stroke, so the result follows the brush at once
+/// (the stroke joins the dialog's settings when the pointer is let go).
+pub fn bg_preview_settings(st: &BgRemoveState) -> crate::bg_remove::BgSettings {
+    let mut settings = st.settings.clone();
+    if let (Some(restore), false) = (st.brush, st.stroke.is_empty()) {
+        settings.strokes.push(crate::bg_remove::BgStroke {
+            restore,
+            radius: bg_brush_radius(st),
+            points: st.stroke.clone(),
+        });
+    }
+    settings
+}
+
+/// The Erase brush's colour, and the Restore brush's.
+fn bg_brush_colour(restore: bool) -> Color32 {
+    if restore {
+        Color32::from_rgb(40, 180, 70)
+    } else {
+        Color32::from_rgb(220, 40, 40)
+    }
+}
+
+/// Paint with the brush on the preview: points under the held pointer
+/// join the stroke being painted, which becomes one of the settings'
+/// strokes when the pointer is let go. The result shows the stroke as it
+/// is painted (the dialog adds it to the settings it previews); the
+/// other panes show it as a tint, and a ring in the brush's colour shows
+/// its size under the pointer.
+fn bg_brush_paint(
+    ui: &Ui,
+    st: &mut BgRemoveState,
+    live: &before_after::Live,
+    result: Option<usize>,
+) {
+    let Some(restore) = st.brush else {
+        return;
+    };
+    let radius = bg_brush_radius(st);
+    let v = &live.view;
+    if let Some(at) = v.held {
+        let p = [at.x, at.y];
+        // A new point once the pointer moved a fifth of the radius.
+        let far = st.stroke.last().is_none_or(|q| {
+            let (dx, dy) = (p[0] - q[0], p[1] - q[1]);
+            (dx * dx + dy * dy).sqrt() > radius * 0.2
+        });
+        if far && p[0].is_finite() && p[1].is_finite() {
+            st.stroke.push(p);
+        }
+    }
+    let colour = bg_brush_colour(restore);
+    let tint = colour.gamma_multiply(0.45);
+    let painter = ui.painter();
+    let back = (4 - v.turns % 4) % 4;
+    let hover = ui.ctx().pointer_hover_pos();
+    for (pane, r) in v.image_rects.iter().enumerate() {
+        let side = r.width().max(r.height());
+        let rad = radius * side;
+        if Some(pane) != result {
+            let on_screen = |p: &[f32; 2]| {
+                let d = before_after::unturn(egui::vec2(p[0], p[1]), back);
+                r.min + d * r.size()
+            };
+            let pts: Vec<egui::Pos2> = st.stroke.iter().map(on_screen).collect();
+            let painter = painter.with_clip_rect(r.intersect(painter.clip_rect()));
+            // One path, so the tint is even where the stroke turns.
+            if let [only] = pts.as_slice() {
+                painter.circle_filled(*only, rad, tint);
+            } else if pts.len() > 1 {
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(rad * 2.0, tint)));
+            }
+        }
+        if let Some(h) = hover.filter(|h| r.expand(rad).contains(*h)) {
+            // The brush's ring: dark and light so it shows on any
+            // picture, then the brush's colour, and its centre.
+            painter.circle_stroke(h, rad + 1.5, egui::Stroke::new(1.0, Color32::BLACK));
+            painter.circle_stroke(h, rad - 1.5, egui::Stroke::new(1.0, Color32::WHITE));
+            painter.circle_stroke(h, rad, egui::Stroke::new(2.0, colour));
+            painter.circle_filled(h, 1.5, colour);
+        }
+    }
+    if hover.is_some_and(|h| v.image_rects.iter().any(|r| r.contains(h))) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    if v.let_go && !st.stroke.is_empty() {
+        st.settings.strokes.push(crate::bg_remove::BgStroke {
+            restore,
+            radius,
+            points: std::mem::take(&mut st.stroke),
+        });
+    }
+}
+
+/// The selected bitmap at its own size, decoded once per bitmap: what
+/// OK changes, so the preview can show its result (#3422 follow-up).
+fn bg_full_bitmap(app: &App, ctx: &Context) -> Option<std::sync::Arc<RgbaImage>> {
+    type Full = (u64, std::sync::Arc<RgbaImage>);
+    let (id, _, png) = crate::ui::bitmap_preview::selected_bitmap(app)?;
+    let key = settings_key(&(id, png.len(), png.as_ptr() as usize));
+    let cache = egui::Id::new("bg_remove_full_bitmap");
+    if let Some((k, img)) = ctx.data(|d| d.get_temp::<Full>(cache)) {
+        if k == key {
+            return Some(img);
+        }
+    }
+    let img = std::sync::Arc::new(crate::bitmap_fx::decode(&png)?);
+    ctx.data_mut(|d| d.insert_temp(cache, (key, img.clone())));
+    Some(img)
+}
+
+/// The preview's result for the copy `img` (at `scale` of the bitmap):
+/// the background is removed from the bitmap at its own size, as OK
+/// does, and the result is shrunk to the copy, so the preview shows what
+/// OK will make. Automatic finds the subject from the pixels it is given,
+/// and a copy finds a different one (#3422 follow-up). While a slider is
+/// dragged (the quick copy, at most `THUMB` across) the copy is worked on
+/// directly, so the preview keeps up; the exact result follows on
+/// release.
+pub fn bg_preview_result(
+    full: Option<&RgbaImage>,
+    img: &RgbaImage,
+    scale: f32,
+    settings: &crate::bg_remove::BgSettings,
+) -> RgbaImage {
+    use crate::bg_remove::{remove_background, shrink_result};
+    let quick = img.width().max(img.height()) <= crate::ui::bitmap_preview::THUMB;
+    match full {
+        Some(full)
+            if scale < 1.0
+                && !quick
+                && full.width() >= img.width()
+                && full.height() >= img.height() =>
+        {
+            let out = remove_background(full, settings, 1.0);
+            shrink_result(&out, img.width(), img.height())
+        }
+        _ => remove_background(img, settings, scale),
+    }
 }
 
 /// Open Remove Background with this session's last settings (the list
@@ -565,7 +733,8 @@ pub fn remove_background_dialog(
 ) {
     use crate::bg_remove::remove_background;
     before_after::window(ctx, tr("dialog.remove_background_title")).show(ctx, |ui| {
-        let settings = st.settings.clone();
+        let settings = bg_preview_settings(st);
+        let full = bg_full_bitmap(app, ctx);
         before_after::columns(ui, RIGHT_W, BOTTOM_H, |left, right| {
             let p = preview(
                 left,
@@ -573,11 +742,21 @@ pub fn remove_background_dialog(
                 "bg_remove_preview",
                 settings_key(&settings),
                 &mut st.picking,
-                |img, scale| remove_background(img, &settings, scale),
+                |img, scale| bg_preview_result(full.as_deref(), img, scale, &settings),
             );
+            // The brush paints while it is on (the panes then neither
+            // pan nor pick colours).
+            if !st.picking {
+                st.brush = None;
+                st.stroke.clear();
+            }
+            if let (Some(_), Some(p)) = (st.brush, &p) {
+                let view = before_after::state(ctx, egui::Id::new("bg_remove_preview")).view;
+                bg_brush_paint(left, st, p, before_after::result_pane(view));
+            }
             // A click on a picture takes the colour under it from the
             // picture as it was, so a removed pixel can be picked too.
-            if let (true, Some(p)) = (st.picking, &p) {
+            if let (true, None, Some(p)) = (st.picking, st.brush, &p) {
                 if let Some((x, y)) = p.picked {
                     let (w, h) = p.img.dimensions();
                     let (x, y) = (x.min(w.saturating_sub(1)), y.min(h.saturating_sub(1)));
@@ -592,7 +771,7 @@ pub fn remove_background_dialog(
             }
             // With the eyedropper on, a click on the drawing picks there
             // too (no seed point: it may be outside the bitmap).
-            let on = st.picking;
+            let on = st.picking && st.brush.is_none();
             if let Some(c) =
                 crate::ui::color_picker::pick_for(ctx, egui::Id::new("bg_remove_pick"), on)
             {
@@ -615,6 +794,8 @@ pub fn remove_background_dialog(
                 st.picking = false;
                 st.adding = false;
                 st.row = 0;
+                st.brush = None;
+                st.stroke.clear();
             }
         });
         if super::dialogs::ok_cancel(ui, close) {
@@ -625,6 +806,7 @@ pub fn remove_background_dialog(
             for p in &mut kept.colors {
                 p.seed = None;
             }
+            kept.strokes.clear();
             app.last_bg_remove = Some(kept);
             app.apply_to_bitmaps("Remove Background", move |img, _| {
                 remove_background(img, &settings, 1.0)
@@ -721,7 +903,7 @@ fn bg_color_list(ui: &mut Ui, st: &mut BgRemoveState) {
                     "dialog.bg_colors_auto",
                 )),
             };
-            let picking_here = st.picking && !st.adding && st.row == i;
+            let picking_here = st.picking && st.brush.is_none() && !st.adding && st.row == i;
             let pick = bg_icon_button(ui, picking_here, true, |p, r, c| {
                 crate::ui::icons::draw(p, r, crate::tools::Tool::ColorEyedropper, c)
             });
@@ -738,6 +920,7 @@ fn bg_color_list(ui: &mut Ui, st: &mut BgRemoveState) {
                 st.picking = !picking_here;
                 st.adding = false;
                 st.row = i;
+                st.brush = None;
             }
             if i == 0 {
                 if entry.color.is_none() {
@@ -802,7 +985,7 @@ fn bg_color_list(ui: &mut Ui, st: &mut BgRemoveState) {
         st.row = st.row.min(st.settings.colors.len() - 1);
         st.picking &= st.adding;
     }
-    let adding = st.picking && st.adding;
+    let adding = st.picking && st.brush.is_none() && st.adding;
     ui.horizontal(|ui| {
         let add = bg_icon_button(ui, adding, true, |p, r, c| {
             let r = r.shrink(3.0);
@@ -820,6 +1003,7 @@ fn bg_color_list(ui: &mut Ui, st: &mut BgRemoveState) {
         {
             st.picking = !adding;
             st.adding = !adding;
+            st.brush = None;
         }
         ui.label(tr("dialog.bg_add_color"));
     });
@@ -866,5 +1050,175 @@ fn bg_remove_settings(ui: &mut Ui, st: &mut BgRemoveState) {
                 "dialog.bg_clean_edges",
                 "dialog.bg_clean_edges_tip",
             ));
+        before_after::rule(ui);
+        bg_brushes(ui, st);
+        before_after::rule(ui);
+        bg_backdrop(ui, st);
+    }
+}
+
+/// The brushes: Erase and Restore (one on at a time; clicked again, off),
+/// the brush size and Clear strokes (#1723, #1915).
+fn bg_brushes(ui: &mut Ui, st: &mut BgRemoveState) {
+    ui.label(tr("dialog.bg_brushes"));
+    ui.horizontal(|ui| {
+        for (restore, key, mark) in [
+            (false, "dialog.bg_brush_erase", "bg_brush_erase"),
+            (true, "dialog.bg_brush_restore", "bg_brush_restore"),
+        ] {
+            let on = st.brush == Some(restore) && st.picking;
+            let b = bg_brush_button(ui, on, restore, &tr(key));
+            before_after::mark(ui, mark, b.rect);
+            if b.rich_tip(crate::ui::tips::pair(key, &format!("{key}_tip")))
+                .clicked()
+            {
+                if on {
+                    st.brush = None;
+                    st.picking = false;
+                } else {
+                    st.brush = Some(restore);
+                    st.picking = true;
+                    st.adding = false;
+                }
+                st.stroke.clear();
+            }
+        }
+    });
+    panel_slider(
+        ui,
+        "bg_brush_size",
+        "dialog.bg_brush_size",
+        crate::ui::Slider::new(&mut st.brush_size, 0.5..=25.0).suffix(" %"),
+    );
+    let any = !st.settings.strokes.is_empty();
+    let clear = ui.add_enabled(any, crate::ui::btn_icons::Ib::new("dialog.bg_brush_clear"));
+    before_after::mark(ui, "bg_brush_clear", clear.rect);
+    if clear
+        .rich_tip(crate::ui::tips::pair(
+            "dialog.bg_brush_clear",
+            "dialog.bg_brush_clear_tip",
+        ))
+        .clicked()
+    {
+        st.settings.strokes.clear();
+    }
+}
+
+/// A brush's button: its round tip in the brush's colour with a minus
+/// (Erase) or a plus (Restore), and its name; framed and pressed in
+/// while the brush is on.
+fn bg_brush_button(ui: &mut Ui, on: bool, restore: bool, label: &str) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color());
+    let size = egui::vec2(galley.size().x + 36.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    crate::ui::propbar::frame(ui, rect, resp.hovered(), on);
+    if !on && !resp.hovered() {
+        // A button at rest still reads as one.
+        ui.painter().rect_stroke(
+            rect,
+            3.0,
+            egui::Stroke::new(1.0, crate::theme::Tokens::border()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let p = ui.painter();
+    let c = egui::pos2(rect.left() + 14.0, rect.center().y);
+    p.circle_filled(c, 7.0, bg_brush_colour(restore));
+    let sign = egui::Stroke::new(2.0, Color32::WHITE);
+    p.line_segment([c - egui::vec2(4.0, 0.0), c + egui::vec2(4.0, 0.0)], sign);
+    if restore {
+        p.line_segment([c - egui::vec2(0.0, 4.0), c + egui::vec2(0.0, 4.0)], sign);
+    }
+    p.galley(
+        egui::pos2(rect.left() + 27.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        ui.visuals().text_color(),
+    );
+    resp
+}
+
+/// Fill background: off leaves it transparent; on, a colour at the top
+/// and one at the bottom (the same colour twice is a plain fill) (#1915).
+fn bg_backdrop(ui: &mut Ui, st: &mut BgRemoveState) {
+    use crate::bg_remove::BgBackdrop;
+    let mut on = st.settings.backdrop.is_some();
+    let r = ui
+        .checkbox(&mut on, tr("dialog.bg_backdrop"))
+        .rich_tip(crate::ui::tips::pair(
+            "dialog.bg_backdrop",
+            "dialog.bg_backdrop_tip",
+        ));
+    before_after::mark(ui, "bg_backdrop", r.rect);
+    if r.changed() {
+        st.settings.backdrop = on.then_some(BgBackdrop::WHITE);
+    }
+    if let Some(b) = &mut st.settings.backdrop {
+        ui.horizontal(|ui| {
+            ui.label(tr("dialog.bg_backdrop_top"));
+            ui.color_edit_button_srgb(&mut b.top)
+                .rich_tip(crate::ui::tips::keyed("dialog.bg_backdrop_top"));
+            ui.label(tr("dialog.bg_backdrop_bottom"));
+            ui.color_edit_button_srgb(&mut b.bottom)
+                .rich_tip(crate::ui::tips::keyed("dialog.bg_backdrop_bottom"));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bg_remove::{remove_background, shrink_result, BgSettings};
+    use image::Rgba;
+
+    /// A person-like shape (light skin and a blue shirt touching the
+    /// bottom) on grass and blurred greenery, 600 x 400.
+    fn photo() -> RgbaImage {
+        RgbaImage::from_fn(600, 400, |x, y| {
+            let n = ((x.wrapping_mul(7919) ^ y.wrapping_mul(104_729)) % 23) as u8;
+            let (dx, dy) = (x as f32 - 300.0, y as f32 - 170.0);
+            if dx * dx + dy * dy < 70.0 * 70.0 {
+                Rgba([235 - n, 190 - n, 160, 255])
+            } else if (200..400).contains(&x) && y > 230 {
+                Rgba([70, 100 + n, 170, 255])
+            } else if y > 300 {
+                Rgba([60 + n * 2, 150 + n * 3, 40, 255])
+            } else {
+                Rgba([40 + n, 90 + n * 2, 30 + n, 255])
+            }
+        })
+    }
+
+    /// The preview of a copy is OK's result on the bitmap at its own
+    /// size, shrunk to the copy: Automatic finds the subject on the
+    /// pixels it is given, so working on the copy could show another
+    /// result (#3422 follow-up). The quick copy of a slider drag is
+    /// worked on directly.
+    #[test]
+    fn the_remove_background_preview_shows_what_ok_makes() {
+        let full = photo();
+        let s = BgSettings::default();
+        let ok = remove_background(&full, &s, 1.0);
+        let scale = 0.64;
+        let copy = image::imageops::resize(&full, 384, 256, image::imageops::FilterType::Triangle);
+        let shown = bg_preview_result(Some(&full), &copy, scale, &s);
+        assert_eq!(shown.dimensions(), copy.dimensions());
+        assert_eq!(shown, shrink_result(&ok, 384, 256));
+        // The face stays, in the preview as by OK.
+        assert_eq!(ok.get_pixel(300, 170).0[3], 255);
+        assert_eq!(shown.get_pixel(192, 109).0[3], 255);
+        // While a slider is dragged: the quick copy.
+        let quick = image::imageops::resize(&full, 240, 160, image::imageops::FilterType::Triangle);
+        assert_eq!(
+            bg_preview_result(Some(&full), &quick, 0.4, &s),
+            remove_background(&quick, &s, 0.4)
+        );
+        // No bitmap at its own size: the copy.
+        assert_eq!(
+            bg_preview_result(None, &copy, scale, &s),
+            remove_background(&copy, &s, scale)
+        );
     }
 }

@@ -1,8 +1,10 @@
 # Bitmap import
 
-File > Import (Ctrl+I) of a PNG, JPEG, BMP, GIF, TIFF or WebP file
+File > Import (Ctrl+I) of a PNG, JPEG, BMP, GIF, TIFF, WebP or JPEG XL file
 embeds the image as a bitmap object centred on the page and remembers
-the file (Image > Update from Link reads it again). PNG files of 8 or
+the file (Image > Update from Link reads it again; Options > Global >
+File Formats > Link imported pictures to their files, on by default,
+can embed it only, #3089). PNG files of 8 or
 16 bits, grey or colour, with or without alpha or with a palette, and
 baseline or progressive JPEG files all come in
 (`bitmap_file::tests::every_common_png_and_jpeg_imports`, #2167).
@@ -19,12 +21,63 @@ management as the drawing's CMYK colours show, so exporting an object
 as a CMYK JPEG and importing the file gives the colour the object had.
 The channels are read as stored: inverted (255 is no ink) under an
 Adobe `APP14` marker with transform 0, as the CMYK export and most
-programs write them; Y, Cb, Cr of the inverted C, M, Y and an inverted
-K under transform 2 (YCCK); as they are without the marker. Before,
-the image library turned the file into RGB by itself, taking every
-file as inverted and leaving the colour management out, so the picture
-came in brighter than the same inks in the drawing (#2163,
+programs write them; Y, Cb, Cr of C, M, Y as they are and an inverted
+K under transform 2 (YCCK, Photoshop's usual CMYK JPEG: the writer
+turns the inverted values it is given into "RGB" as 255 less each, so
+the colour transform taken back gives the inks); as they are without
+the marker. Before, the image library turned the file into RGB by
+itself, taking every file as inverted and leaving the colour management
+out, so the picture came in brighter than the same inks in the drawing
+(#2163,
 `bitmap_file::tests::a_cmyk_jpeg_imports_with_its_inks_as_the_drawing_shows_them`).
+A YCCK file then came in with its cyan, magenta and yellow inverted (a
+cyan square as red, white as dark grey) (#3025,
+`bitmap_file::tests::cmyk_jpegs_of_other_programs_keep_their_inks`,
+squares written by libjpeg through ImageMagick and Pillow).
+
+A picture keeps the colour mode its file stores (Image > Mode and the
+status bar show it): a 1-bit file (PNG, BMP, TIFF) comes in Black and
+White (1-bit), a grey one (PNG, TIFF, a one-component JPEG) Grayscale,
+one with a palette (PNG, BMP of 4 or 8 bits, GIF, TIFF) Indexed (8-bit);
+a 1-bit file of two colours other than black and white is Indexed.
+Before, every picture came in as RGB. A palette TIFF, which did not
+open at all, opens with its colours: it is read as the grey levels that
+are its indices, looked up in its colour map (TIFF 6.0, section 5)
+(#3025, `bitmap_file::tests::imported_pictures_keep_their_colour_mode`).
+
+## JPEG XL (#3210)
+
+`.jxl` files, the bare codestream or the ISO container, are read by
+`jxl-oxide` (pure Rust, MIT OR Apache-2.0) through the image crate's
+decoder interface, under the same memory limit as the other pictures
+(`files::decode_picture`): 8 and 16 bits and float, grey or colour,
+with or without alpha, lossless or lossy; a CMYK file comes in as RGB
+pixels. The codestream's own orientation is applied by the decoder and
+an Exif orientation in the file is not applied again
+(`bitmap_file::tests::jpeg_xl_files_export_and_import_losslessly`).
+
+## Opening a picture (#2600)
+
+A picture file opened (Open With TraceDraw in the file manager, the
+command line, a recent file: PNG, JPG, BMP, GIF, WebP, TIFF, JPEG XL) becomes a
+new, untitled drawing named after the file, whose page is the picture's
+size at the resolution the file records; the picture fills the page.
+There is nothing to undo or save yet, and Save asks where. A file that
+cannot be read opens nothing and the status bar says why. File > Open
+lists drawings only, as before. The Windows installer adds TraceDraw to
+the pictures' Open With list without taking their default, as the Linux
+desktop file and the macOS bundle do (check
+`clipboard::linked_watch_tests::an_opened_picture_becomes_a_new_drawing`).
+
+## Replace Image (#2598)
+
+Image > Replace Image..., the bitmap's right-click menu and the Pick
+tool's property bar (Replace Image) put another picture file in the
+selected bitmap's place: the same position, turn and size. A picture of
+other proportions fits inside the old box, centred, uncut and
+undistorted. The bitmap's effects go (they were made for the old
+pixels) and its link names the new file. One undo step (check
+`clipboard::linked_watch_tests::replace_image_keeps_the_place_and_size`).
 
 ## The bitmap editor
 
@@ -36,7 +89,7 @@ Browse picks it, Clear empties it). Empty, the default, opens it with the
 system's program for PNG files (#593, `export::tests::the_bitmap_editor_gets_the_file`).
 The browser build has no outside editor.
 
-The file is a PNG, or a CMYK TIFF for a CMYK picture (a `.cdr` CMYK
+The file is a PNG, a CIE Lab TIFF for a Lab Color picture (#3539), or a CMYK TIFF for a CMYK picture (a `.cdr` CMYK
 image, or one in the CMYK colour mode), holding the inks it prints from
 as Save Bitmap As writes them, so the editor works on the inks and not
 on RGB pixels (#1834); a picture with see-through pixels goes with its
@@ -90,9 +143,18 @@ file past the limit is not imported and the status bar says why.
 
 ## On screen and in exports
 
-A picture is decoded once and kept (`crates/render/src/image_cache.rs`,
-512 MB of decoded pixels in the desktop build, 256 MB in the browser;
-the least recently drawn go first). Drawn at less than half its pixels'
+A picture is decoded once and kept (`crates/render/src/image_cache.rs`;
+the least recently drawn go first). The budget floats with the machine,
+read again at every decode: half of the scarcer of the free physical
+memory and the free commit limit (physical plus what the page file may
+still take), counting back the bytes the cache already holds, clamped
+between 64 MiB and a quarter of the memory of the machine (a 32-bit
+process: a quarter of its address space) (`image_cache::tests::the_budget_holds_half_the_free_memory`,
+`image_cache::tests::the_ceiling_is_a_quarter_of_the_machine`).
+Where free memory cannot be read (the browser, macOS, Android) the
+budget is fixed: 512 MB of decoded pixels in the desktop build, 256 MB
+in the browser. A picture up to the whole budget is kept, however large
+a share of it (`image_cache::tests::a_picture_up_to_the_budget_is_kept`). Drawn at less than half its pixels'
 size, it is drawn from a reduced copy instead: level `k` halves the
 sides `k` times, each pixel the average of the four beneath it, and the
 level used is `floor(log2(1 / s))` for `s` screen pixels per picture

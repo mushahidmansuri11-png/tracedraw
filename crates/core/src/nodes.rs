@@ -966,6 +966,31 @@ pub fn add_node(path: &BezPath, index: usize, t: f64) -> BezPath {
     BezPath::from_vec(out)
 }
 
+/// A node added in the middle of every segment of `path` (each curve
+/// split where it stays the same shape, each straight segment halved,
+/// closing segments too); segments of no length are left alone.
+pub fn add_node_every_segment(path: &BezPath) -> BezPath {
+    let mut out = normalize(path);
+    // The last first: a node added moves those after it on.
+    let mut i = out.elements().len();
+    while i > 1 {
+        i -= 1;
+        let els = out.elements();
+        let el = els[i];
+        let end = match el {
+            PathEl::LineTo(p) | PathEl::CurveTo(_, _, p) => p,
+            PathEl::QuadTo(_, p) => p,
+            PathEl::ClosePath => subpath_start(els, i),
+            PathEl::MoveTo(_) => continue,
+        };
+        if (end - prev_point(els, i)).hypot() < 1e-9 && !matches!(el, PathEl::CurveTo(..)) {
+            continue;
+        }
+        out = add_node(&out, i, 0.5);
+    }
+    out
+}
+
 /// Bend the segment ending at element `index` so that its point at
 /// parameter `t` moves by `d`, its end nodes staying put: a straight
 /// segment (or a closing one) becomes a curve first; both control points
@@ -1110,6 +1135,146 @@ pub fn to_curve(path: &BezPath, index: usize) -> BezPath {
     BezPath::from_vec(els)
 }
 
+/// Bow the segment ending at node `index` into an arc (#3335): `amount`
+/// 0 is straight and 1 a quarter circle through its two nodes, as a
+/// rectangle's Edge Bulge; a negative amount bows it the other way. On a
+/// closed subpath a positive amount bows outward, away from the inside;
+/// on an open one to the left of the way the curve runs. The segment
+/// becomes a curve first, as To Curve makes it, so a line, a curve and
+/// the closing line of a closed subpath all bow; its two nodes stay where
+/// they are. Amounts are kept to -1 to 1.
+pub fn bulge(path: &BezPath, index: usize, amount: f64) -> BezPath {
+    let curved = to_curve(path, index);
+    let mut els: Vec<PathEl> = curved.elements().to_vec();
+    let at = segment_element(&curved, index);
+    let Some(PathEl::CurveTo(_, _, end)) = els.get(at).copied() else {
+        return curved;
+    };
+    let start = prev_point(&els, at);
+    let chord = end - start;
+    let len = chord.hypot();
+    let amount = if amount.is_finite() { amount.clamp(-1.0, 1.0) } else { 0.0 };
+    if len < 1e-9 {
+        return curved;
+    }
+    let u = chord / len;
+    let left = Vec2::new(-u.y, u.x);
+    // The inside of a closed subpath lies to the left of the way it runs
+    // when its signed area is positive: outward is then to the right.
+    let out = if subpath_area(&els, at).is_some_and(|a| a > 0.0) {
+        -left
+    } else {
+        left
+    };
+    let theta = amount.abs() * std::f64::consts::FRAC_PI_2;
+    let (c1, c2) = if theta < 1e-9 {
+        (start + chord / 3.0, start + chord * (2.0 / 3.0))
+    } else {
+        let side = out * amount.signum();
+        let half = theta / 2.0;
+        let t0 = u * half.cos() + side * half.sin();
+        let t1 = u * half.cos() - side * half.sin();
+        let radius = len / (2.0 * half.sin());
+        let k = 4.0 / 3.0 * (theta / 4.0).tan() * radius;
+        (start + t0 * k, end - t1 * k)
+    };
+    els[at] = PathEl::CurveTo(c1, c2, end);
+    BezPath::from_vec(els)
+}
+
+/// The signed area of the closed subpath holding element `at`; `None`
+/// for an open one.
+fn subpath_area(els: &[PathEl], at: usize) -> Option<f64> {
+    let mut first = at.min(els.len().saturating_sub(1));
+    while first > 0 && !matches!(els[first], PathEl::MoveTo(_)) {
+        first -= 1;
+    }
+    let mut last = first + 1;
+    while last < els.len() && !matches!(els[last], PathEl::MoveTo(_) | PathEl::ClosePath) {
+        last += 1;
+    }
+    let closed = matches!(els.get(last), Some(PathEl::ClosePath))
+        || (last > first + 1 && {
+            let end = match els[last - 1] {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => p,
+                PathEl::ClosePath => subpath_start(els, first),
+            };
+            (end - subpath_start(els, first)).hypot() < 1e-9
+        });
+    if !closed {
+        return None;
+    }
+    let mut sub: Vec<PathEl> = els[first..last.min(els.len())].to_vec();
+    sub.push(PathEl::ClosePath);
+    Some(kurbo::Shape::area(&BezPath::from_vec(sub)))
+}
+
+/// Where a curve's direction shows (Shape tool, "Show curve direction"):
+/// for every subpath its first node with the way the curve leaves it,
+/// and for an open subpath also its last node with the way the curve
+/// arrives there, as unit vectors (`true` marks a first node). After
+/// Break Curve each part shows its own direction at both of its ends,
+/// as the reference program shows them, so the way a cutting plotter
+/// will follow each part can be read off the curve (#2578).
+pub fn direction_marks(path: &BezPath) -> Vec<(Point, Vec2, bool)> {
+    let els = normalize(path).elements().to_vec();
+    let unit = |v: Vec2| {
+        let l = v.hypot();
+        (l > 1e-9).then(|| v / l)
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < els.len() {
+        let PathEl::MoveTo(s) = els[i] else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        let mut prev = s;
+        let mut first: Option<Vec2> = None;
+        let mut last: Option<(Point, Vec2)> = None;
+        let mut closed = false;
+        while j < els.len() && !matches!(els[j], PathEl::MoveTo(_)) {
+            let (leave, arrive, end) = match els[j] {
+                PathEl::LineTo(p) => (unit(p - prev), unit(p - prev), Some(p)),
+                PathEl::QuadTo(c, p) => (
+                    unit(c - prev).or(unit(p - prev)),
+                    unit(p - c).or(unit(p - prev)),
+                    Some(p),
+                ),
+                PathEl::CurveTo(c1, c2, p) => (
+                    unit(c1 - prev).or(unit(c2 - prev)).or(unit(p - prev)),
+                    unit(p - c2).or(unit(p - c1)).or(unit(p - prev)),
+                    Some(p),
+                ),
+                PathEl::ClosePath => {
+                    closed = true;
+                    (unit(s - prev), None, None)
+                }
+                PathEl::MoveTo(_) => (None, None, None),
+            };
+            if first.is_none() {
+                first = leave;
+            }
+            if let (Some(p), Some(d)) = (end, arrive) {
+                last = Some((p, d));
+            }
+            if let Some(p) = end {
+                prev = p;
+            }
+            j += 1;
+        }
+        if let Some(d) = first {
+            out.push((s, d, true));
+        }
+        if let (false, Some((p, d))) = (closed, last) {
+            out.push((p, d, false));
+        }
+        i = j;
+    }
+    out
+}
+
 /// Close the subpath containing `index` (adds a ClosePath if missing).
 pub fn close_subpath(path: &BezPath, index: usize) -> BezPath {
     let mut els: Vec<PathEl> = normalize(path).elements().to_vec();
@@ -1158,16 +1323,76 @@ pub fn break_at(path: &BezPath, index: usize) -> BezPath {
         Some(PathEl::LineTo(p)) | Some(PathEl::CurveTo(_, _, p)) => *p,
         _ => return path.clone(),
     };
-    // Remove a ClosePath for this subpath: breaking opens it.
+    if let Some((start, end, s)) = closed_around(&els, index) {
+        // A closed subpath opens at the broken node: it becomes one open
+        // subpath that starts and ends there, so every other node, the
+        // subpath's first node included, stays joined (#2314).
+        let mut open = vec![PathEl::MoveTo(p)];
+        open.extend_from_slice(&els[index + 1..end]);
+        if (prev_point(&els, end) - s).hypot() > 1e-9 {
+            open.push(PathEl::LineTo(s));
+        }
+        open.extend_from_slice(&els[start + 1..=index]);
+        els.splice(start..=end, open);
+        return BezPath::from_vec(els);
+    }
+    els.insert(index + 1, PathEl::MoveTo(p));
+    BezPath::from_vec(els)
+}
+
+/// The closed subpath a middle node at `index` belongs to: the index of
+/// its MoveTo, of its ClosePath and its start point.
+fn closed_around(els: &[PathEl], index: usize) -> Option<(usize, usize, Point)> {
+    if !matches!(
+        els.get(index),
+        Some(PathEl::LineTo(_)) | Some(PathEl::CurveTo(..))
+    ) {
+        return None;
+    }
     let mut end = index;
     while end + 1 < els.len() && !matches!(els[end + 1], PathEl::MoveTo(_)) {
         end += 1;
     }
-    if matches!(els[end], PathEl::ClosePath) {
-        els.remove(end);
+    if !matches!(els[end], PathEl::ClosePath) {
+        return None;
     }
-    els.insert(index + 1, PathEl::MoveTo(p));
-    BezPath::from_vec(els)
+    let start = (0..index)
+        .rev()
+        .find(|&i| matches!(els[i], PathEl::MoveTo(_)))?;
+    let PathEl::MoveTo(s) = els[start] else {
+        return None;
+    };
+    Some((start, end, s))
+}
+
+/// Break the curve at several nodes at once. A closed subpath opens at
+/// the last of its chosen nodes and splits at the others, the way
+/// [`break_at`] at each would one at a time.
+pub fn break_nodes(path: &BezPath, indices: &[usize]) -> BezPath {
+    let mut path = normalize(path);
+    let mut idxs = indices.to_vec();
+    idxs.sort_unstable();
+    idxs.dedup();
+    while let Some(i) = idxs.pop() {
+        let els = path.elements().to_vec();
+        path = break_at(&path, i);
+        let Some((start, end, s)) = closed_around(&els, i) else {
+            // Splits, and the opening of a closed subpath at its start,
+            // only change elements past the lower nodes.
+            continue;
+        };
+        // The subpath turned to start at `i`: its nodes before `i` moved
+        // past the ones after it and the closing line, if the close drew one.
+        let line = usize::from((prev_point(&els, end) - s).hypot() > 1e-9);
+        for j in idxs.iter_mut().filter(|j| **j >= start) {
+            *j = if *j == start {
+                start + end - i - 1 + line
+            } else {
+                *j + end - i - 1 + line
+            };
+        }
+    }
+    path
 }
 
 /// Reverse the direction of the whole path.
@@ -2049,6 +2274,46 @@ pub fn node_run(
     None
 }
 
+/// Every node of the subpath holding node `a`, in its order (the Shape
+/// tool's Ctrl+Shift+click). `None` when `a` is not a node of `path`.
+pub fn subpath_nodes(path: &BezPath, a: usize) -> Option<Vec<usize>> {
+    for sub in split_segments(path) {
+        let mut ring: Vec<usize> = vec![sub.start_index];
+        for (_, _, to, _) in &sub.segs {
+            if *to != sub.start_index {
+                ring.push(*to);
+            }
+        }
+        if ring.contains(&a) {
+            return Some(ring);
+        }
+    }
+    None
+}
+
+/// Node `a` and the nodes joined to it by a segment on its subpath, the
+/// first and last nodes of a closed subpath joined too: the nodes whose
+/// control handles show when `a` is the one node chosen (#4337).
+pub fn handle_neighbours(path: &BezPath, a: usize) -> Vec<usize> {
+    let Some(ring) = subpath_nodes(path, a) else {
+        return Vec::new();
+    };
+    let Some(k) = ring.iter().position(|&n| n == a) else {
+        return Vec::new();
+    };
+    let closed = segment_into(path, ring[0]).is_some();
+    let mut out = vec![a];
+    let n = ring.len();
+    let prev = if k > 0 { Some(ring[k - 1]) } else { closed.then(|| ring[n - 1]) };
+    let next = if k + 1 < n { Some(ring[k + 1]) } else { closed.then(|| ring[0]) };
+    for m in [prev, next].into_iter().flatten() {
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// Join two end nodes with a straight segment (the Shape tool's Extend
 /// Curve to Close): the two ends of one open subpath close it; ends of two
 /// open subpaths make one subpath. `None` when either is not an end of an
@@ -2225,6 +2490,166 @@ fn subpath_start(els: &[PathEl], index: usize) -> Point {
 mod tests {
     use super::*;
 
+    /// #4337: one chosen node shows its handles and its neighbours'; the
+    /// first and last nodes of a closed subpath are neighbours.
+    #[test]
+    fn the_neighbours_of_a_node_are_on_its_subpath() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.curve_to((1.0, 5.0), (4.0, 5.0), (5.0, 0.0));
+        p.curve_to((6.0, -5.0), (9.0, -5.0), (10.0, 0.0));
+        p.curve_to((11.0, 5.0), (14.0, 5.0), (15.0, 0.0));
+        p.move_to((0.0, 20.0));
+        p.line_to((5.0, 20.0));
+        let sorted = |v: Vec<usize>| {
+            let mut v = v;
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(sorted(handle_neighbours(&p, 0)), vec![0, 1]);
+        assert_eq!(sorted(handle_neighbours(&p, 2)), vec![1, 2, 3]);
+        assert_eq!(sorted(handle_neighbours(&p, 3)), vec![2, 3]);
+        assert_eq!(sorted(handle_neighbours(&p, 4)), vec![4, 5]);
+        let mut c = BezPath::new();
+        c.move_to((0.0, 0.0));
+        c.curve_to((1.0, 5.0), (4.0, 5.0), (5.0, 0.0));
+        c.curve_to((6.0, -5.0), (9.0, -5.0), (10.0, 0.0));
+        c.curve_to((8.0, 8.0), (2.0, 8.0), (0.0, 0.0));
+        c.close_path();
+        let first = nodes(&c)[0].index;
+        let last = nodes(&c).last().unwrap().index;
+        assert!(handle_neighbours(&c, first).contains(&last));
+        assert!(handle_neighbours(&c, last).contains(&first));
+    }
+
+    #[test]
+    fn every_segment_gets_a_node_in_its_middle() {
+        // An open curve: a straight segment and a curve.
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((10.0, 0.0));
+        p.curve_to((10.0, 10.0), (20.0, 10.0), (20.0, 0.0));
+        let q = add_node_every_segment(&p);
+        assert_eq!(q.elements().len(), 5);
+        assert_eq!(q.elements()[1], PathEl::LineTo(Point::new(5.0, 0.0)));
+        // The curve keeps its shape: the split lands on its middle.
+        let PathEl::CurveTo(_, _, mid) = q.elements()[3] else {
+            panic!("{q:?}");
+        };
+        assert!((mid - Point::new(15.0, 7.5)).hypot() < 1e-9);
+        // A closed triangle: three sides, the closing one too, give six.
+        let mut t = BezPath::new();
+        t.move_to((0.0, 0.0));
+        t.line_to((10.0, 0.0));
+        t.line_to((0.0, 10.0));
+        t.close_path();
+        let q = add_node_every_segment(&t);
+        let nodes = q
+            .elements()
+            .iter()
+            .filter(|e| !matches!(e, PathEl::ClosePath))
+            .count();
+        assert_eq!(nodes, 6, "{q:?}");
+        assert!(matches!(q.elements().last(), Some(PathEl::ClosePath)));
+    }
+
+    /// Bulge (#3335): a square's four sides bowed by 1 make a circle
+    /// through its corners whichever way the square runs, outward; -1
+    /// bows them inward; an open line bows to its left.
+    #[test]
+    fn bulged_segments_bow_into_quarter_circles() {
+        let square = |ccw: bool| {
+            let mut p = BezPath::new();
+            let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+            let order: Vec<_> = if ccw { pts.to_vec() } else { pts.iter().rev().copied().collect() };
+            p.move_to(order[0]);
+            for q in &order[1..] {
+                p.line_to(*q);
+            }
+            p.close_path();
+            p
+        };
+        let centre = Point::new(5.0, 5.0);
+        let radius = 50f64.sqrt();
+        for ccw in [true, false] {
+            let mut p = square(ccw);
+            for i in (0..=4).rev() {
+                p = bulge(&p, i, 1.0);
+            }
+            let mut segs = 0;
+            for seg in p.segments() {
+                segs += 1;
+                for t in [0.25, 0.5, 0.75] {
+                    let d = (kurbo::ParamCurve::eval(&seg, t) - centre).hypot();
+                    assert!((d - radius).abs() < 0.03, "ccw {ccw}: {d}");
+                }
+            }
+            assert_eq!(segs, 4, "{p:?}");
+            let mut p = square(ccw);
+            p = bulge(&p, 1, -1.0);
+            let mid = kurbo::ParamCurve::eval(&p.segments().next().unwrap(), 0.5);
+            let inward = (mid - centre).hypot();
+            assert!(inward < 5.0, "bowed in: {inward}");
+        }
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((10.0, 0.0));
+        let bowed = bulge(&line, 1, 0.5);
+        let mid = kurbo::ParamCurve::eval(&bowed.segments().next().unwrap(), 0.5);
+        assert!(mid.y > 0.5, "to the left: {mid:?}");
+        assert_eq!(bowed.elements().last(), Some(&PathEl::CurveTo(
+            match bowed.elements()[1] { PathEl::CurveTo(a, _, _) => a, _ => unreachable!() },
+            match bowed.elements()[1] { PathEl::CurveTo(_, b, _) => b, _ => unreachable!() },
+            Point::new(10.0, 0.0),
+        )), "the nodes stay");
+        // Nothing to bow: straight thirds.
+        let flat = bulge(&line, 1, 0.0);
+        let PathEl::CurveTo(a, b, _) = flat.elements()[1] else {
+            panic!("{flat:?}");
+        };
+        assert!((a - Point::new(10.0 / 3.0, 0.0)).hypot() < 1e-9, "{a:?}");
+        assert!((b - Point::new(20.0 / 3.0, 0.0)).hypot() < 1e-9, "{b:?}");
+    }
+
+    /// Break Curve in the middle of a line drawn right to left: both
+    /// parts keep that direction, each shown at both ends (#2578).
+    #[test]
+    fn each_broken_part_shows_its_direction_at_both_ends() {
+        let mut path = BezPath::new();
+        path.move_to((100.0, 0.0));
+        path.line_to((50.0, 0.0));
+        path.line_to((0.0, 0.0));
+        let broken = break_at(&path, 1);
+        let marks = direction_marks(&broken);
+        let left = Vec2::new(-1.0, 0.0);
+        assert_eq!(
+            marks,
+            vec![
+                (Point::new(100.0, 0.0), left, true),
+                (Point::new(50.0, 0.0), left, false),
+                (Point::new(50.0, 0.0), left, true),
+                (Point::new(0.0, 0.0), left, false),
+            ]
+        );
+        // A closed curve shows its first node only.
+        let mut sq = BezPath::new();
+        sq.move_to((0.0, 0.0));
+        sq.line_to((10.0, 0.0));
+        sq.line_to((10.0, 10.0));
+        sq.close_path();
+        assert_eq!(
+            direction_marks(&sq),
+            vec![(Point::new(0.0, 0.0), Vec2::new(1.0, 0.0), true)]
+        );
+        // A curve leaves along its first handle and arrives along its last.
+        let mut c = BezPath::new();
+        c.move_to((0.0, 0.0));
+        c.curve_to((0.0, 10.0), (10.0, 20.0), (20.0, 20.0));
+        let m = direction_marks(&c);
+        assert_eq!(m[0], (Point::new(0.0, 0.0), Vec2::new(0.0, 1.0), true));
+        assert_eq!(m[1], (Point::new(20.0, 20.0), Vec2::new(1.0, 0.0), false));
+    }
+
     /// A closed smooth curve through four points: four curves, the last one
     /// back onto the start, then the close.
     fn round() -> BezPath {
@@ -2388,9 +2813,106 @@ mod tests {
             assert_eq!(open.elements().len(), 5, "{index}: {open:?}");
             assert_eq!(open.elements()[4], PathEl::LineTo(Point::ZERO));
         }
-        // Not at a middle node, whose own break splits the curve there.
-        let split = break_at(&square_closed_by_z(), 2);
-        assert_eq!(split.elements()[3], PathEl::MoveTo(Point::new(10.0, 10.0)));
+        // A middle node opens the curve there instead (#2314).
+        let open = break_at(&square_closed_by_z(), 2);
+        assert_eq!(open.elements()[0], PathEl::MoveTo(Point::new(10.0, 10.0)));
+    }
+
+    #[test]
+    fn breaking_a_closed_curve_at_two_nodes_gives_two_pieces() {
+        let cut = Point::new(5.0, 10.0);
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((10.0, 0.0));
+        p.line_to((10.0, 10.0));
+        p.line_to(cut);
+        p.line_to((0.0, 10.0));
+        p.close_path();
+        for idxs in [[1, 3], [3, 1]] {
+            let broken = break_nodes(&p, &idxs);
+            let mut pieces: Vec<Vec<Point>> = Vec::new();
+            for el in broken.elements() {
+                match el {
+                    PathEl::MoveTo(q) => pieces.push(vec![*q]),
+                    PathEl::ClosePath => panic!("still closed: {broken:?}"),
+                    el => pieces.last_mut().unwrap().extend(el.end_point()),
+                }
+            }
+            assert_eq!(
+                pieces,
+                vec![
+                    vec![
+                        cut,
+                        Point::new(0.0, 10.0),
+                        Point::ZERO,
+                        Point::new(10.0, 0.0)
+                    ],
+                    vec![Point::new(10.0, 0.0), Point::new(10.0, 10.0), cut],
+                ],
+                "{idxs:?}"
+            );
+        }
+        // With the start node chosen too, it splits there as well.
+        let broken = break_nodes(&p, &[0, 3]);
+        let starts = broken
+            .elements()
+            .iter()
+            .filter(|e| matches!(e, PathEl::MoveTo(_)))
+            .count();
+        assert_eq!(starts, 2, "{broken:?}");
+        assert_eq!(broken.segments().count(), 5, "{broken:?}");
+    }
+
+    #[test]
+    fn breaking_a_closed_curve_at_a_middle_node_opens_it_there() {
+        // #2314: a rectangle with an extra node in the middle of its bottom
+        // side, broken there, keeps all four corners joined and opens at the
+        // cut, both open ends sitting on it.
+        let cut = Point::new(5.0, 10.0);
+        for closed_by_line in [false, true] {
+            let mut p = BezPath::new();
+            p.move_to((0.0, 0.0));
+            p.line_to((10.0, 0.0));
+            p.line_to((10.0, 10.0));
+            p.line_to(cut);
+            p.line_to((0.0, 10.0));
+            if closed_by_line {
+                p.line_to((0.0, 0.0));
+            }
+            p.close_path();
+            let open = break_at(&p, 3);
+            let els = open.elements();
+            assert_eq!(
+                els.iter()
+                    .filter(|e| matches!(e, PathEl::MoveTo(_)))
+                    .count(),
+                1,
+                "{closed_by_line}: {open:?}"
+            );
+            assert!(!els.iter().any(|e| matches!(e, PathEl::ClosePath)));
+            assert_eq!(els[0], PathEl::MoveTo(cut));
+            assert_eq!(els.last(), Some(&PathEl::LineTo(cut)));
+            let points: Vec<Point> = els.iter().filter_map(|e| e.end_point()).collect();
+            assert_eq!(
+                points,
+                vec![
+                    cut,
+                    Point::new(0.0, 10.0),
+                    Point::ZERO,
+                    Point::new(10.0, 0.0),
+                    Point::new(10.0, 10.0),
+                    cut
+                ],
+                "{closed_by_line}"
+            );
+        }
+        // Curves keep their handles through the turn.
+        let p = round();
+        let open = break_at(&p, 2);
+        assert_eq!(open.elements()[0], PathEl::MoveTo(Point::new(10.0, 10.0)));
+        let (before, after): (Vec<_>, Vec<_>) = (p.segments().collect(), open.segments().collect());
+        assert_eq!(before.len(), after.len(), "{open:?}");
+        assert!(before.iter().all(|s| after.contains(s)), "{open:?}");
     }
 
     #[test]

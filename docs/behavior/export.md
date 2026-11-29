@@ -5,6 +5,21 @@ Export dialog. File > Export starts with the choices of Options > Global
 > File Formats, which can also keep those of the last export; the Web and
 Office presets start with their own (see `options.md`).
 
+## Layer exclusion
+
+A layer excluded from output stays visible on the canvas according to its
+eye state, and remains in native saves. Export prepares a separate copy
+without the contents of excluded page and master layers. The dialog, CLI
+and MCP use the same preparation, including SVG and bitmap output (#2868).
+Locked objects and layers still export when visible and not excluded;
+locking prevents edits and does not exclude artwork. Hiding and output
+exclusion are independent.
+
+Preparing output never changes the source drawing. A drawing without
+excluded content is borrowed without copying; an already prepared drawing
+does not need a second copy. Native and CDR file conversions retain source
+state, rather than applying static-output exclusion.
+
 ## Order: the file, then the options
 
 On the desktop, File > Export (the menu, Ctrl+E, the toolbar button)
@@ -54,6 +69,21 @@ while choosing File > Export or clicking the toolbar button, File >
 Export with Options (Ctrl+Shift+E) show the options
 whatever the setting, with the check box ticked so it can be taken off
 (`pick_drag_tests::with_the_options_set_not_to_show_export_writes_at_once`).
+
+On the desktop the export runs off the interface's thread
+(`exporting::Exporting`): the pages to write and what they need of the
+program are made ready at once (`export::prepare_export`), and a worker
+makes the files and writes them (`ExportWork::run`). The status line
+says "Exporting <file>…" and, when it takes more than 0.4 seconds, a
+window "Exporting <name>" shows a bar: "Writing file 3 of 12" filling
+file by file for a format that writes a file for each page, a moving
+bar for one file. What is typed, clicked or dropped is held back until
+it ends (closing the window waits for it), and the status line then
+says what any export says. Before, the program stood still for the
+whole export with nothing on screen. In the browser, in the tests and
+for exports run by macros, agents and the command line the files are
+written at once (`export::tests::an_export_runs_off_the_interfaces_thread`).
+
 In the browser and on Android the setting goes straight to the file
 with the last options, as before.
 
@@ -104,21 +134,28 @@ Preferences saved before are brought back to off once (upgrade 7,
 | JPEG | resolution, quality (1 to 100), colour mode (RGB, CMYK, Grayscale; see Colour mode below) |
 | TIFF | resolution, colour mode |
 | BMP, PSD | resolution |
+| JPEG XL | resolution, transparent background; always lossless, so it takes no quality (#3063) |
 | PDF | Export all text as curves (off at first: every text becomes filled outlines, so the file needs no fonts and cannot be searched; #1382, `export::tests::export_pdf_text_as_curves_holds_no_font`), standard (PDF 1.4, PDF/X-1a, PDF/X-3, PDF/X-4), bleed, output condition for PDF/X; the author, subject and keywords come from the drawing's properties (File > Export as PDF has bookmarks and protection, see `publish-to-pdf.md`) |
-| AI | Compatibility: PDF-compatible (the default) or Illustrator 8 (EPS-based); see "AI files" below (#1728) |
-| SVG, EPS, DXF, HTML, EMF, WMF, PLT | none |
+| AI | Compatibility: PDF-compatible (the default) or Classic AI (EPS); see "AI files" below (#1728) |
+| PLT | Scale (100 %), Plotter origin (bottom left of page or centre of page), Plotter units per inch (1016), Curve resolution (0.02 mm), HPGL/2 pen colours and widths (on), One pen for every outline (off); see `plt.md`, "Export choices" (#2652) |
+| SVG, EPS, DXF, HTML, EMF, WMF | none |
 | PostScript (`.ps`), PRN (`.prn`) | none; every exported page in one file (All pages, else the current page), each page setting its size with `setpagedevice` and ending with `showpage` (Document Structuring Conventions 3.0); a `.prn` print file is the same PostScript, to send to a PostScript printer |
 
 - Bitmap formats show Size: a width and a height and their unit (px,
   mm, cm or in, kept with the other choices; #617). In pixels the size
-  is the page (or selection) size over 25.4 times the resolution,
-  rounded up, and typing a width or a height sets the resolution that
-  gives it, so a 32 x 32 pixel icon is typed rather than worked out. In
-  a length it is the printed size: typing a width or a height sets the
-  scale of the artwork (the resolution stays), from 1 % to 10000 % and
-  never past what 2400 dpi can draw; a button with the scale ("200 %")
-  shows when it is not 100 % and puts it back. Either way the other side
-  follows the page's proportions.
+  is the page (or selection) size over 25.4 times the resolution and
+  the scale, rounded up; in a length it is the printed size. Typing a
+  width or a height sets the scale of the artwork that gives it, the
+  resolution staying, so a 32 x 32 pixel icon is typed rather than
+  worked out: from 1 % to 10000 % and never past what 2400 dpi can draw;
+  a button with the scale ("200 %") shows when it is not 100 % and puts
+  it back. Either way the other side follows the page's proportions.
+  The resolution typed or picked (72, 96, 150, 300) leaves the size
+  shown: in pixels the scale makes up for it, so as many pixels come
+  out, recorded at the new resolution; in a length the printed size
+  stays and the pixels follow. A size typed in pixels set the
+  resolution, and a resolution changed the pixels (#2640,
+  `export::tests::the_export_resolution_and_size_change_one_at_a_time`).
 - Under the size: what comes out, "1240 x 1754 pixels, 150 dpi, sRGB"
   ("sRGB + alpha" with a transparent background, "CMYK" or "Grayscale"
   in those colour modes).
@@ -128,6 +165,19 @@ Preferences saved before are brought back to off once (upgrade 7,
   the pixels, not that resolution (#617,
   `export::tests::bitmap_exports_record_their_resolution_and_scale`,
   `export::tests::the_export_size_is_typed_in_pixels_or_lengths`).
+- Large pictures: a PNG or TIFF of more than 2^26 pixels (8192 x 8192)
+  in RGB is drawn and written a strip of about 16 million pixels at a
+  time, so the export takes about the file's size in memory (a TIFF is
+  not compressed: three bytes a pixel). It is the page drawn whole; only
+  the smoothing of some edge pixels may differ a little, as between the
+  bands drawn on several cores. Before, the page was drawn whole, which
+  took about four times the picture's size in memory and failed above a
+  billion pixels: a banner of 180 x 10 ft exported at 30 dpi but not at
+  50 or 72 dpi (#3039,
+  `export::tests::a_picture_written_a_strip_at_a_time_is_the_page_drawn_whole`).
+  A TIFF of more than 4 GB is written as a BigTIFF. Other formats, and
+  CMYK or grayscale, still draw the page whole; above a billion pixels
+  the export stops and says to use PNG or TIFF or a lower resolution.
 - File size: vector formats (SVG, EPS, PostScript, PDF, AI) are written in memory and
   measured; bitmap formats are estimated by encoding the preview the same
   way and scaling by the pixel count of the export (times the pages
@@ -226,6 +276,17 @@ choices (standard, bleed, output condition). Presets are kept in the preferences
 (`formats.export_presets`; #547,
 `prefs::tests::export_presets_save_apply_rename_and_delete`).
 
+## JPEG XL
+
+JPEG XL (`.jxl`, #3063) is written lossless by `zune-jpegxl` (pure Rust,
+MIT OR Apache-2.0 OR Zlib): 8 bits, RGB when the picture is opaque and
+RGBA otherwise, every pixel kept. There is no pure Rust lossy encoder
+with a licence the program can take, so the quality field does not
+apply. A picture of one pixel across or down is written two pixels
+across or down, the encoder's smallest
+(`export::tests::a_page_exports_as_lossless_jpeg_xl`,
+`bitmap_file::tests::jpeg_xl_files_export_and_import_losslessly`).
+
 ## WebP
 
 Lossless (off at first) and Quality (1 to 100). Off, the file is lossy
@@ -278,6 +339,15 @@ dialog's choices, and Export for Web and Office keep their own (#617,
 - The Format list shows each format as "EXT - Description (*.ext)": JPG,
   PDF, AI and PNG first, a separator, then every format in the order of
   its extension, then installed script filters.
+- Selected only sizes the file to what the selected objects draw,
+  their outlines included (also those of objects inside a group), so an
+  outline is never cut at the file's edge (#2290,
+  `export::tests::a_selection_exported_alone_keeps_its_whole_outline`).
+  The objects are moved to the file's corner; a blend's steps keep
+  running to its end object. A blend inside a clip frame or a group
+  moves with it, and its end was moved once more, so its steps came out
+  as a staircase running off to one side (#3832,
+  `export::tests::a_clipped_blend_exported_as_the_selection_keeps_its_steps`).
 - Under the format's settings: Selected only and the export range; at
   the bottom, above OK and Cancel, "Do not show this dialog again" (see
   "Skipping the options").
@@ -285,6 +355,56 @@ dialog's choices, and Export for Web and Office keep their own (#617,
   written as the file's title and keywords (a classic AI file keeps the
   title in its `%%Title` comment and has no place for tags).
 - Checks: `ui::dialogs::tests::the_export_list_puts_the_common_formats_first`.
+
+## SVG text
+
+SVG has a Text list (#2289), kept with the last SVG export's choices
+and in presets:
+
+- As curves (the default, and what every earlier version wrote): every
+  text is filled curves, so the file needs no fonts.
+- As editable text: each text object is a `<g>` holding `<text>`
+  elements with the characters, so other programs can select, search
+  and edit the words. The glyphs keep the places the text engine gave
+  them: characters that share a direction and slant go into one
+  `<text>` whose transform is the first one's place, each run of one
+  span, font and size on one line a `<tspan>` with an `x` and a `y` for
+  every character (the further characters of a ligature where it
+  starts), the characters in the order they are typed (Hebrew and
+  Arabic went in backwards, in the order the glyphs are drawn), no
+  white space between the tags (kept, the indent before the first
+  `<tspan>` was text),
+  `font-family` the span's family, `font-size` in millimetres, bold and
+  italic as `font-weight` and `font-style`, `xml:space="preserve"`.
+  Fill, outline, spot colour names and transparency are the object's.
+  What has no characters (underlines, strike lines, added hyphens,
+  synthetic bold, letters no font has) is a curve beside the text.
+  The computer showing the file supplies the fonts.
+- As text with fonts embedded: the same, with every font file used in a
+  `<style>` of `@font-face` rules (`data:` addresses, TrueType or
+  OpenType), named by the font's own family; text names that family.
+  Fonts whose licence forbids embedding, and faces of font collections,
+  go in as curves.
+- Text with a gradient, pattern or texture fill or outline, a
+  calligraphic, positioned or painterly outline stays curves in every
+  choice, since those paints would move with each `<text>`'s transform.
+- Checks: `svg::text_out::tests::text_goes_in_as_text_when_asked`,
+  `fonts_go_in_when_asked_unless_their_licence_forbids`,
+  `marks_without_characters_and_gradients_are_curves`,
+  `export::tests::export_svg_text_as_curves_text_or_with_fonts`,
+  `ui::dialogs::tests::svg_text_choice_goes_to_the_writer_and_presets`.
+
+## PDF settings
+
+With PDF chosen, a PDF Settings... button under the PDF choices (#2197)
+closes the Export dialog and opens File > Export as PDF's PDF Settings
+dialog (see `publish-to-pdf.md`) for the same file, carrying text as
+curves, the standard, the output condition and the bleed: picture
+resolution and compression, all printers' marks (crop, bleed and
+registration marks, colour bars, densitometer scale and file
+information), passwords and permissions, fonts, bookmarks and
+document information are set there. Check:
+`ui::dialogs::tests::export_pdf_settings_opens_for_the_same_file`.
 
 ## AI files
 
@@ -297,8 +417,8 @@ last AI export and in export presets.
   are. It keeps everything the drawing holds (text with its fonts,
   fountain fills, pictures, transparency) and holds every page chosen.
   The default stays so that nobody's exports change without asking.
-- Illustrator 8 (EPS-based): the classic file of version 8, PostScript
-  as the public "Adobe Illustrator File Format Specification" describes
+- Classic AI (EPS): the classic `.ai` file of version 8, PostScript
+  as the public AI file format specification of that version describes
   it, for programs that read only those files (3D and engraving
   programs among them). The file starts `%!PS-Adobe-3.0` with
   `%%Creator: TraceDraw`, `%%AI8_CreatorVersion: 8.0`, `%%Title`,

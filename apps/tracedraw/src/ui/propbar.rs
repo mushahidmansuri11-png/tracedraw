@@ -3,6 +3,7 @@
 //! spin arrows, icon buttons that stay pressed, the object origin selector,
 //! and the page, object, outline and zoom bars built from them.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::{App, Units};
 use crate::i18n::tr;
 use crate::theme::Tokens;
@@ -20,7 +21,7 @@ pub const BAR_H: f32 = 37.0;
 const ROW: f32 = 19.0;
 /// A property bar button's side: 28 px at the medium button size, with
 /// a [`Tokens::prop_icon`] icon.
-fn btn() -> f32 {
+pub(crate) fn btn() -> f32 {
     crate::theme::Tokens::prop_button()
 }
 
@@ -39,6 +40,10 @@ pub enum Pic {
     /// Fit page to drawing: a page shrunk onto the object on it.
     FitPage,
     Nudge,
+    /// Super nudge: the nudge arrows with a plus (#2608).
+    SuperNudge,
+    /// Micro nudge: the nudge arrows with a minus (#2608).
+    MicroNudge,
     DupX,
     DupY,
     TreatFilled,
@@ -113,7 +118,6 @@ pub enum Pic {
     FrontMinusBack,
     BackMinusFront,
     Boundary,
-    Divide,
     AlignDistribute,
     // Text: alignments, bullets, drop cap, the Text docker, editing, and
     // wrapping paragraph text around an object.
@@ -318,6 +322,14 @@ pub fn draw_pic(painter: &Painter, r: Rect, pic: Pic, color: Color32) {
         Pic::Nudge => {
             arrow_h(8.0, 1.0, 15.0);
             arrow_v(8.0, 1.0, 15.0);
+        }
+        Pic::SuperNudge | Pic::MicroNudge => {
+            arrow_h(6.0, 0.5, 11.5);
+            arrow_v(6.0, 0.5, 11.5);
+            line((11.5, 13.5), (15.5, 13.5), s);
+            if pic == Pic::SuperNudge {
+                line((13.5, 11.5), (13.5, 15.5), s);
+            }
         }
         Pic::DupX | Pic::DupY => {
             outline(&[(1.5, 1.5), (9.0, 1.5), (9.0, 9.0), (1.5, 9.0)], thin);
@@ -1166,14 +1178,6 @@ fn draw_arrange_pic(painter: &Painter, r: Rect, pic: Pic, color: Color32) {
             v.push(p(0.5, 11.0));
             dashed(v);
         }
-        Pic::Divide => {
-            // Three separate pieces, each filled and outlined on its own.
-            fill_polygon(painter, &back_minus_front(), color, edge);
-            fill_polygon(painter, &front_minus_back(), color, edge);
-            fill_polygon(painter, &both(), color, edge);
-            outline(square.to_vec(), thin);
-            outline(circle(), thin);
-        }
         Pic::Combine => {
             // One object with both outlines: where they overlap is a hole.
             fill_polygon(painter, &back_minus_front(), color, edge);
@@ -1259,13 +1263,21 @@ pub fn pic_button(ui: &mut Ui, pic: Pic, tip: &str, enabled: bool, pressed: bool
         ui.painter(),
         Rect::from_center_size(rect.center(), Vec2::splat(Tokens::prop_icon())),
         pic,
-        if enabled {
-            Tokens::icon()
-        } else {
-            Tokens::border()
-        },
+        icon_color(enabled),
     );
     resp.rich_tip(tip)
+}
+
+/// The colour of a bar icon: the theme's icon colour, or its colour for
+/// commands that cannot run now. That was the panels' line colour, which
+/// on the Dark theme is darker than the bar, so the Shape tool's node
+/// buttons, greyed with no node chosen, could hardly be seen (#2065).
+pub fn icon_color(enabled: bool) -> egui::Color32 {
+    if enabled {
+        Tokens::icon()
+    } else {
+        Tokens::icon_off()
+    }
 }
 
 /// An icon button of the bar showing a tool's own icon (the toolbox's),
@@ -1290,7 +1302,7 @@ pub fn tool_button(
     let color = if enabled {
         crate::ui::icons::tool_color(tool, Tokens::icon())
     } else {
-        Tokens::border()
+        icon_color(false)
     };
     crate::ui::icons::draw(
         ui.painter(),
@@ -1314,7 +1326,9 @@ pub fn sep(ui: &mut Ui) {
 
 /// A small label picture before a field.
 pub(crate) fn label_pic(ui: &mut Ui, pic: Pic, tip: &str) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(16.0, ROW), Sense::hover());
+    // A drag on the picture slides the field after it (#3044).
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(16.0, ROW), Sense::DRAG);
+    crate::ui::field::label_slides(ui, &resp);
     draw_pic(
         ui.painter(),
         Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
@@ -1354,7 +1368,8 @@ pub(crate) fn tip_text_row<R>(
 
 /// A label picture without a tip of its own.
 fn draw_label_pic(ui: &mut Ui, pic: Pic) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(16.0, ROW), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(16.0, ROW), Sense::DRAG);
+    crate::ui::field::label_slides(ui, &resp);
     draw_pic(
         ui.painter(),
         Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
@@ -1365,10 +1380,11 @@ fn draw_label_pic(ui: &mut Ui, pic: Pic) {
 
 /// A text label before a field ("X:", "Units:").
 pub(crate) fn label_text(ui: &mut Ui, text: &str) {
-    ui.add_sized(
+    let resp = ui.add_sized(
         [16.0, ROW],
-        egui::Label::new(egui::RichText::new(text).size(12.0)),
+        egui::Label::new(egui::RichText::new(text).size(12.0)).sense(Sense::DRAG),
     );
+    crate::ui::field::label_slides(ui, &resp);
 }
 
 /// A distance field in the ruler unit, through the drawing scale (a
@@ -1488,7 +1504,7 @@ pub fn guide_bar(app: &mut App, ui: &mut Ui) {
     use tracedraw_core::document::GuideLine;
     let guides = app.page_guides();
     let single = match app.selected_guides.as_slice() {
-        [i] => guides.get(*i).copied(),
+        [i] => guides.get(*i).cloned(),
         _ => None,
     };
     let Some(g) = single else {
@@ -1578,16 +1594,16 @@ fn page_size_list(app: &mut App, ui: &mut Ui, current: &str, size: Size) {
     ui.separator();
     let custom = crate::ui::dialogs::paper_name(size, &saved).is_none();
     if ui
-        .selectable_label(custom, tr("toolbar.custom_page"))
+        .iselectable(custom, "toolbar.custom_page")
         .clicked()
     {
         app.dialog = crate::ui::dialogs::Dialog::PageSize {
             width: size.width,
             height: size.height,
-            all_pages: app.page_size_all,
+            all_pages: app.settings.page_size_all,
         };
     }
-    if ui.button(tr("toolbar.edit_page_sizes")).clicked() {
+    if ui.ibutton("toolbar.edit_page_sizes").clicked() {
         app.dialog = crate::ui::dialogs::Dialog::Options;
         app.options_page = crate::ui::dialogs::OptionsPage::PageSize;
         ui.close();
@@ -1637,7 +1653,7 @@ pub fn page_bar(app: &mut App, ui: &mut Ui) {
     // Fit page to drawing, as Layout has it (#236); pale on an empty
     // page, or with All Pages on when no page has anything on it.
     let has_objects = |p: &tracedraw_core::Page| p.layers.iter().any(|l| !l.shapes.is_empty());
-    let has_objects = if app.page_size_all {
+    let has_objects = if app.settings.page_size_all {
         app.doc().pages.iter().any(has_objects)
     } else {
         app.doc().page(app.page).ok().is_some_and(has_objects)
@@ -1682,7 +1698,7 @@ pub fn page_bar(app: &mut App, ui: &mut Ui) {
             if ui
                 .add_sized(
                     Vec2::new(ui.available_width(), 24.0),
-                    egui::Button::new(tr("toolbar.autofit_page")),
+                    crate::ui::btn_icons::Ib::new("toolbar.autofit_page"),
                 )
                 .clicked()
             {
@@ -1700,7 +1716,7 @@ pub fn page_bar(app: &mut App, ui: &mut Ui) {
         )
     });
     if fitted {
-        app.autofit_pages(app.settings.fit_page_margin, app.page_size_all);
+        app.autofit_pages(app.settings.fit_page_margin, app.settings.page_size_all);
         app.fit_pending = true;
         egui::Popup::close_id(&ctx, popup_id);
     }
@@ -1708,14 +1724,12 @@ pub fn page_bar(app: &mut App, ui: &mut Ui) {
     let portrait = size.height >= size.width;
     if pic_button(ui, Pic::Portrait, &tr("dialog.portrait"), true, portrait).clicked() && !portrait
     {
-        resize_pages(app, Size::new(size.height, size.width));
-        app.fit_pending = true;
+        turn_pages(app, size);
     }
     if pic_button(ui, Pic::Landscape, &tr("dialog.landscape"), true, !portrait).clicked()
         && portrait
     {
-        resize_pages(app, Size::new(size.height, size.width));
-        app.fit_pending = true;
+        turn_pages(app, size);
     }
     sep(ui);
     if pic_button(
@@ -1723,22 +1737,22 @@ pub fn page_bar(app: &mut App, ui: &mut Ui) {
         Pic::AllPages,
         &tr("toolbar.all_pages_tip"),
         true,
-        app.page_size_all,
+        app.settings.page_size_all,
     )
     .clicked()
     {
-        app.page_size_all = true;
+        app.settings.page_size_all = true;
     }
     if pic_button(
         ui,
         Pic::CurrentPage,
         &tr("toolbar.current_page_tip"),
         true,
-        !app.page_size_all,
+        !app.settings.page_size_all,
     )
     .clicked()
     {
-        app.page_size_all = false;
+        app.settings.page_size_all = false;
     }
     sep(ui);
     ui.label(tr("toolbar.units_label"));
@@ -1755,14 +1769,9 @@ pub fn page_bar(app: &mut App, ui: &mut Ui) {
         .response
         .rich_tip(crate::ui::tips::keyed("toolbar.units"));
     app.units = u;
+    crate::ui::dimension_bar::drawing_scale_combo(app, ui, "page_drawing_scale");
     sep(ui);
-    tip_row(ui, Pic::Nudge, "toolbar.nudge_tip", |ui| {
-        if let Some(n) = distance(ui, app, app.nudge_mm, 84.0, Some(0.1)) {
-            if n > 0.0 {
-                app.nudge_mm = n;
-            }
-        }
-    });
+    nudge_part(app, ui);
     sep(ui);
     let dup = app.duplicate_offset;
     let mut new_dup = None;
@@ -1796,21 +1805,51 @@ pub fn page_bar(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// The nudge distances the arrow keys move the selection by: Nudge, then
+/// Super nudge (Shift) over Micro nudge (Ctrl), the values Document
+/// Options > Rulers sets, here with nothing selected and with objects
+/// selected so they change without opening the dialog (#2608).
+pub fn nudge_part(app: &mut App, ui: &mut Ui) {
+    tip_row(ui, Pic::Nudge, "toolbar.nudge_tip", |ui| {
+        if let Some(n) = distance(ui, app, app.nudge_mm, 84.0, Some(0.1)) {
+            if n > 0.0 {
+                app.nudge_mm = n;
+            }
+        }
+    });
+    let (sup, micro) = (app.settings.super_nudge_mm, app.settings.micro_nudge_mm);
+    let (mut new_sup, mut new_micro) = (None, None);
+    stacked(ui, |ui| {
+        tip_row(ui, Pic::SuperNudge, "toolbar.super_nudge_tip", |ui| {
+            new_sup = distance(ui, app, sup, 84.0, Some(0.1));
+        });
+        tip_row(ui, Pic::MicroNudge, "toolbar.micro_nudge_tip", |ui| {
+            new_micro = distance(ui, app, micro, 84.0, Some(0.01));
+        });
+    });
+    if let Some(v) = new_sup.filter(|v| *v > 0.0) {
+        app.settings.super_nudge_mm = v;
+    }
+    if let Some(v) = new_micro.filter(|v| *v > 0.0) {
+        app.settings.micro_nudge_mm = v;
+    }
+}
+
 /// Resize the current page, or every page when "all pages" is on, as one
 /// undo step.
+/// Portrait or Landscape on the property bar: the pages turned, the zoom
+/// and the page's centre on screen kept (#3434).
+pub fn turn_pages(app: &mut App, size: Size) {
+    app.keeping_page_centre(|app| resize_pages(app, Size::new(size.height, size.width)));
+}
+
 pub fn resize_pages(app: &mut App, size: Size) {
-    let pages: Vec<_> = if app.page_size_all {
+    let pages: Vec<_> = if app.settings.page_size_all {
         app.doc().pages.iter().map(|p| p.id).collect()
     } else {
         vec![app.page]
     };
-    let cmds: Vec<Command> = pages
-        .into_iter()
-        .map(|page| Command::ResizePage { page, size })
-        .collect();
-    if let Err(e) = app.engine.run_batch("Page Size", &cmds) {
-        app.status = e.to_string();
-    }
+    app.resize_pages_about_centre(&pages, size, "Page Size");
 }
 
 // ----- the object bar ---------------------------------------------------
@@ -1889,9 +1928,12 @@ fn selection_angle(app: &App) -> f64 {
 }
 
 /// Position, size, scale, rotation and mirroring of the selection.
-/// The rotation angle: the selection's own, turned about `refp` by what
-/// is typed or stepped, each arrow click or wheel turn on its own.
+/// The rotation angle: the selection's own, turned by what is typed or
+/// stepped, each arrow click or wheel turn on its own, about the centre of
+/// rotation the user moved, else about `refp` (#2478: a typed angle
+/// turned about the box's centre even with the centre of rotation moved).
 fn rotation_field(app: &mut App, ui: &mut Ui, refp: Point) -> egui::Response {
+    let refp = app.moved_rotation_center().unwrap_or(refp);
     let angle = selection_angle(app);
     let mut a = angle;
     let r = ui.add_sized(
@@ -1909,6 +1951,66 @@ fn rotation_field(app: &mut App, ui: &mut Ui, refp: Point) -> egui::Response {
         );
     }
     r
+}
+
+/// The scale that takes a selection `now` wide and high to the size
+/// typed, `to`. A side with no size (a horizontal line's height, a
+/// vertical line's width) cannot scale and stays as it is, so the other
+/// side can still be typed (#2762). `None` when nothing would change.
+pub(crate) fn size_scale(now: (f64, f64), to: (f64, f64)) -> Option<(f64, f64)> {
+    let axis = |old: f64, new: f64| -> Option<f64> {
+        if old <= 1e-9 {
+            Some(1.0)
+        } else if new > 1e-6 {
+            Some(new / old)
+        } else {
+            None
+        }
+    };
+    let f = (axis(now.0, to.0)?, axis(now.1, to.1)?);
+    ((f.0 - 1.0).abs() > 1e-12 || (f.1 - 1.0).abs() > 1e-12).then_some(f)
+}
+
+/// A percentage follows a single object's own axes. Several objects
+/// retain the property bar's relative page-axis scaling.
+fn percentage_scale_transform(app: &App, sx: f64, sy: f64, reference: Point) -> Option<Affine> {
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || sx <= 0.0
+        || sy <= 0.0
+        || !reference.x.is_finite()
+        || !reference.y.is_finite()
+    {
+        return None;
+    }
+    let shapes = app.selected_rc();
+    let scale = Affine::scale_non_uniform(sx, sy);
+    let linear = match shapes.as_slice() {
+        [shape] if sx != sy => {
+            let [a, b, c, d, _, _] = shape.transform.as_coeffs();
+            let basis = Affine::new([a, b, c, d, 0.0, 0.0]);
+            let (x, y) = tracedraw_core::document::axis_scale(basis);
+            let determinant = basis.determinant();
+            if !basis.as_coeffs().iter().all(|v| v.is_finite())
+                || !determinant.is_finite()
+                || determinant.abs() <= 1e-12 * x * y
+            {
+                return None;
+            }
+            basis * scale * basis.inverse()
+        }
+        _ => scale,
+    };
+    let transform =
+        Affine::translate(reference.to_vec2()) * linear * Affine::translate(-reference.to_vec2());
+    (transform.as_coeffs().iter().all(|v| v.is_finite())
+        && shapes.iter().all(|shape| {
+            (transform * shape.transform)
+                .as_coeffs()
+                .iter()
+                .all(|v| v.is_finite())
+        }))
+    .then_some(transform)
 }
 
 pub fn object_bar(app: &mut App, ui: &mut Ui) {
@@ -1952,8 +2054,11 @@ pub fn object_bar(app: &mut App, ui: &mut Ui) {
             }
         });
     });
-    // Scale factors (relative: the field shows 100% and applies the change).
-    let mut scale: Option<(f64, f64)> = None;
+    // Scale factors: one object shows how far it is scaled from the size
+    // it was drawn or imported at (#2693); several show 100%. A value
+    // typed scales the selection from what it shows.
+    let shown = app.scale_shown();
+    let mut scale: Option<Affine> = None;
     stacked(ui, |ui| {
         for horizontal in [true, false] {
             let key = if horizontal {
@@ -1961,9 +2066,10 @@ pub fn object_bar(app: &mut App, ui: &mut Ui) {
             } else {
                 "toolbar.scale_y"
             };
+            let now = if horizontal { shown.0 } else { shown.1 };
             crate::ui::tips::tip_over(ui, crate::ui::tips::keyed(key), |ui| {
                 row(ui, |ui| {
-                    let mut pct = 100.0f64;
+                    let mut pct = now;
                     let r = ui.add_sized(
                         [64.0, ROW],
                         crate::ui::field::NumField::new(&mut pct)
@@ -1971,42 +2077,60 @@ pub fn object_bar(app: &mut App, ui: &mut Ui) {
                             .fixed_decimals(1)
                             .suffix(" %"),
                     );
-                    if r.changed() && (pct - 100.0).abs() > 1e-9 && pct > 0.0 {
-                        let f = pct / 100.0;
-                        scale = Some(if locked {
+                    if r.changed() && (pct - now).abs() > 1e-9 && pct > 0.0 && now > 1e-9 {
+                        let f = pct / now;
+                        let (sx, sy) = if locked {
                             (f, f)
                         } else if horizontal {
                             (f, 1.0)
                         } else {
                             (1.0, f)
-                        });
+                        };
+                        scale = percentage_scale_transform(app, sx, sy, refp);
                     }
                 })
             });
         }
     });
-    if pic_button(
-        ui,
-        Pic::Lock(locked),
-        &tr("toolbar.lock_ratio"),
-        true,
-        locked,
-    )
-    .clicked()
-    {
-        app.scale_locked = !locked;
-    }
+    // The lock over the 100% button, which makes the size as it is now
+    // read 100% in the scale fields (#2761); stacked so the bar keeps its
+    // width.
+    stacked(ui, |ui| {
+        let w = btn().max(30.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW), Sense::click());
+        frame(ui, rect, resp.hovered(), locked);
+        draw_pic(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), Vec2::splat(ROW - 4.0)),
+            Pic::Lock(locked),
+            icon_color(true),
+        );
+        if resp.rich_tip(tr("toolbar.lock_ratio")).clicked() {
+            app.scale_locked = !locked;
+        }
+        if ui
+            .add_sized(
+                [w, ROW],
+                egui::Button::new(egui::RichText::new("100%").size(10.0))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            )
+            .rich_tip(crate::ui::tips::keyed("toolbar.scale_set_100"))
+            .clicked()
+        {
+            app.set_scale_as_100();
+        }
+    });
     if let Some((nw, nh)) = size {
-        if nw > 1e-6 && nh > 1e-6 && w > 1e-9 && h > 1e-9 {
-            scale = Some((nw / w, nh / h));
+        if let Some((sx, sy)) = size_scale((w, h), (nw, nh)) {
+            scale = Some(
+                Affine::translate(refp.to_vec2())
+                    * Affine::scale_non_uniform(sx, sy)
+                    * Affine::translate(-refp.to_vec2()),
+            );
         }
     }
-    if let Some((sx, sy)) = scale {
-        app.transform_selection(
-            Affine::translate(refp.to_vec2())
-                * Affine::scale_non_uniform(sx, sy)
-                * Affine::translate(-refp.to_vec2()),
-        );
+    if let Some(transform) = scale {
+        app.transform_selection(transform);
     }
     sep(ui);
     crate::ui::tips::tip_over(ui, crate::ui::tips::keyed("toolbar.rotation_angle"), |ui| {
@@ -2128,19 +2252,48 @@ pub(crate) fn parse_outline_width(text: &str, units: Units) -> Option<Option<f64
     })
 }
 
+/// The widest outline the wheel steps to, mm (what a typed width is
+/// held to).
+const OUTLINE_WHEEL_MAX_MM: f64 = 1000.0;
+
 /// The width the wheel steps to from `width` in the outline width list
 /// (no outline, hairline, then the widths of unit `u`): the next one up
-/// (wheel up) or down. `None` at the end of the list (#663).
+/// (wheel up) or down. Past the list's widest width the wheel goes on in
+/// steps of the list's last gap (16, 20, 24 pt and on), up to 1000 mm; it
+/// stopped at the widest (16 pt), so wider outlines had to be typed
+/// (#3050). `None` at the end (#663).
 pub(crate) fn outline_width_step(width: Option<f64>, up: bool, u: Units) -> Option<Option<f64>> {
     let hair = tracedraw_core::Stroke::HAIRLINE;
+    let presets = outline_width_presets(u);
     let list: Vec<Option<f64>> = [None, Some(hair)]
         .into_iter()
-        .chain(outline_width_presets(u).into_iter().map(Some))
+        .chain(presets.iter().copied().map(Some))
         .collect();
     // Where `width` falls among the list's widths (no outline below all).
     let key = |w: Option<f64>| w.map_or(-1.0, |w| w.max(hair));
     let at = key(width);
     let eps = 1e-9;
+    // Beyond the widest: a grid of the last gap, in the unit's own
+    // numbers so the steps read round.
+    let n = presets.len();
+    if n >= 2 {
+        let last = u.from_mm(presets[n - 1]);
+        let gap = last - u.from_mm(presets[n - 2]);
+        let v = u.from_mm(at.max(0.0));
+        let max = u.from_mm(OUTLINE_WHEEL_MAX_MM);
+        if gap > 0.0 && v > last - eps * last.max(1.0) {
+            let k = (v - last) / gap;
+            let on = (k - k.round()).abs() < 1e-6;
+            if up {
+                let next = last + gap * if on { k.round() + 1.0 } else { k.ceil() };
+                return (next <= max + 1e-9).then(|| Some(u.to_mm(next)));
+            }
+            let below = if on { k.round() - 1.0 } else { k.floor() };
+            if below >= 0.0 {
+                return Some(Some(u.to_mm(last + gap * below)));
+            }
+        }
+    }
     if up {
         list.into_iter().find(|w| key(*w) > at + eps)
     } else {
@@ -2160,6 +2313,38 @@ fn set_no_outline(app: &mut App) {
             stroke: None,
         });
     }
+}
+
+/// The rows of the outline width list: None, Hairline and the usual
+/// widths; returns the one clicked. A width and its unit stay on one row
+/// and the list grows wider than the box when they need it ("0.75 pt"
+/// broke in two in a narrow list, #2651).
+fn outline_width_rows(
+    app: &App,
+    ui: &mut Ui,
+    width: Option<f64>,
+    mixed: bool,
+) -> Option<Option<f64>> {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    let mut picked = None;
+    if ui
+        .iselectable(!mixed && width.is_none(), "toolbar.none")
+        .clicked()
+    {
+        picked = Some(None);
+    }
+    if ui.iselectable(false, "toolbar.hairline").clicked() {
+        picked = Some(Some(tracedraw_core::Stroke::HAIRLINE));
+    }
+    for w in outline_width_presets(app.outline_units()) {
+        if ui
+            .selectable_label(false, outline_text(app, Some(w)))
+            .clicked()
+        {
+            picked = Some(Some(w));
+        }
+    }
+    picked
 }
 
 /// The outline width: a box typed into (Enter or leaving it applies, Esc
@@ -2196,6 +2381,7 @@ fn outline_width_box(
                     .desired_width(72.0),
             )
             .rich_tip(tr("toolbar.outline_width"));
+        crate::ui::field::select_all_when_focused(ui, &resp, stored.is_none(), &buf);
         if resp.has_focus() {
             ui.data_mut(|d| d.insert_temp(id, buf.clone()));
         } else if stored.is_some() || resp.lost_focus() {
@@ -2205,8 +2391,10 @@ fn outline_width_box(
                 picked = parse_outline_width(&buf, app.outline_units());
             }
         }
-        let (arrow_rect, arrow) =
-            ui.allocate_exact_size(egui::vec2(16.0, resp.rect.height()), egui::Sense::click());
+        let (arrow_rect, arrow) = ui.allocate_exact_size(
+            egui::vec2(16.0, resp.rect.height()),
+            egui::Sense::click_and_drag(),
+        );
         let arrow = arrow.rich_tip(crate::ui::tips::pair(
             "toolbar.outline_width",
             "toolbar.outline_widths_desc",
@@ -2232,9 +2420,42 @@ fn outline_width_box(
             egui::Popup::toggle_id(&ctx, popup_id);
         }
         crate::ui::keynav::list_button_keys(&ctx, &arrow, popup_id);
-        resp.rect.union(arrow_rect)
+        (resp.rect.union(arrow_rect), arrow)
     });
-    let anchor = inner.inner;
+    let (anchor, arrow) = inner.inner;
+    // A drag left or right (down or up) on the arrow or on the pen picture
+    // before the box slides the width through the list, a step every few
+    // pixels, as on the other number fields (#3862, #1303).
+    let drag_id = id.with("drag");
+    let apart = crate::ui::field::take_label_drag(ui, anchor).filter(|d| *d != egui::Vec2::ZERO);
+    let dragged = arrow.dragged() && !crate::ui::overflow::finger_sliding(&ctx);
+    if dragged || apart.is_some() {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        let d = apart.unwrap_or_default() + if dragged { arrow.drag_delta() } else { egui::Vec2::ZERO };
+        let acc = ui.data(|m| m.get_temp::<f32>(drag_id)).unwrap_or(0.0) + d.x - d.y;
+        let steps = (acc / crate::ui::field::DRAG_PX_PER_STEP).trunc() as i32;
+        ui.data_mut(|m| {
+            m.insert_temp(
+                drag_id,
+                acc - steps as f32 * crate::ui::field::DRAG_PX_PER_STEP,
+            )
+        });
+        if steps != 0 {
+            ui.data_mut(|d| d.remove::<String>(id));
+            let mut w = width;
+            for _ in 0..steps.unsigned_abs().min(64) {
+                match outline_width_step(w, steps > 0, app.outline_units()) {
+                    Some(next) => w = next,
+                    None => break,
+                }
+            }
+            if w != width {
+                picked = Some(w);
+            }
+        }
+    } else {
+        ui.data_mut(|m| m.remove::<f32>(drag_id));
+    }
     // The wheel over the closed list: the next width up or down, one step
     // per notch (#663). An event of a notch or more is one step whatever
     // its size (browsers send a notch as 100 points or 3 lines); parts of
@@ -2270,22 +2491,8 @@ fn outline_width_box(
             egui::ScrollArea::vertical()
                 .max_height(400.0)
                 .show(ui, |ui| {
-                    if ui
-                        .selectable_label(!mixed && width.is_none(), tr("toolbar.none"))
-                        .clicked()
-                    {
-                        picked = Some(None);
-                    }
-                    if ui.selectable_label(false, tr("toolbar.hairline")).clicked() {
-                        picked = Some(Some(tracedraw_core::Stroke::HAIRLINE));
-                    }
-                    for w in outline_width_presets(app.outline_units()) {
-                        if ui
-                            .selectable_label(false, outline_text(app, Some(w)))
-                            .clicked()
-                        {
-                            picked = Some(Some(w));
-                        }
+                    if let Some(p) = outline_width_rows(app, ui, width, mixed) {
+                        picked = Some(p);
                     }
                     crate::ui::keynav::scroll_into_view(ui);
                 });
@@ -2303,7 +2510,14 @@ pub fn outline_part(app: &mut App, ui: &mut Ui) {
     // The first object's outline; values that differ across the selection
     // show empty. Each control changes only its own value on each object.
     let first = app.first_paint_target();
-    let stroke = first.as_ref().and_then(|s| s.stroke.clone());
+    // Nothing selected (a drawing tool): the outline new objects get, set
+    // here before drawing (#1892).
+    let defaults = app.selection.is_empty();
+    let stroke = if defaults {
+        app.default_stroke()
+    } else {
+        first.as_ref().and_then(|s| s.stroke.clone())
+    };
     let mix = app.selection_stroke_mix();
     label_pic(ui, Pic::Pen, &tr("toolbar.outline_width"));
     let width = stroke.as_ref().map(|s| s.width);
@@ -2346,6 +2560,14 @@ pub fn outline_part(app: &mut App, ui: &mut Ui) {
                     .selectable_label(dash_shown && dash.as_slice() == d, dash_label(d))
                     .clicked()
                 {
+                    if defaults {
+                        let mut st = stroke.clone().unwrap_or_default();
+                        st.set_dash(d);
+                        app.request_default_change(crate::defaults::DefaultChange::Outline(Some(
+                            st,
+                        )));
+                        continue;
+                    }
                     // Each object (each one in a group too) keeps the
                     // rest of its own outline.
                     let cmds: Vec<Command> = app
@@ -2353,7 +2575,8 @@ pub fn outline_part(app: &mut App, ui: &mut Ui) {
                         .iter()
                         .filter_map(|s| {
                             let mut st = s.stroke.clone()?;
-                            st.dash = d.to_vec();
+                            // Round dots take round caps (#3404).
+                            st.set_dash(d);
                             Some(Command::SetStroke {
                                 shapes: vec![s.id],
                                 stroke: Some(st),
@@ -2366,7 +2589,7 @@ pub fn outline_part(app: &mut App, ui: &mut Ui) {
                 }
             }
             ui.separator();
-            if ui.button(tr("docker.edit_line_style")).clicked() {
+            if ui.ibutton("docker.edit_line_style").clicked() {
                 crate::ui::line_style::request(ui);
             }
         })
@@ -2406,6 +2629,18 @@ pub fn outline_part(app: &mut App, ui: &mut Ui) {
                     .selectable_label(shown && current == a, arrow_label(&a))
                     .clicked()
                 {
+                    if defaults {
+                        let mut st = stroke.clone().unwrap_or_default();
+                        if start {
+                            st.start_arrow = a.clone();
+                        } else {
+                            st.end_arrow = a.clone();
+                        }
+                        app.request_default_change(crate::defaults::DefaultChange::Outline(Some(
+                            st,
+                        )));
+                        continue;
+                    }
                     // Each object (each one in a group too) keeps the
                     // rest of its own outline.
                     let cmds: Vec<Command> = app
@@ -2447,6 +2682,8 @@ pub(crate) const DASHES: &[&[f64]] = &[
     &[8.0, 3.0],
     &[6.0, 2.0, 1.0, 2.0],
     &[6.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+    // Round dots (#3404): dashes of no length with round caps.
+    &tracedraw_core::Stroke::ROUND_DOTS,
 ];
 
 pub(crate) fn dash_label(d: &[f64]) -> String {
@@ -2457,7 +2694,12 @@ pub(crate) fn dash_label(d: &[f64]) -> String {
     let mut s = String::new();
     for (i, v) in d.iter().cycle().take(d.len() * 3).enumerate() {
         let n = (*v / 2.0).round().clamp(1.0, 4.0) as usize;
-        let c = if i % 2 == 0 { '\u{2015}' } else { ' ' };
+        let c = match (i % 2 == 0, *v <= 0.0) {
+            // A dash of no length is a round dot (#3404).
+            (true, true) => '\u{2022}',
+            (true, false) => '\u{2015}',
+            _ => ' ',
+        };
         for _ in 0..n {
             s.push(c);
         }
@@ -2509,11 +2751,7 @@ pub fn ellipse_part(app: &mut App, ui: &mut Ui) {
         Some(a) if a.pie => 1,
         Some(_) => 2,
     };
-    let mut arc = current.unwrap_or(tracedraw_core::EllipseArc {
-        start_deg: 90.0,
-        end_deg: 90.0,
-        pie: true,
-    });
+    let mut arc = current.unwrap_or(crate::app::DEFAULT_ELLIPSE_ARC);
     let mut new = current;
     for (i, pic, key) in [
         (0, Pic::Ellipse, "toolbar.ellipse_tip"),
@@ -2571,6 +2809,59 @@ pub fn ellipse_part(app: &mut App, ui: &mut Ui) {
     {
         std::mem::swap(&mut arc.start_deg, &mut arc.end_deg);
         new = Some(arc);
+        // New pies and arcs keep their angles as typed, now the other
+        // way round (Options > Tools > Ellipse, #1436).
+        app.settings.ellipse_clockwise = !app.settings.ellipse_clockwise;
+    }
+    // A pie's inner radius makes it a ring sector, a thick arc.
+    let ring_on = mode == 1;
+    let mut inner = (arc.inner * 100.0).round();
+    let r = ui
+        .add_enabled(
+            ring_on,
+            crate::ui::field::NumField::new(&mut inner)
+                .range(0.0..=99.0)
+                .speed(1.0)
+                .prefix(tr("toolbar.arc_inner_prefix"))
+                .suffix(" %"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "toolbar.arc_inner",
+            "toolbar.arc_inner_desc",
+        ));
+    if ring_on && r.changed() {
+        arc.inner = (inner / 100.0).clamp(0.0, 0.99);
+        new = Some(arc);
+    }
+    // Divide into Slices (#4209): the selected ellipses or pies into
+    // that many equal wedges.
+    if !selected.is_empty() {
+        let id = egui::Id::new("divide_slices_count");
+        let mut n: u32 = ui.data_mut(|d| d.get_temp(id)).unwrap_or(4);
+        let r = ui
+            .add(
+                crate::ui::field::NumField::new(&mut n)
+                    .range(2..=crate::slices::MAX_PARTS)
+                    .width(44.0),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "toolbar.slices",
+                "toolbar.slices_desc",
+            ));
+        if r.changed() {
+            ui.data_mut(|d| d.insert_temp(id, n));
+        }
+        if ui
+            .add_enabled(app.can_divide_slices(), crate::ui::btn_icons::Ib::new("toolbar.slices"))
+            .rich_tip(crate::ui::tips::pair(
+                "toolbar.slices",
+                "toolbar.slices_desc",
+            ))
+            .clicked()
+        {
+            app.divide_into_slices(n.clamp(2, crate::slices::MAX_PARTS));
+            return;
+        }
     }
     if new != current {
         app.ellipse_arc = new;
@@ -2625,6 +2916,7 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
         f64,
         Option<u32>,
         f64,
+        f64,
     );
     let selected: Vec<Sel> = app
         .selected_rc()
@@ -2636,7 +2928,8 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
                 sharpness,
                 complex,
                 twist,
-            } => Some((s.id, *rect, *points, *sharpness, *complex, *twist)),
+                bend,
+            } => Some((s.id, *rect, *points, *sharpness, *complex, *twist, *bend)),
             _ => None,
         })
         .collect();
@@ -2695,6 +2988,7 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
                         sharpness: 0.0,
                         complex: Some(k),
                         twist: 0.0,
+                        bend: 0.0,
                     },
                 })
                 .collect();
@@ -2743,7 +3037,7 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
         let cmds: Vec<Command> = selected
             .iter()
             .filter(|s| s.4.is_none())
-            .map(|(id, rect, _, old, _, twist)| Command::SetShapeKind {
+            .map(|(id, rect, _, old, _, twist, bend)| Command::SetShapeKind {
                 shape: *id,
                 kind: ShapeKind::Polygon {
                     rect: *rect,
@@ -2754,8 +3048,10 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
                         0.0
                     },
                     complex: None,
-                    // A twisted star keeps its turn.
+                    // A twisted star keeps its turn, and bent sides
+                    // their bend (#2451).
                     twist: *twist,
+                    bend: *bend,
                 },
             })
             .collect();
@@ -2764,6 +3060,22 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
                 app.status = e.to_string();
             }
         }
+    }
+    // Divide into Triangles (#4210): the selected polygons or stars into
+    // one triangle per side, to the centre.
+    if !selected.is_empty()
+        && ui
+            .add_enabled(
+                app.can_divide_triangles(),
+                crate::ui::btn_icons::Ib::new("toolbar.triangles"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "toolbar.triangles",
+                "toolbar.triangles_desc",
+            ))
+            .clicked()
+    {
+        app.divide_into_triangles();
     }
 }
 
@@ -2830,6 +3142,73 @@ pub fn char_offset_part(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// The character width (#2190) and the Superscript and Subscript buttons
+/// (#2164) of the characters being edited, as [`char_offset_part`]
+/// finds them: the Shape tool's chosen character nodes, else every
+/// character of the selected texts. A click on the lit button puts the
+/// characters back on the baseline. Each change is one undo step.
+pub fn char_width_position_part(app: &mut App, ui: &mut Ui) {
+    use tracedraw_core::TextPosition;
+    let Some((mut width, position)) = app.char_width_position() else {
+        return;
+    };
+    let w0 = width;
+    crate::ui::tips::tip_over(ui, crate::ui::tips::keyed("docker.char_width"), |ui| {
+        crate::ui::text_docker::char_width_icon(ui);
+        ui.add_sized(
+            [72.0, ROW + 4.0],
+            crate::ui::field::NumField::new(&mut width)
+                .range(crate::ui::text_docker::CHAR_WIDTH_RANGE)
+                .max_decimals(1)
+                .suffix(" %"),
+        );
+    });
+    if (width - w0).abs() > 1e-9 {
+        app.set_char_attrs("Character Width", move |sp| sp.width_pct = width);
+    }
+    for (p, valign, key) in [
+        (
+            TextPosition::Superscript,
+            egui::Align::TOP,
+            "docker.superscript",
+        ),
+        (
+            TextPosition::Subscript,
+            egui::Align::BOTTOM,
+            "docker.subscript",
+        ),
+    ] {
+        let on = position == p;
+        // An X with a small 2 raised or lowered beside it, laid out so no
+        // font needs the superscript or subscript digit.
+        let color = ui.visuals().text_color();
+        let mut label = egui::text::LayoutJob::default();
+        label.append(
+            "X",
+            0.0,
+            egui::TextFormat::simple(egui::FontId::proportional(13.0), color),
+        );
+        label.append(
+            "2",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(8.0),
+                color,
+                valign,
+                ..Default::default()
+            },
+        );
+        if ui
+            .add_sized([28.0, ROW + 4.0], egui::Button::selectable(on, label))
+            .rich_tip(crate::ui::tips::keyed(key))
+            .clicked()
+        {
+            let target = if on { TextPosition::Normal } else { p };
+            app.set_char_attrs("Character Position", move |sp| sp.position = target);
+        }
+    }
+}
+
 /// A change the rectangle part of the bar makes to corners.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CornerEdit {
@@ -2838,6 +3217,8 @@ pub enum CornerEdit {
     Size(usize, f64),
     /// Relative corner scaling on or off.
     Scaling(bool),
+    /// Every edge's bow, 0 straight to 1 a quarter circle (#2188).
+    Bulge(f64),
 }
 
 impl CornerEdit {
@@ -2854,6 +3235,14 @@ impl CornerEdit {
                 }
             }
             CornerEdit::Scaling(relative) => c.fixed = !relative,
+            CornerEdit::Bulge(v) => {
+                let v = if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                c.bulge = [v; 4];
+            }
         }
         c
     }
@@ -2891,6 +3280,7 @@ pub fn edit_corners(app: &mut App, edit: CornerEdit) {
         CornerEdit::Kind(_) => "Corner Style",
         CornerEdit::Size(..) => "Corner Radius",
         CornerEdit::Scaling(_) => "Corner Scaling",
+        CornerEdit::Bulge(_) => "Edge Bulge",
     };
     if let Err(e) = app.engine.run_batch(label, &cmds) {
         app.status = e.to_string();
@@ -2975,6 +3365,35 @@ pub fn rectangle_part(app: &mut App, ui: &mut Ui) {
     .clicked()
     {
         edit = Some(CornerEdit::Scaling(!relative));
+    }
+    // The edges' bow (#2188): a share of a quarter circle, the largest
+    // edge's when they differ; the Shape tool's edge handles bow one.
+    // Shown with the Rectangle and Shape tools, or once a rectangle
+    // bows, so the Pick tool's full bar keeps its room.
+    let show_bulge = matches!(
+        app.tool,
+        crate::tools::Tool::Rectangle | crate::tools::Tool::Shape
+    ) || current.has_bulge();
+    if !show_bulge {
+        if let Some(e) = edit {
+            edit_corners(app, e);
+        }
+        return;
+    }
+    sep(ui);
+    let mut bulge = ((0..4).map(|i| current.edge_bulge(i)).fold(0.0, f64::max) * 100.0).round();
+    ui.label(egui::RichText::new(tr("toolbar.edge_bulge_short")).size(12.0));
+    if ui
+        .add(
+            crate::ui::field::NumField::new(&mut bulge)
+                .range(0.0..=100.0)
+                .suffix(" %")
+                .width(44.0),
+        )
+        .rich_tip(crate::ui::tips::keyed("toolbar.edge_bulge"))
+        .changed()
+    {
+        edit = Some(CornerEdit::Bulge(bulge / 100.0));
     }
     if let Some(e) = edit {
         edit_corners(app, e);
@@ -3207,23 +3626,9 @@ pub fn arrange_part(app: &mut App, ui: &mut Ui) -> bool {
             Shaping::Boundary,
             false,
         ),
-        (
-            Pic::Divide,
-            "menu.object.divide",
-            "docker.divide_hint",
-            Shaping::Divide,
-            true,
-        ),
-        (
-            Pic::Combine,
-            "menu.object.exclude",
-            "docker.exclude_hint",
-            Shaping::Exclude,
-            true,
-        ),
     ] {
         let on = if need_many {
-            op.ready(shapes.len())
+            app.shaping_ready(op)
         } else {
             !shapes.is_empty()
         };
@@ -3291,7 +3696,7 @@ fn wrap_style_list(app: &mut App, ui: &mut Ui) {
             // the offset, greyed out while nothing wraps (typing one
             // would turn wrapping back on).
             ui.label(egui::RichText::new(tr("context.wrap_style")).strong());
-            if ui.selectable_label(!on, tr("context.wrap_none")).clicked() && on {
+            if ui.iselectable(!on, "context.wrap_none").clicked() && on {
                 let shapes = app.selection.clone();
                 app.run(tracedraw_core::Command::SetWrapText {
                     shapes,
@@ -3342,9 +3747,11 @@ pub fn wrap_offset_field(app: &mut App, ui: &mut Ui, offset: f64) {
     });
 }
 
-/// Wrap Paragraph Text, To Front and To Back of the layer and Convert to
-/// Curves, for the selected objects.
-pub fn order_part(app: &mut App, ui: &mut Ui) {
+/// Wrap Paragraph Text and its list of wrap styles, for the selected
+/// objects: on every object's bar, so that paragraph text alone, a
+/// picture alone or any one object shows it, not only a mixed selection
+/// (#2620, discussion #2618).
+pub fn wrap_part(app: &mut App, ui: &mut Ui) {
     let wrap = app.selected_rc().iter().any(|s| s.wrap_text);
     if pic_button(
         ui,
@@ -3362,6 +3769,12 @@ pub fn order_part(app: &mut App, ui: &mut Ui) {
         });
     }
     wrap_style_list(app, ui);
+}
+
+/// Wrap Paragraph Text, To Front and To Back of the layer and Convert to
+/// Curves, for the selected objects.
+pub fn order_part(app: &mut App, ui: &mut Ui) {
+    wrap_part(app, ui);
     if pic_button(ui, Pic::ToFront, &tr("toolbar.to_front"), true, false).clicked() {
         app.order_page(true);
     }
@@ -3386,6 +3799,116 @@ pub fn order_part(app: &mut App, ui: &mut Ui) {
 mod tests {
     use super::*;
     use tracedraw_core::geometry::Rect as R;
+
+    /// A horizontal line has no height and a vertical one no width: the
+    /// other side typed on the bar still sizes it (#2762).
+    #[test]
+    fn a_straight_line_takes_the_size_typed_on_its_long_side() {
+        assert_eq!(size_scale((50.0, 0.0), (100.0, 0.0)), Some((2.0, 1.0)));
+        assert_eq!(size_scale((0.0, 40.0), (0.0, 10.0)), Some((1.0, 0.25)));
+        // Its missing side typed does nothing; nor does the same size.
+        assert_eq!(size_scale((50.0, 0.0), (50.0, 30.0)), None);
+        assert_eq!(size_scale((50.0, 20.0), (50.0, 20.0)), None);
+        // A side typed as nothing is refused.
+        assert_eq!(size_scale((50.0, 20.0), (0.0, 20.0)), None);
+        assert_eq!(size_scale((50.0, 20.0), (25.0, 40.0)), Some((0.5, 2.0)));
+    }
+
+    #[test]
+    fn single_object_scale_transform_rejects_invalid_matrices_and_values() {
+        let mut app = App::headless();
+        let kind = ShapeKind::Rect {
+            rect: R::new(0.0, 0.0, 40.0, 20.0),
+            radius: 0.0,
+            corners: None,
+        };
+        let id = app.new_shape(kind.clone()).expect("rectangle");
+        app.select(vec![id]);
+        for (sx, sy) in [
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (f64::NAN, 1.0),
+            (2.0, f64::INFINITY),
+        ] {
+            assert!(percentage_scale_transform(&app, sx, sy, Point::ZERO).is_none());
+        }
+        assert!(percentage_scale_transform(&app, 2.0, 1.0, Point::new(f64::NAN, 0.0)).is_none());
+        for transform in [
+            Affine::new([1.0, 1.0, 1.0, 1.0, 0.0, 0.0]),
+            Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            Affine::scale_non_uniform(f64::MAX, 1.0),
+        ] {
+            let id = app
+                .new_shape_styled(kind.clone(), |s| s.transform = transform)
+                .expect("rectangle");
+            app.select(vec![id]);
+            let before = app.engine.history_labels().0.len();
+            assert!(percentage_scale_transform(&app, 2.0, 1.0, Point::ZERO).is_none());
+            assert_eq!(app.engine.history_labels().0.len(), before);
+        }
+    }
+
+    /// A bar button that cannot run now is drawn greyed but plain to see
+    /// in every theme: on the Dark theme the Shape tool's node buttons,
+    /// with no node chosen, were drawn in the panels' line colour, darker
+    /// than the bar (#2065).
+    #[test]
+    fn greyed_bar_icons_stand_out_from_the_bar_in_every_theme() {
+        fn luminance(c: egui::Color32) -> f32 {
+            let f = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        }
+        fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+        let ctx = crate::theme::ui_context();
+        for theme in crate::theme::Theme::ALL {
+            crate::theme::set_theme(theme);
+            let (off, on, bar) = (icon_color(false), icon_color(true), Tokens::panel());
+            assert_eq!(off, Tokens::icon_off(), "{theme:?}");
+            assert!(contrast(off, bar) >= 1.5, "{theme:?}: {off:?} on {bar:?}");
+            // Still apart from the buttons that can run.
+            assert_ne!(off, on, "{theme:?}");
+            // The button paints its picture in that colour.
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                pic_button(ui, Pic::BreakCurve, "Break", false, false);
+            });
+            out.textures_delta.clear();
+            fn collect(s: &epaint::Shape, out: &mut Vec<egui::Color32>) {
+                match s {
+                    epaint::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                    epaint::Shape::Path(p) => {
+                        out.push(p.fill);
+                        if let epaint::ColorMode::Solid(c) = p.stroke.color {
+                            out.push(c);
+                        }
+                    }
+                    epaint::Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+                    epaint::Shape::Circle(c) => out.extend([c.fill, c.stroke.color]),
+                    epaint::Shape::Rect(r) => out.extend([r.fill, r.stroke.color]),
+                    _ => {}
+                }
+            }
+            let mut colours = Vec::new();
+            for c in &out.shapes {
+                collect(&c.shape, &mut colours);
+            }
+            assert!(colours.contains(&off), "{theme:?}: {colours:?}");
+            assert!(
+                !colours.contains(&Tokens::border()) || Tokens::border() == off,
+                "{theme:?}"
+            );
+        }
+        crate::theme::set_theme(crate::theme::Theme::Light);
+    }
 
     /// The size and position fields show the decimals a value needs, at
     /// least one and up to the drawing precision, with no trailing zeros:
@@ -3571,6 +4094,21 @@ mod tests {
         // One undo step a click.
         app.undo();
         assert!((selection_angle(&app) - 3.0).abs() < 1e-6);
+        // With the centre of rotation moved to a corner, the arrow turns
+        // the object about that corner, which stays put (#2478).
+        let corner = |app: &App| {
+            app.doc().shape_on_page(id).expect("rect").transform * Point::new(10.0, 10.0)
+        };
+        let before = corner(&app);
+        app.set_pivot(before);
+        click(&mut app, up);
+        assert!(
+            (selection_angle(&app) - 4.0).abs() < 1e-6,
+            "{}",
+            selection_angle(&app)
+        );
+        let after = corner(&app);
+        assert!((after - before).hypot() < 1e-6, "{before:?} -> {after:?}");
     }
 
     /// #1331: the sharpness box takes a negative value, which inverts the
@@ -3586,6 +4124,7 @@ mod tests {
                 sharpness: 0.5,
                 complex: None,
                 twist: 0.0,
+                bend: 0.0,
             })
             .expect("star");
         app.select(vec![id]);
@@ -3711,6 +4250,43 @@ mod tests {
     /// The page bar draws with its Fit page to drawing button on a page
     /// with objects and on an empty one (where the button is pale), and
     /// the icon is on the 16-grid like the others (#236).
+    /// #3450: the page bar (nothing selected) has the drawing scale
+    /// beside Units, as the scale is the whole drawing's; it was only on
+    /// the Dimension tools' bar.
+    #[test]
+    fn the_page_bar_shows_the_drawing_scale() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let p = crate::drawing_scale::PRESETS
+            .iter()
+            .find(|p| p.label == "1:100")
+            .copied()
+            .expect("1:100");
+        app.set_drawing_scale_preset(&p);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(3000.0, 60.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.horizontal(|ui| page_bar(&mut app, ui));
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        fn walk(s: &egui::Shape, texts: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                _ => {}
+            }
+        }
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
+        assert!(texts.iter().any(|t| t == "1:100"), "{texts:?}");
+        assert!(texts.contains(&tr("dimension.drawing_scale")), "{texts:?}");
+    }
+
     #[test]
     fn the_page_bar_draws_with_its_fit_page_button() {
         let ctx = crate::theme::ui_context();
@@ -3827,7 +4403,7 @@ mod tests {
         let mut app = App::headless();
         app.add_page();
         let depth = app.engine.history_labels().0.len();
-        app.page_size_all = true;
+        app.settings.page_size_all = true;
         resize_pages(&mut app, Size::new(100.0, 50.0));
         assert!(app
             .doc()
@@ -3835,7 +4411,7 @@ mod tests {
             .iter()
             .all(|p| p.size == Size::new(100.0, 50.0)));
         assert_eq!(app.engine.history_labels().0.len(), depth + 1);
-        app.page_size_all = false;
+        app.settings.page_size_all = false;
         resize_pages(&mut app, Size::new(70.0, 70.0));
         let sizes: Vec<Size> = app.doc().pages.iter().map(|p| p.size).collect();
         assert_eq!(
@@ -3871,14 +4447,98 @@ mod tests {
             let mid = (p[1] + p[2]) / 2.0;
             assert_eq!(outline_width_step(Some(mid), true, u), Some(Some(p[2])));
             assert_eq!(outline_width_step(Some(mid), false, u), Some(Some(p[1])));
-            // At the widest it stays.
+            // Past the widest it goes on in steps of the last gap, and
+            // back down the same way to the list (#3050).
             let last = *p.last().expect("widths");
-            assert_eq!(outline_width_step(Some(last), true, u), None);
-            assert_eq!(
-                outline_width_step(Some(last * 3.0), false, u),
-                Some(Some(last))
+            let gap = u.from_mm(last) - u.from_mm(p[p.len() - 2]);
+            let up1 = outline_width_step(Some(last), true, u)
+                .flatten()
+                .expect("a step past the widest");
+            assert!(
+                (u.from_mm(up1) - (u.from_mm(last) + gap)).abs() < 1e-9,
+                "{u:?}"
             );
+            let up2 = outline_width_step(Some(up1), true, u)
+                .flatten()
+                .expect("on");
+            assert!((u.from_mm(up2) - (u.from_mm(last) + 2.0 * gap)).abs() < 1e-9);
+            assert_eq!(outline_width_step(Some(up1), false, u), Some(Some(last)));
+            // Off the grid: the grid step above or below.
+            let off = u.to_mm(u.from_mm(last) + 1.5 * gap);
+            let a = outline_width_step(Some(off), true, u)
+                .flatten()
+                .expect("up");
+            assert!((a - up2).abs() < 1e-9);
+            let b = outline_width_step(Some(off), false, u)
+                .flatten()
+                .expect("down");
+            assert!((b - up1).abs() < 1e-9);
+            // At 1000 mm it stops.
+            assert_eq!(outline_width_step(Some(1000.0), true, u), None);
         }
+        // In points: 16, then 20 and 24 pt.
+        let pt = Units::Points;
+        let p20 = outline_width_step(Some(pt.to_mm(16.0)), true, pt).flatten();
+        assert!((pt.from_mm(p20.expect("20 pt")) - 20.0).abs() < 1e-9);
+    }
+
+    /// Object > Thicker Outline and Thinner Outline step the selection's
+    /// outline through the width list as the wheel does (#2905), keep its
+    /// colour, give an object without an outline a hairline and stop at
+    /// the hairline going down.
+    #[test]
+    fn outline_width_commands_step_the_selection() {
+        let mut app = App::headless();
+        app.set_outline_units(Units::Points);
+        let id = app
+            .new_shape(tracedraw_core::document::ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 40.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.run(tracedraw_core::Command::SetStroke {
+            shapes: vec![id],
+            stroke: None,
+        });
+        app.select(vec![id]);
+        let width = |app: &App| {
+            app.doc()
+                .find_shape(id)
+                .expect("rect")
+                .stroke
+                .as_ref()
+                .map(|s| s.width)
+        };
+        app.step_outline_width(true);
+        assert_eq!(width(&app), Some(tracedraw_core::Stroke::HAIRLINE));
+        let red = tracedraw_core::Color::rgb8(200, 0, 0);
+        let mut k = app.doc().find_shape(id).expect("rect").stroke.clone().expect("outline");
+        k.color = red;
+        app.run(tracedraw_core::Command::SetStroke {
+            shapes: vec![id],
+            stroke: Some(k),
+        });
+        let mut w = width(&app);
+        for _ in 0..4 {
+            app.step_outline_width(true);
+            let next = outline_width_step(w, true, Units::Points).expect("a step");
+            assert_eq!(width(&app), next);
+            w = next;
+        }
+        assert_eq!(
+            app.doc().find_shape(id).expect("rect").stroke.as_ref().map(|s| s.color),
+            Some(red),
+            "its colour kept"
+        );
+        for _ in 0..20 {
+            app.step_outline_width(false);
+        }
+        assert_eq!(width(&app), Some(tracedraw_core::Stroke::HAIRLINE), "down to a hairline");
+        // Nothing selected: nothing changes.
+        app.select(Vec::new());
+        app.step_outline_width(true);
+        assert_eq!(width(&app), Some(tracedraw_core::Stroke::HAIRLINE));
     }
 
     /// The outline width box in a property bar longer than the window:
@@ -3940,6 +4600,16 @@ mod tests {
         let start = run(&mut app, Vec::new());
         assert!(start.is_positive(), "{start:?}");
         run(&mut app, vec![egui::Event::PointerMoved(start.center())]);
+        // Clicked into: on a bar the wheel steps only the box clicked
+        // into (#3589).
+        let click = |pressed| egui::Event::PointerButton {
+            pos: start.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut app, vec![click(true)]);
+        run(&mut app, vec![click(false)]);
         for k in 1..=5 {
             run(
                 &mut app,
@@ -3959,6 +4629,117 @@ mod tests {
                 );
             }
             assert_eq!(width(&app), Some(p[6 - k]), "notch {k}");
+        }
+    }
+
+    /// A drag right on the outline width box's arrow slides the width up
+    /// through the list, a drag left back down, as on the number fields
+    /// (#3862).
+    #[test]
+    fn a_drag_on_the_outline_width_arrow_slides_the_width() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: R::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![id]);
+        let p = outline_width_presets(app.outline_units());
+        app.apply_outline_width(p[4]);
+        let width = |app: &App| {
+            app.doc()
+                .find_shape(id)
+                .and_then(|s| s.stroke.as_ref().map(|s| s.width))
+                .unwrap_or_default()
+        };
+        let clock = std::cell::Cell::new(0.0f64);
+        let run = |app: &mut App, events: Vec<egui::Event>| -> egui::Rect {
+            let mut box_id = egui::Id::NULL;
+            clock.set(clock.get() + 1.0 / 60.0);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 300.0),
+                    )),
+                    events,
+                    time: Some(clock.get()),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        box_id = ui.make_persistent_id("outline_width_box");
+                        outline_part(app, ui);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            ctx.read_response(box_id)
+                .map(|r| r.rect)
+                .unwrap_or(egui::Rect::NOTHING)
+        };
+        for _ in 0..3 {
+            run(&mut app, Vec::new());
+        }
+        let field = run(&mut app, Vec::new());
+        assert!(field.is_positive(), "{field:?}");
+        let at = egui::pos2(field.right() + 8.0, field.center().y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let before = width(&app);
+        run(&mut app, vec![egui::Event::PointerMoved(at)]);
+        run(&mut app, vec![button(at, true)]);
+        for k in 1..=6 {
+            run(
+                &mut app,
+                vec![egui::Event::PointerMoved(at + egui::vec2(6.0 * k as f32, 0.0))],
+            );
+        }
+        let end = at + egui::vec2(36.0, 0.0);
+        run(&mut app, vec![button(end, false)]);
+        let up = width(&app);
+        assert!(up > before, "{before} -> {up}");
+    }
+
+    /// The outline width list keeps each width and its unit on one row,
+    /// however narrow the list (#2651: with short words for None and
+    /// Hairline, as in Chinese, "0.75 pt" broke in two).
+    #[test]
+    fn the_outline_width_list_keeps_a_width_on_one_row() {
+        let ctx = crate::theme::ui_context();
+        App::setup_context(&ctx);
+        for u in OUTLINE_UNITS {
+            let mut app = App::headless();
+            app.settings.outline_units = u.id().to_string();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.allocate_ui(egui::vec2(20.0, 600.0), |ui| {
+                    ui.set_max_width(20.0);
+                    outline_width_rows(&app, ui, None, false);
+                });
+            });
+            out.textures_delta.clear();
+            let rows: Vec<(String, usize)> = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), t.galley.rows.len()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for w in outline_width_presets(u) {
+                let label = outline_text(&app, Some(w));
+                let row = rows.iter().find(|(t, _)| *t == label);
+                assert_eq!(row.map(|r| r.1), Some(1), "{u:?} {label}: {rows:?}");
+            }
         }
     }
 

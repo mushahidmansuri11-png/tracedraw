@@ -9,6 +9,7 @@
 //! Spot Colors, Add to Color Styles Palette). When the selection changes,
 //! the new color becomes the selected object's fill.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
@@ -18,6 +19,12 @@ use tracedraw_core::{Color, Command, Fill, ShapeId};
 
 /// The models the sliders offer, by their names in `Color::convert_to`.
 pub const MODELS: [&str; 7] = ["RGB", "CMYK", "HSB", "HSL", "Lab", "Grayscale", "YIQ"];
+
+/// Whether the docker shows the new colour as HEX: chosen in the Model
+/// list, over an RGB colour (#2606).
+pub fn hex_view(app: &App) -> bool {
+    app.color_docker.hex && MODELS.get(app.color_model) == Some(&"RGB")
+}
 
 /// The views the top buttons show or hide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +57,9 @@ pub struct ColorDockerState {
     /// Fill and outline locked together: Fill and Outline each give the
     /// selection the new colour as both, in one step.
     pub lock: bool,
+    /// HEX chosen in the Model list: the colour is kept in RGB and shown
+    /// by its hexadecimal code, without sliders (#2606).
+    pub hex: bool,
 }
 
 impl Default for ColorDockerState {
@@ -63,6 +73,7 @@ impl Default for ColorDockerState {
             new_ink: String::new(),
             ink_rename: None,
             lock: false,
+            hex: false,
         }
     }
 }
@@ -110,6 +121,12 @@ fn set_color(app: &mut App, c: Color) {
     if s > 1e-3 {
         app.color_docker.hue = h;
     }
+}
+
+/// A colour sampled by the Color Eyedropper becomes the docker's new
+/// colour as well.
+pub fn take_sampled_color(app: &mut App, c: Color) {
+    set_color(app, c);
 }
 
 /// A 28 x 26 picture button, shaded while `on`.
@@ -776,12 +793,14 @@ pub(crate) fn sliders(ui: &mut Ui, c: &mut Color) -> bool {
 }
 
 /// A swatch of `c` in `r`; a white square crossed by a red diagonal for
-/// no colour.
-fn swatch(p: &Painter, r: Rect, c: Option<Color>) {
+/// no colour. A spot colour carries its dot, and the ring when it
+/// `overprint`s (#2455).
+fn swatch(p: &Painter, r: Rect, c: Option<Color>, overprint: bool) {
     match c {
         Some(c) => {
             let [cr, cg, cb] = c.to_rgb8();
             p.rect_filled(r, 0.0, Color32::from_rgb(cr, cg, cb));
+            crate::ui::palette::swatch_marks(p, r, c, overprint);
         }
         None => {
             p.rect_filled(r, 0.0, Color32::WHITE);
@@ -800,8 +819,14 @@ fn swatch(p: &Painter, r: Rect, c: Option<Color>) {
 }
 
 /// The fill-over-outline swatch: the new colour as the fill in front of
-/// the selection's outline colour behind it.
-fn fill_outline_swatch(ui: &mut Ui, fill: Color, outline: Option<Color>) -> Response {
+/// the selection's outline colour behind it; `overprint` says whether the
+/// selection's fill and its outline overprint.
+fn fill_outline_swatch(
+    ui: &mut Ui,
+    fill: Color,
+    outline: Option<Color>,
+    overprint: (bool, bool),
+) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 34.0), Sense::hover());
     let side = 24.0;
     let p = ui.painter();
@@ -809,11 +834,13 @@ fn fill_outline_swatch(ui: &mut Ui, fill: Color, outline: Option<Color>) -> Resp
         p,
         Rect::from_min_size(rect.min + Vec2::new(12.0, 8.0), Vec2::splat(side)),
         outline,
+        overprint.1,
     );
     swatch(
         p,
         Rect::from_min_size(rect.min + Vec2::new(1.0, 1.0), Vec2::splat(side)),
         Some(fill),
+        overprint.0,
     );
     resp
 }
@@ -843,6 +870,7 @@ pub(crate) fn reset(app: &mut App) {
     app.color_docker.tint = d.tint;
     app.color_docker.lock = d.lock;
     app.color_docker.hue = d.hue;
+    app.color_docker.hex = d.hex;
     let model = MODELS.iter().position(|m| *m == "CMYK").unwrap_or(1);
     if app.color_model != model {
         app.color_model = model;
@@ -868,7 +896,7 @@ fn options_menu(app: &mut App, ui: &mut Ui) {
         app.color_docker.lock = lock;
     }
     ui.separator();
-    if ui.button(tr("docker.reset_panel")).clicked() {
+    if ui.ibutton("docker.reset_panel").clicked() {
         reset(app);
         ui.close();
     }
@@ -891,17 +919,37 @@ fn top_row(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(6.0);
         let gear = 28.0;
-        let model = MODELS.get(app.color_model).copied().unwrap_or("CMYK");
+        let hex = hex_view(app);
+        let model = if hex {
+            crate::ui::color_picker::HEX
+        } else {
+            MODELS.get(app.color_model).copied().unwrap_or("CMYK")
+        };
         let width = (ui.available_width() - gear - 10.0).clamp(80.0, 240.0);
         crate::ui::keynav::ComboBox::from_id_salt("col_model")
             .selected_text(model)
             .width(width)
             .show_ui(ui, |ui| {
                 for (i, m) in MODELS.iter().enumerate() {
-                    if ui.selectable_label(app.color_model == i, *m).clicked() {
+                    if ui
+                        .selectable_label(!hex && app.color_model == i, *m)
+                        .clicked()
+                    {
                         app.color_model = i;
+                        app.color_docker.hex = false;
                         app.mixer_color = app.mixer_color.convert_to(m);
                     }
+                }
+                // HEX: the colour in RGB, typed or read as its code
+                // (#2606).
+                if ui
+                    .selectable_label(hex, crate::ui::color_picker::HEX)
+                    .rich_tip(crate::ui::tips::keyed("docker.hex_color"))
+                    .clicked()
+                {
+                    app.color_model = MODELS.iter().position(|m| *m == "RGB").unwrap_or(0);
+                    app.color_docker.hex = true;
+                    app.mixer_color = app.mixer_color.convert_to("RGB");
                 }
             })
             .response
@@ -924,56 +972,14 @@ fn top_row(app: &mut App, ui: &mut Ui) {
     });
 }
 
-/// The hex row: the new colour's code, a complete code applied as it is
-/// typed, any other when the field is left, and the gamut warning.
+/// The hex row: the new colour's code in the buffered field the colour
+/// picker uses, so a code can be typed, erased, copied and pasted, and
+/// the gamut warning.
 fn hex_row(ui: &mut Ui, c: &mut Color) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(tr("docker.hex"));
-        // What is typed lives in the UI memory while the field has the
-        // keys: a text rebuilt from the colour every frame wiped each
-        // key press, so no code could be typed.
-        let id = egui::Id::new("color_docker_hex_text");
-        let typed: Option<String> = ui.data(|d| d.get_temp(id));
-        let mut hex = typed.unwrap_or_else(|| c.to_hex());
-        let resp = ui
-            .add(egui::TextEdit::singleline(&mut hex).desired_width(64.0))
-            .rich_tip(crate::ui::tips::keyed("docker.hex_color"));
-        if resp.has_focus() || resp.changed() {
-            ui.data_mut(|d| d.insert_temp(id, hex.clone()));
-        }
-        // A complete code (6 or 8 digits) applies as it is typed, any
-        // other when the field is left or Enter is pressed.
-        let digits = hex
-            .trim()
-            .trim_start_matches('#')
-            .trim_start_matches("0x")
-            .len();
-        let complete = resp.changed() && matches!(digits, 6 | 8);
-        if resp.lost_focus() || complete {
-            if resp.lost_focus() {
-                ui.data_mut(|d| d.remove::<String>(id));
-            }
-            if let Some(nc) = Color::from_hex(&hex) {
-                if nc.to_hex() != c.to_hex() {
-                    // A code is RGB; a colour edited in CMYK stays CMYK.
-                    let model = crate::ui::color_picker::edit_model(*c);
-                    *c = if model == "RGB" {
-                        nc
-                    } else {
-                        nc.convert_to(model)
-                    };
-                    changed = true;
-                }
-            }
-        }
-        ui.data_mut(|d| {
-            if resp.has_focus() && !resp.lost_focus() {
-                d.insert_temp(id, hex.clone());
-            } else {
-                d.remove::<String>(id);
-            }
-        });
+        changed = crate::ui::color_picker::hex_field(ui, egui::Id::new("col_docker_hex"), c);
         if !c.in_cmyk_gamut(6.0) {
             gamut_warning(ui).rich_tip(tr("docker.gamut_warning"));
         }
@@ -1001,7 +1007,8 @@ pub fn color(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(6.0);
     }
-    if app.color_docker.shown[1] {
+    // HEX shows the code alone, in the row under (#2606).
+    if app.color_docker.shown[1] && !hex_view(app) {
         let mut m = c;
         if sliders(ui, &mut m) {
             c = m;
@@ -1064,6 +1071,10 @@ fn actions(app: &mut App, ui: &mut Ui, c: Color) {
     let has = !app.selection.is_empty();
     let lock = app.color_docker.lock;
     let outline = selected_outline(app);
+    let overprint = (
+        app.selection_overprint(true) == Some(true),
+        app.selection_overprint(false) == Some(true),
+    );
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         if crate::ui::propbar::pic_button(
@@ -1077,7 +1088,7 @@ fn actions(app: &mut App, ui: &mut Ui, c: Color) {
         {
             app.color_docker.lock = !lock;
         }
-        fill_outline_swatch(ui, c, outline).rich_tip_with(|| {
+        fill_outline_swatch(ui, c, outline, overprint).rich_tip_with(|| {
             format!(
                 "{}\n{}",
                 trf("docker.swatch_fill", &[("c", &c.to_hex())]),
@@ -1091,7 +1102,7 @@ fn actions(app: &mut App, ui: &mut Ui, c: Color) {
             )
         });
         if eyedropper_button(app, ui).clicked() {
-            app.set_tool(crate::tools::Tool::ColorEyedropper);
+            app.docker_eyedropper();
         }
         ui.menu_button(MORE_ACTIONS, |ui| more_actions(app, ui, c, has))
             .response
@@ -1137,7 +1148,7 @@ fn actions(app: &mut App, ui: &mut Ui, c: Color) {
     });
     if let Some(ec) = app.eyedropper_color {
         if ui
-            .add(egui::Button::new(trf("docker.use_sampled", &[("c", &ec.to_hex())])).small())
+            .add(crate::ui::btn_icons::Ib::with_text("docker.use_sampled", trf("docker.use_sampled", &[("c", &ec.to_hex())])).small())
             .rich_tip(crate::ui::tips::keyed("docker.use_sampled_tip"))
             .clicked()
         {
@@ -1149,38 +1160,56 @@ fn actions(app: &mut App, ui: &mut Ui, c: Color) {
 /// The items of the "..." menu; `has`: something is selected.
 fn more_actions(app: &mut App, ui: &mut Ui, c: Color, has: bool) {
     if ui
-        .add_enabled(has, egui::Button::new(tr("docker.no_fill")))
+        .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.no_fill"))
         .clicked()
     {
         app.apply_fill(Fill::None);
         ui.close();
     }
     if ui
-        .add_enabled(has, egui::Button::new(tr("docker.no_outline_action")))
+        .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.no_outline_action"))
         .clicked()
     {
         app.apply_outline_color(None);
         ui.close();
     }
     if ui
-        .add_enabled(has, egui::Button::new(tr("docker.swap_colors")))
+        .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.swap_colors"))
         .clicked()
     {
         app.swap_colors();
         ui.close();
     }
+    // Two objects exchange their fills; each outline takes its own
+    // object's fill colour (#3770).
+    if ui
+        .add_enabled(app.selection.len() == 2, crate::ui::btn_icons::Ib::new("docker.swap_fills"))
+        .rich_tip(crate::ui::tips::keyed("docker.swap_fills"))
+        .clicked()
+    {
+        app.swap_fills();
+        ui.close();
+    }
+    if ui
+        .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.outline_from_fill"))
+        .rich_tip(crate::ui::tips::keyed("docker.outline_from_fill"))
+        .clicked()
+    {
+        app.outline_from_fill();
+        ui.close();
+    }
     ui.separator();
-    if ui.button(tr("docker.add_to_document_palette")).clicked() {
+    if ui.ibutton("docker.add_to_document_palette").clicked() {
         app.add_to_document_palette(c);
         ui.close();
     }
-    if ui.button(tr("docker.add_to_spot_colors")).clicked() {
+    if ui.ibutton("docker.add_to_spot_colors").clicked() {
         let name = spot_ink_name(app, c);
         add_ink(app, name, c);
         app.color_docker.new_ink.clear();
         ui.close();
     }
-    if ui.button(tr("docker.add_to_color_styles")).clicked() {
+    if ui.ibutton("docker.add_to_color_styles").clicked() {
         crate::ui::dockers2::add_color_style(app, c);
         ui.close();
     }
@@ -1275,14 +1304,14 @@ fn spot_inks(app: &mut App, ui: &mut Ui, current: Color, with_tint: bool) {
                 }
             }
             if ui
-                .add_enabled(has, egui::Button::new(tr("docker.fill")).small())
+                .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.fill").small())
                 .rich_tip(crate::ui::tips::pair("docker.fill", "docker.ink_fill_desc"))
                 .clicked()
             {
                 app.apply_fill(Fill::Solid(ink.color(tint)));
             }
             if ui
-                .add_enabled(has, egui::Button::new(tr("docker.outline")).small())
+                .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.outline").small())
                 .rich_tip(crate::ui::tips::pair(
                     "docker.outline",
                     "docker.ink_outline_desc",
@@ -1318,7 +1347,7 @@ fn spot_inks(app: &mut App, ui: &mut Ui, current: Color, with_tint: bool) {
         if ui
             .add_enabled(
                 !name.is_empty() && !taken,
-                egui::Button::new(tr("docker.new_ink")),
+                crate::ui::btn_icons::Ib::new("docker.new_ink"),
             )
             .rich_tip(tr("docker.new_ink_tip"))
             .clicked()
@@ -1412,7 +1441,7 @@ fn palette_view(app: &mut App, ui: &mut Ui) -> Option<Color> {
     let mut chosen = app.color_docker.palette.min(app.palettes.len() - 1);
     crate::ui::keynav::ComboBox::from_id_salt("col_palette")
         .selected_text(tr(app.palettes[chosen].name_key()))
-        .width(ui.available_width().min(240.0))
+        .width(crate::ui::docker_form::fit_w(ui, 240.0))
         .show_ui(ui, |ui| {
             for (i, pal) in app.palettes.iter().enumerate() {
                 if ui
@@ -2120,6 +2149,44 @@ pub(crate) mod tests {
         }
         out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
         texts
+    }
+
+    /// #2606: HEX in the Model list keeps the new colour in RGB and shows
+    /// it by its code, without the sliders; the choice is kept with the
+    /// panel's other choices.
+    #[test]
+    fn hex_shows_the_code_without_sliders() {
+        let mut app = App::headless();
+        app.color_docker.shown = [false, true, false];
+        app.color_model = MODELS.iter().position(|m| *m == "RGB").unwrap();
+        app.mixer_color = Color::rgb8(0x36, 0x4c, 0x9f);
+        let texts = panel_texts(&mut app);
+        assert!(texts.iter().any(|t| t == "R"), "RGB sliders: {texts:?}");
+        app.color_docker.hex = true;
+        assert!(hex_view(&app));
+        let texts = panel_texts(&mut app);
+        assert!(texts.iter().any(|t| t == "HEX"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "R"), "no sliders: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.eq_ignore_ascii_case("#364c9f")),
+            "{texts:?}"
+        );
+        // Kept with the panel's choices, and given back as HEX.
+        let prefs = app.panel_prefs();
+        assert_eq!(prefs.color_model, "HEX");
+        let mut other = App::headless();
+        other.apply_panel_prefs(&prefs);
+        assert!(hex_view(&other));
+        assert_eq!(MODELS[other.color_model], "RGB");
+        assert_eq!(other.mixer_color.model_name(), "RGB");
+        // Another model ends it.
+        let mut cmyk = prefs.clone();
+        cmyk.color_model = "CMYK".into();
+        other.apply_panel_prefs(&cmyk);
+        assert!(!hex_view(&other));
+        // Reset panel too.
+        reset(&mut app);
+        assert!(!hex_view(&app));
     }
 
     /// One Tint control in the panel: under the palette's swatches while

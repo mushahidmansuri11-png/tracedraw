@@ -40,6 +40,21 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 #endif
 PrivilegesRequiredOverridesAllowed=dialog
+; Close only TraceDraw's own programs that hold files to be replaced, not
+; Explorer, which loads the thumbnail handler (that file is moved aside
+; instead, see MoveAsideInUse below, #3816).
+CloseApplicationsFilter=*.exe
+; A TraceDraw still running when the setup starts (after Restart for an
+; update, its window already closed while the program ends) has no window
+; to be asked to close, so the quiet setup could not replace its files,
+; undid its changes and closed without a word; ended by hand, the same
+; setup installed at once (#3816). Programs that do not close when asked
+; are now ended, as /FORCECLOSEAPPLICATIONS does.
+CloseApplications=force
+; The setup always writes a log (Setup Log <date> #<n>.txt in the user's
+; Temp folder), also when an older TraceDraw starts it without /LOG: a
+; quiet update that rolled back left nothing to say why (#3816).
+SetupLogging=yes
 ChangesAssociations=yes
 ChangesEnvironment=yes
 ; The wizard runs in the system's language when Inno Setup has it, else
@@ -168,8 +183,25 @@ Root: HKA; Subkey: "Software\Classes\TraceDraw.Document\ShellEx\{{e357fccd-a995-
 ; Kept when another program takes .tdraw's default (Open With, a
 ; UserChoice): Explorer reads this key whichever program opens the file.
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.tdraw\ShellEx\{{e357fccd-a995-4576-b01f-234630154e96}"; ValueType: string; ValueName: ""; ValueData: "{{6B1E5D3A-2F41-4C8E-9B7A-1D2C3E4F5A60}"; Flags: uninsdeletekey
+; Thumbnails of .cdr files too (#3239), in the fallback key alone:
+; Explorer asks the program that owns .cdr first, so one that draws its
+; own thumbnails keeps doing so.
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.cdr\ShellEx\{{e357fccd-a995-4576-b01f-234630154e96}"; ValueType: string; ValueName: ""; ValueData: "{{6B1E5D3A-2F41-4C8E-9B7A-1D2C3E4F5A60}"; Flags: uninsdeletekey
 ; "Open with TraceDraw" for .cdr, without stealing the default
 Root: HKA; Subkey: "Software\Classes\.cdr\OpenWithProgids"; ValueType: string; ValueName: "TraceDraw.Document"; ValueData: ""; Flags: uninsdeletevalue
+; "Open with TraceDraw" for pictures, without stealing their default: a
+; picture opened so becomes a new drawing holding it (#2600)
+Root: HKA; Subkey: "Software\Classes\TraceDraw.Picture"; ValueType: string; ValueName: ""; ValueData: "Picture"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\TraceDraw.Picture\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\tracedraw.exe,0"
+Root: HKA; Subkey: "Software\Classes\TraceDraw.Picture\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\tracedraw.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.png\OpenWithProgids"; ValueType: string; ValueName: "TraceDraw.Picture"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.jpg\OpenWithProgids"; ValueType: string; ValueName: "TraceDraw.Picture"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.jpeg\OpenWithProgids"; ValueType: string; ValueName: "TraceDraw.Picture"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.bmp\OpenWithProgids"; ValueType: string; ValueName: "TraceDraw.Picture"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.gif\OpenWithProgids"; ValueType: string; ValueName: "TraceDraw.Picture"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.webp\OpenWithProgids"; ValueType: string; ValueName: "TraceDraw.Picture"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.tif\OpenWithProgids"; ValueType: string; ValueName: "TraceDraw.Picture"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.tiff\OpenWithProgids"; ValueType: string; ValueName: "TraceDraw.Picture"; ValueData: ""; Flags: uninsdeletevalue
 ; TraceDraw's language as chosen on the "TraceDraw's language" page:
 ; "system" (System language) or one of the app's codes (en, pt-BR,
 ; zh-TW...). The app reads it at start while no language was picked in
@@ -221,6 +253,8 @@ begin
       $1F: Result := 'tr';
       $05: Result := 'cs';
       $54: Result := 'lo';
+      $2A: Result := 'vi';
+      $22: Result := 'uk';
     else
       Result := '';
     end;
@@ -272,6 +306,9 @@ begin
   AddAppLanguage('tr', 'Türkçe');
   AddAppLanguage('cs', 'Čeština');
   AddAppLanguage('lo', 'ພາສາລາວ');
+  AddAppLanguage('vi', 'Tiếng Việt');
+  AddAppLanguage('eo', 'Esperanto');
+  AddAppLanguage('uk', 'Українська');
   SystemCode := AppLanguageForLangId(GetUILanguage);
   if SystemCode = '' then
     SystemCode := 'en';
@@ -295,6 +332,59 @@ begin
   if (LanguageCombo <> nil) and (LanguageCombo.ItemIndex >= 0) and
      (LanguageCombo.ItemIndex < LanguageCodes.Count) then
     Result := LanguageCodes[LanguageCombo.ItemIndex];
+end;
+
+// The thumbnail handler of the copy installed before is loaded by Explorer
+// whenever it shows .cdr or .tdraw pictures, and a file in use stopped a
+// quiet update with no word (Help > Updates runs this setup with
+// /SUPPRESSMSGBOXES, which answers Abort; restartreplace needs
+// administrative rights, which an install for the current user has not,
+// #3816). A loaded file can still be renamed, so it is moved aside before
+// the files go in; the copies moved aside are deleted at the end when
+// nothing holds them any more, else by TraceDraw at its next start.
+procedure MoveAsideInUse(Name: String);
+var
+  Path, Aside: String;
+  N: Integer;
+begin
+  Path := ExpandConstant('{app}\') + Name;
+  if not FileExists(Path) then
+    exit;
+  if DeleteFile(Path) then
+    exit;
+  N := 0;
+  repeat
+    N := N + 1;
+    Aside := Path + '.' + IntToStr(N) + '.old';
+  until (not FileExists(Aside)) or (N > 99);
+  if RenameFile(Path, Aside) then
+    Log('Moved ' + Path + ' aside to ' + Aside)
+  else
+    Log('Could not move ' + Path + ' aside');
+end;
+
+procedure DeleteMovedAside(Name: String);
+var
+  FindRec: TFindRec;
+begin
+  if FindFirst(ExpandConstant('{app}\') + Name + '.*.old', FindRec) then
+  begin
+    try
+      repeat
+        DeleteFile(ExpandConstant('{app}\') + FindRec.Name);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    MoveAsideInUse('tracedraw_thumbnailer.dll')
+  else if CurStep = ssPostInstall then
+    DeleteMovedAside('tracedraw_thumbnailer.dll');
 end;
 
 // Help > Updates > Install runs this setup with /relaunch=1: the new

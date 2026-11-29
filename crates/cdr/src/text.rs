@@ -259,8 +259,12 @@ pub(crate) struct RunStyle {
     /// Line spacing as a distance between baselines, mm (set instead of
     /// `line_spacing`).
     pub line_spacing_mm: Option<f64>,
-    /// Extra character spacing as a fraction of the em (0 = none).
+    /// Character spacing as a fraction of the width of the space
+    /// character (0 = none).
     pub char_spacing: Option<f64>,
+    /// Word spacing as a fraction of the width of the space character
+    /// (1 = the space as the font has it).
+    pub word_spacing: Option<f64>,
     /// Paragraph indents in points: (left, first line, right).
     pub indent_pt: Option<(f64, f64, f64)>,
     /// The paragraph's tab stops (the style table's tab entries before
@@ -270,8 +274,8 @@ pub(crate) struct RunStyle {
     /// Version 16+ style strings: the space before and after a paragraph
     /// as factors of the character height (`beforeParaSpacing` 1.0 is no
     /// extra space, `afterParaSpacing` 0.0 none), and the unit they and
-    /// the line spacing are given in (`spacingMethod`; only 0, the
-    /// character height, is read).
+    /// the line spacing are given in (`spacingMethod`: 0 the character
+    /// height, 1 points, 2 the point size; read in `paragraph_spacing`).
     pub para_before: Option<f64>,
     pub para_after: Option<f64>,
     pub spacing_method: Option<u32>,
@@ -279,6 +283,10 @@ pub(crate) struct RunStyle {
     /// describe the run's fill as an object with its colour);
     /// `Some(None)` is no fill.
     pub fill_color: Option<Option<tracedraw_core::Color>>,
+    /// Version 16+ style strings: the characters' own outline (the
+    /// `outline` member of the `character` section, #4055); `Some(None)`
+    /// is none (width 0), which leaves the object's outline on them.
+    pub outline: Option<Option<tracedraw_core::Stroke>>,
     /// Version 16+ style strings: underline and strikeout on or off.
     pub underline: Option<bool>,
     pub strikethrough: Option<bool>,
@@ -290,6 +298,12 @@ pub(crate) struct RunStyle {
     /// slot of a style table font entry, the `farEast` section of a
     /// version 16+ style string), when it is not the Latin one.
     pub asian: Option<ScriptFont>,
+    /// The font the style gives right-to-left letters (Arabic, Persian,
+    /// Hebrew...): the `RTL` section of a version 16+ style string, when
+    /// it is not the Latin one. A version 27 file sets its Persian title
+    /// at 154 pt there with the Latin slot at 24 pt on some letters, and
+    /// the file means them all at 154 pt (#2886).
+    pub rtl: Option<ScriptFont>,
 }
 
 /// The font settings of one script in a style: the style table's font
@@ -359,15 +373,39 @@ pub(crate) fn is_east_asian(c: char) -> bool {
     )
 }
 
-/// `text` cut into runs of East Asian letters and of the rest, each with
-/// whether it is East Asian. Characters of neither kind (spaces, line
-/// breaks, common punctuation) go with the run before them, or with the
-/// run after them at the start.
-pub(crate) fn split_scripts(text: &str) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
+/// Whether a character is set in the right-to-left font of a style:
+/// Hebrew, Arabic (with its supplements and presentation forms), Syriac,
+/// Thaana and N'Ko letters, and the Arabic digits and punctuation.
+pub(crate) fn is_rtl_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
+    )
+}
+
+/// Which of a style's fonts a character is set in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Script {
+    Latin,
+    EastAsian,
+    Rtl,
+}
+
+/// `text` cut into runs by the font of the style they are set in, East
+/// Asian, right-to-left or the Latin one for the rest, with the script
+/// of each. Only the scripts asked for (`asian`, `rtl`) are cut off; the
+/// others count as Latin. Characters of no script (spaces, line breaks,
+/// common punctuation, the joiners and direction marks) go with the run
+/// before them, or with the run after them at the start, so that a
+/// word's letters stay one run and join.
+pub(crate) fn split_scripts(text: &str, asian: bool, rtl: bool) -> Vec<(String, Script)> {
+    let mut out: Vec<(String, Script)> = Vec::new();
     let mut pending = String::new();
     for c in text.chars() {
-        let neutral = c.is_whitespace() || c.is_ascii_punctuation() || c.is_control();
+        let neutral = c.is_whitespace()
+            || c.is_ascii_punctuation()
+            || c.is_control()
+            || matches!(c as u32, 0x200B..=0x200F | 0x2028..=0x202E | 0x2066..=0x2069);
         if neutral {
             match out.last_mut() {
                 Some(last) => last.0.push(c),
@@ -375,18 +413,24 @@ pub(crate) fn split_scripts(text: &str) -> Vec<(String, bool)> {
             }
             continue;
         }
-        let asian = is_east_asian(c);
+        let script = if asian && is_east_asian(c) {
+            Script::EastAsian
+        } else if rtl && is_rtl_script(c) {
+            Script::Rtl
+        } else {
+            Script::Latin
+        };
         match out.last_mut() {
-            Some(last) if last.1 == asian => last.0.push(c),
+            Some(last) if last.1 == script => last.0.push(c),
             _ => {
                 let mut s = std::mem::take(&mut pending);
                 s.push(c);
-                out.push((s, asian));
+                out.push((s, script));
             }
         }
     }
     if !pending.is_empty() {
-        out.push((pending, false));
+        out.push((pending, Script::Latin));
     }
     out
 }
@@ -435,49 +479,97 @@ impl RunStyle {
                 base.line_spacing_mm
             },
             char_spacing: self.char_spacing.or(base.char_spacing),
+            word_spacing: self.word_spacing.or(base.word_spacing),
             indent_pt: self.indent_pt.or(base.indent_pt),
             tabs: self.tabs.clone().or_else(|| base.tabs.clone()),
             para_before: self.para_before.or(base.para_before),
             para_after: self.para_after.or(base.para_after),
             spacing_method: self.spacing_method.or(base.spacing_method),
             fill_color: self.fill_color.or(base.fill_color),
+            outline: self.outline.clone().or_else(|| base.outline.clone()),
             underline: self.underline.or(base.underline),
             strikethrough: self.strikethrough.or(base.strikethrough),
             char_shift: self.char_shift.or(base.char_shift),
             // A style naming its own font sets it for every script; one
             // that only changes the size or the face keeps the base's
             // East Asian font at that size and face.
-            asian: if self.font_id.is_some() || self.family.is_some() {
-                self.asian.clone()
-            } else {
-                self.asian.clone().or_else(|| {
-                    base.asian.clone().map(|mut a| {
-                        if self.size_pt.is_some() {
-                            a.size_pt = self.size_pt;
-                        }
-                        if self.flags.is_some() {
-                            a.flags = self.flags;
-                        }
-                        if self.bold.is_some() {
-                            a.bold = self.bold;
-                            a.weight = self.weight;
-                        }
-                        if self.italic.is_some() {
-                            a.italic = self.italic;
-                        }
-                        a
-                    })
-                })
-            },
+            asian: self.script_over(&self.asian, &base.asian),
+            // The same for the right-to-left font (#2886).
+            rtl: self.script_over(&self.rtl, &base.rtl),
         }
+    }
+
+    /// A script's font of `self` (`own`) on top of the base's (`base`):
+    /// a style naming its own font sets it for every script; one that
+    /// only changes the size or the face keeps the base's font of the
+    /// script at that size and face.
+    fn script_over(
+        &self,
+        own: &Option<ScriptFont>,
+        base: &Option<ScriptFont>,
+    ) -> Option<ScriptFont> {
+        if self.font_id.is_some() || self.family.is_some() {
+            return own.clone();
+        }
+        own.clone().or_else(|| {
+            base.clone().map(|mut a| {
+                if self.size_pt.is_some() {
+                    a.size_pt = self.size_pt;
+                }
+                if self.flags.is_some() {
+                    a.flags = self.flags;
+                }
+                if self.bold.is_some() {
+                    a.bold = self.bold;
+                    a.weight = self.weight;
+                }
+                if self.italic.is_some() {
+                    a.italic = self.italic;
+                }
+                a
+            })
+        })
     }
 
     /// The style with its East Asian font in place of the Latin one, for
     /// the letters set in it.
+    ///
+    /// A Latin font in its vertical form (named with a leading `@`) makes
+    /// the text vertical, whatever East Asian font the run names: a
+    /// version 22 file of #3217 sets one column in `@站酷文艺体` for Latin
+    /// letters and `站酷文艺体`, `Arial` and `@宋体` for the ideographs of
+    /// its three runs, and the program that wrote it draws the whole
+    /// column with its ideographs upright. The East Asian font then takes
+    /// the `@` too, so the text reads as vertical (see
+    /// `vertical_font_text`); the face itself is found without it.
     pub fn for_east_asian(&self) -> RunStyle {
         let Some(a) = &self.asian else {
             return self.clone();
         };
+        let mut s = self.with_script_font(a);
+        let latin_vertical = self
+            .family
+            .as_deref()
+            .is_some_and(|f| f.starts_with('@') && f.len() > 1);
+        if latin_vertical {
+            if let Some(f) = s.family.as_mut().filter(|f| !f.starts_with('@')) {
+                f.insert(0, '@');
+            }
+        }
+        s
+    }
+
+    /// The style with its right-to-left font in place of the Latin one,
+    /// for the Arabic, Persian or Hebrew letters set in it (#2886).
+    pub fn for_rtl(&self) -> RunStyle {
+        let Some(a) = &self.rtl else {
+            return self.clone();
+        };
+        self.with_script_font(a)
+    }
+
+    /// The style with the script font `a` in place of the Latin one.
+    fn with_script_font(&self, a: &ScriptFont) -> RunStyle {
         let mut s = self.clone();
         if a.font_id.is_some() || a.family.is_some() {
             s.font_id = a.font_id;
@@ -492,6 +584,7 @@ impl RunStyle {
         }
         s.italic = a.italic.or(s.italic);
         s.asian = None;
+        s.rtl = None;
         s
     }
 }
@@ -668,8 +761,10 @@ fn read_stlt_set11(
         r.skip(n * size);
         Some(())
     };
-    // Intervals: id, 8 unknown, character spacing i32 (millionths), 8
-    // unknown, line spacing, 20 unknown, the line spacing's unit u32: 0
+    // Intervals: id, 8 unknown, character spacing i32 (millionths), 4
+    // unknown, word spacing i32 (millionths, 1 000 000 the space as it
+    // is; #2586: 1 107 391 beside a character spacing of 107 391 in a
+    // version 18 file), line spacing, 20 unknown, the line spacing's unit u32: 0
     // (and 2) millionths of the character height, 1 a distance in
     // coordinate units (7 pt stored as 24 694 in a version 12 file whose
     // multi-line text otherwise collapses onto one line).
@@ -678,14 +773,15 @@ fn read_stlt_set11(
         return Vec::new();
     };
     let ni = (ni as usize).min(r.remaining() / 52);
-    let mut intervals: std::collections::HashMap<u32, (f64, LineSpacing)> =
+    let mut intervals: std::collections::HashMap<u32, (f64, Option<f64>, LineSpacing)> =
         std::collections::HashMap::with_capacity(ni);
     for _ in 0..ni {
-        let (Some(id), _, Some(ch), _, Some(ln), _, Some(unit)) = (
+        let (Some(id), _, Some(ch), _, Some(word), Some(ln), _, Some(unit)) = (
             r.u32(),
             r.skip(8),
             r.u32(),
-            r.skip(8),
+            r.skip(4),
+            r.u32(),
             r.u32(),
             r.skip(20),
             r.u32(),
@@ -697,7 +793,10 @@ fn read_stlt_set11(
         } else {
             LineSpacing::Factor(ln as i32 as f64 / 1_000_000.0)
         };
-        intervals.insert(id, (ch as i32 as f64 / 1_000_000.0, line));
+        // Zero is taken as not given (files that leave the field empty).
+        let word = word as i32 as f64 / 1_000_000.0;
+        let word = (word > 0.0 && word <= 20.0).then_some(word);
+        intervals.insert(id, (ch as i32 as f64 / 1_000_000.0, word, line));
     }
     if skip_table(&mut r, 152).is_none() {
         return Vec::new();
@@ -796,7 +895,7 @@ fn read_stlt_set11(
             else {
                 break;
             };
-            if let Some((ch, ln)) = intervals.get(&interval_ref) {
+            if let Some((ch, word, ln)) = intervals.get(&interval_ref) {
                 match *ln {
                     LineSpacing::Factor(f) if f > 0.0 && f.is_finite() => {
                         style.line_spacing = Some(f);
@@ -809,6 +908,7 @@ fn read_stlt_set11(
                 if ch.is_finite() && ch.abs() <= 20.0 {
                     style.char_spacing = Some(*ch);
                 }
+                style.word_spacing = *word;
             }
             if has_set11 {
                 r.skip(4);
@@ -1006,6 +1106,11 @@ pub(crate) struct Txsm {
     /// Versions 7 to 15: the first frame's columns when it has several
     /// (their number and the gutter after the first, in file units).
     pub columns: Option<(u32, f64)>,
+    /// Version 16+: the numbers (`spnd`) of the paragraph frames the text
+    /// runs through, in order, the frame holding the record first. A text
+    /// that continues in other frames lists them all; those frames keep
+    /// no text record of their own (#4104, #2018).
+    pub frame_ids: Vec<u32>,
 }
 
 /// How a text fitted to a path sits on it: the 40 bytes after the
@@ -1109,6 +1214,7 @@ fn early_paragraphs(chars: &[u8], size_pt: Option<f64>) -> Txsm {
         layout: None,
         frame_text_styles: Vec::new(),
         columns: None,
+        frame_ids: Vec::new(),
     }
 }
 
@@ -1278,6 +1384,7 @@ fn read_txsm_7_frames(
         layout: None,
         frame_text_styles: Vec::new(),
         columns: out_columns,
+        frame_ids: Vec::new(),
     };
     for _ in 0..np {
         let style_id = r.u32()?;
@@ -1526,14 +1633,16 @@ fn split_by_lengths<'t, T>(
     runs
 }
 
-/// Cut `text` into runs of `n` characters per style (see
-/// [`split_by_lengths`]).
+/// Cut `text` into runs of `n` letters per style (see
+/// [`split_by_lengths`]). A letter is a UTF-16 unit, as files count them:
+/// a letter beyond U+FFFF (an emoji) is two, a surrogate pair. Counted in
+/// characters, every run after such a letter started one letter late.
 fn split_runs(text: &str, styles: &[(usize, RunStyle)]) -> Vec<TextRun> {
-    let chars: Vec<char> = text.chars().collect();
-    split_by_lengths(&chars, styles)
+    let units: Vec<u16> = text.encode_utf16().collect();
+    split_by_lengths(&units, styles)
         .into_iter()
-        .map(|(c, style)| TextRun {
-            text: c.iter().collect(),
+        .map(|(u, style)| TextRun {
+            text: String::from_utf16_lossy(u),
             style,
             raw: None,
         })
@@ -1617,8 +1726,9 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
     let mut any_on_path = false;
     let mut path_settings = None;
     let mut frame_style = None;
+    let mut frame_ids = Vec::with_capacity(nf);
     for _ in 0..nf {
-        let _frame_id = r.u32()?;
+        frame_ids.push(r.u32()?);
         r.skip(48);
         let on_path = r.u32()?;
         if on_path != 0 {
@@ -1652,7 +1762,9 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
         layout: Some(layout),
         frame_text_styles: Vec::new(),
         columns: None,
+        frame_ids,
     };
+    let mut graphics = 0;
     for _ in 0..np {
         let style_id = r.u32()?;
         r.skip(1);
@@ -1684,12 +1796,35 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
             let _st1 = r.u16()?;
             let st2 = r.u16()?;
             let st3 = r.u16()?;
+            // Bit 1: the run is a graphic placed in the line as a letter.
+            // A word (0 in the samples), the graphic's byte count (u32)
+            // and its bytes (a compressed Corel metafile that starts
+            // "CMX3") come first (a version 18 file's two texts, each a
+            // word with a graphic after its first letter, #3181: read
+            // without them, the style string's length was taken from the
+            // graphic and both texts were skipped). The graphic is not
+            // drawn; its letter stays.
+            if st3 & 0x02 != 0 {
+                r.skip(2);
+                let len = r.u32()? as usize;
+                r.skip(len);
+                graphics += 1;
+            }
             if st2 == 0x3fff && st3 & 0x11 == 0x11 {
                 let len = r.u32()? as usize;
                 r.skip(if v >= 17 { len } else { len.saturating_mul(2) });
             }
             if st3 & 0x04 != 0 {
                 let len = r.u32()? as usize;
+                r.skip(len.saturating_mul(2));
+            }
+            // Bit 3: the run is a print merge field. A word (0 in the
+            // samples), the field name's length and its UTF-16 letters
+            // follow the language (a version 24 file's twelve texts of
+            // fields such as "EVTI", stored as the text "<EVTI>", #2969).
+            if st3 & 0x08 != 0 {
+                r.skip(2);
+                let len = r.u16()? as usize;
                 r.skip(len.saturating_mul(2));
             }
             // Every record ends with a style string, also one marked
@@ -1757,10 +1892,15 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
         } else {
             decode_utf16le(text)
         };
-        // Group consecutive characters sharing a style record.
+        // Group consecutive characters sharing a style record. Each
+        // record is a letter's, a UTF-16 unit: a letter beyond U+FFFF (an
+        // emoji) has two, and the letters after it name the records after
+        // its second.
         let mut runs: Vec<TextRun> = Vec::new();
-        for (i, ch) in text.chars().enumerate() {
+        let mut i = 0usize;
+        for ch in text.chars() {
             let idx = overrides.get(i).copied().unwrap_or(usize::MAX);
+            i += ch.len_utf16();
             let style = match records.get(idx) {
                 Some(s) => s.over(&default),
                 None => default.clone(),
@@ -1787,18 +1927,70 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
             runs,
         });
     }
+    if graphics > 0 {
+        warn(format!(
+            "{graphics} graphic(s) placed in the text not drawn; their letters kept"
+        ));
+    }
     Some(out)
 }
 
-/// Text with its line breaks as `\n`: files end lines with a carriage
-/// return (`\r`, version 21 artistic text), a CR LF pair, a line or
-/// paragraph separator or a vertical tab.
+/// How many line breaks a text's spans start with.
+pub(crate) fn leading_breaks(spans: &[tracedraw_core::TextSpan]) -> usize {
+    spans
+        .iter()
+        .flat_map(|s| s.text.chars())
+        .take_while(|c| *c == '\n')
+        .count()
+}
+
+/// Drop the first `n` characters of a text's spans, and the spans left
+/// empty.
+pub(crate) fn drop_leading_chars(spans: &mut Vec<tracedraw_core::TextSpan>, mut n: usize) {
+    for s in spans.iter_mut() {
+        if n == 0 {
+            break;
+        }
+        let len = s.text.chars().count();
+        let k = n.min(len);
+        s.text = s.text.chars().skip(k).collect();
+        n -= k;
+    }
+    spans.retain(|s| !s.text.is_empty());
+}
+
+/// A paragraph's carriage returns (not part of a CR LF pair) as line
+/// separators (U+2028), the line break inside a paragraph: in version
+/// 16+ paragraph text each paragraph is a record of its own, so a
+/// carriage return inside one breaks the line only (#4162).
+pub(crate) fn soft_line_breaks(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\r' && it.peek() != Some(&'\n') {
+            out.push('\u{2028}');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Text with its paragraph ends as `\n`: files end lines with a carriage
+/// return (`\r`, version 21 artistic text), a CR LF pair, a paragraph
+/// separator or a vertical tab. A line separator (U+2028) stays: it is
+/// the line break inside a paragraph (Shift+Enter), which TraceDraw
+/// writes as it is, so a saved break came back as a new paragraph, with
+/// the first-line indent, the space before and a bullet of its own.
 pub(crate) fn line_breaks(text: &str) -> String {
-    if !text.contains(['\r', '\u{2028}', '\u{2029}', '\u{0B}']) {
+    if !text.contains(['\r', '\u{2029}', '\u{0B}']) {
         return text.to_string();
     }
     text.replace("\r\n", "\n")
-        .replace(['\r', '\u{2028}', '\u{2029}', '\u{0B}'], "\n")
+        .replace(['\r', '\u{2029}', '\u{0B}'], "\n")
 }
 
 /// Minimal JSON value for the version 16+ style strings.
@@ -1823,12 +2015,43 @@ impl Json {
     }
 }
 
-/// Lenient recursive-descent JSON parser (depth and size bounded).
-fn parse_json(s: &str) -> Option<Json> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut pos = 0usize;
-    let v = json_value(&chars, &mut pos, 0)?;
-    Some(v)
+/// Lenient recursive-descent JSON parser (depth and size bounded). An
+/// object's style string is asked for each of its sections in turn (the
+/// mitre limit, the winding, the transparency...), and many objects share
+/// one, so the strings parsed last are kept, each parsed once (#3200: a
+/// drawing of 50 000 objects opened half a second slower than in 0.42,
+/// most of it parsing the same strings again).
+fn parse_json(s: &str) -> Option<std::rc::Rc<Json>> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    /// Strings kept; past it the cache starts again.
+    const KEEP: usize = 4096;
+    /// Longer strings (a whole text's styles) are parsed each time.
+    const LONGEST: usize = 64 * 1024;
+    thread_local! {
+        static PARSED: RefCell<HashMap<String, Option<Rc<Json>>>> = RefCell::new(HashMap::new());
+    }
+    let parse = || {
+        let chars: Vec<char> = s.chars().collect();
+        let mut pos = 0usize;
+        json_value(&chars, &mut pos, 0).map(Rc::new)
+    };
+    if s.len() > LONGEST {
+        return parse();
+    }
+    if let Some(hit) = PARSED.with(|p| p.borrow().get(s).cloned()) {
+        return hit;
+    }
+    let v = parse();
+    PARSED.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() >= KEEP {
+            p.clear();
+        }
+        p.insert(s.to_string(), v.clone());
+    });
+    v
 }
 
 fn json_ws(c: &[char], pos: &mut usize) {
@@ -2094,6 +2317,10 @@ fn apply_style_key(s: &mut RunStyle, key: &str, value: &Json) {
                 }
             }
         }
+    } else if k.contains("axes") {
+        // `font_axes`: the axes of a variable font, not a font's name
+        // (#1238: read as the name, every such text lost its font and
+        // the missing fonts box listed the axes instead). Not read.
     } else if k.contains("font") || k.contains("family") || k.contains("face") {
         match value {
             Json::Num(n) if *n >= 0.0 && *n <= u16::MAX as f64 => s.font_id = Some(*n as u16),
@@ -2123,16 +2350,27 @@ fn apply_style_object(s: &mut RunStyle, obj: &Json, depth: usize) {
                         s.fill_color = Some(c);
                     }
                 }
-                // An inline outline, the frame and the settings for
-                // right-to-left scripts are not read; the Latin font
-                // settings apply to the text, the East Asian ones to its
-                // East Asian letters.
-                ("outline" | "frame" | "RTL", Json::Obj(_)) => {}
-                ("farEast", Json::Obj(_)) => {
+                // The characters' own outline (#4055); the frame is not
+                // read. The Latin font settings apply to the text, the
+                // East Asian ones to its East Asian letters, the
+                // right-to-left ones to its Arabic, Persian or Hebrew
+                // letters (#2886).
+                ("outline", Json::Obj(_)) => {
+                    if let Some(o) = inline_outline(v) {
+                        s.outline = Some(o);
+                    }
+                }
+                ("frame", Json::Obj(_)) => {}
+                ("farEast" | "RTL", Json::Obj(_)) => {
                     let mut f = RunStyle::default();
                     apply_style_object(&mut f, v, depth + 1);
                     if f.font_id.is_some() || f.family.is_some() || f.size_pt.is_some() {
-                        s.asian = Some(ScriptFont::of(&f));
+                        let font = Some(ScriptFont::of(&f));
+                        if k == "RTL" {
+                            s.rtl = font;
+                        } else {
+                            s.asian = font;
+                        }
                     }
                 }
                 ("paragraph", Json::Obj(p)) => apply_paragraph_object(s, p),
@@ -2217,7 +2455,8 @@ fn apply_paragraph_object(s: &mut RunStyle, items: &[(String, Json)]) {
 /// outline its program shows with a limit of 29 degrees, #384).
 pub(crate) fn object_miter_limit(style: &str) -> Option<f64> {
     let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    let Json::Obj(items) = parse_json(t)? else {
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
         return None;
     };
     let Json::Obj(outline) = &items.iter().find(|(k, _)| k == "outline")?.1 else {
@@ -2243,7 +2482,8 @@ pub(crate) fn object_miter_limit(style: &str) -> Option<f64> {
 /// "0" (even-odd). `None` without it.
 pub(crate) fn object_fill_winding(style: &str) -> Option<bool> {
     let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    let Json::Obj(items) = parse_json(t)? else {
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
         return None;
     };
     let Json::Obj(fill) = &items.iter().find(|(k, _)| k == "fill")?.1 else {
@@ -2267,7 +2507,8 @@ pub(crate) fn object_fill_winding(style: &str) -> Option<bool> {
 /// transparency drawn uniform, assumed). `None` for an empty section.
 pub(crate) fn object_opacity(style: &str) -> Option<f64> {
     let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    let Json::Obj(items) = parse_json(t)? else {
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
         return None;
     };
     let Json::Obj(tr) = &items.iter().find(|(k, _)| k == "transparency")?.1 else {
@@ -2292,7 +2533,8 @@ pub(crate) fn object_opacity(style: &str) -> Option<f64> {
 /// the style string (#1706).
 pub(crate) fn object_transparency_is_uniform_fill(style: &str) -> bool {
     let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    let Some(Json::Obj(items)) = parse_json(t) else {
+    let json = parse_json(t);
+    let Some(Json::Obj(items)) = json.as_deref() else {
         return false;
     };
     let Some((_, Json::Obj(tr))) = items.iter().find(|(k, _)| k == "transparency") else {
@@ -2307,6 +2549,60 @@ pub(crate) fn object_transparency_is_uniform_fill(style: &str) -> bool {
         .is_some_and(|n| n == 1.0)
 }
 
+/// The `type` of the `fill` of an object's version 16+ style string
+/// `transparency` section: 1 uniform, 2 fountain, others patterns and
+/// textures, as in fill sections (#2960). 0 in an object without the
+/// transparency argument is a transparency taken off, whose amounts are
+/// leftovers (#1238).
+pub(crate) fn object_transparency_fill_type(style: &str) -> Option<i64> {
+    let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
+        return None;
+    };
+    let (_, Json::Obj(tr)) = items.iter().find(|(k, _)| k == "transparency")? else {
+        return None;
+    };
+    let (_, Json::Obj(fill)) = tr.iter().find(|(k, _)| k == "fill")? else {
+        return None;
+    };
+    let n = fill.iter().find(|(k, _)| k == "type")?.1.num()?;
+    n.is_finite().then_some(n as i64)
+}
+
+/// Whether an object's version 16+ style string holds an empty
+/// `transparency` section (`{}`): no transparency, whatever argument 8000
+/// holds (#1706, #2960).
+pub(crate) fn object_transparency_is_empty(style: &str) -> bool {
+    let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let json = parse_json(t);
+    let Some(Json::Obj(items)) = json.as_deref() else {
+        return false;
+    };
+    matches!(
+        items.iter().find(|(k, _)| k == "transparency"),
+        Some((_, Json::Obj(tr))) if tr.is_empty()
+    )
+}
+
+/// The merge mode code of an object's version 16+ style string
+/// transparency (`transparency` > `mode`), when it is not 0. The codes
+/// are the merge modes of the scripting interface (#1238: 7 Add, 8
+/// Subtract, 9 Multiply and 29 Overlay in a version 27 drawing, told by
+/// its reference picture); `parse::style_merge_mode` maps them.
+pub(crate) fn object_transparency_merge_code(style: &str) -> Option<i64> {
+    let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let json = parse_json(t);
+    let Some(Json::Obj(items)) = json.as_deref() else {
+        return None;
+    };
+    let (_, Json::Obj(tr)) = items.iter().find(|(k, _)| k == "transparency")? else {
+        return None;
+    };
+    let n = tr.iter().find(|(k, _)| k == "mode")?.1.num()?;
+    (n.is_finite() && n != 0.0).then_some(n as i64)
+}
+
 /// A graded transparency from an object's version 16+ style string: its
 /// `transparency` section with a fountain `fill` (`type` 2) becomes a
 /// mask whose lightness is the opacity, with the target it applies to
@@ -2318,17 +2614,20 @@ pub(crate) fn object_transparency_is_uniform_fill(style: &str) -> bool {
 /// linear, radial, conical and square as in fill records; `angle` is in
 /// degrees, the centre offsets in percent of the object and a `xScale` or
 /// `yScale` under 1 a padded edge, as the doubles of version 16+ fill
-/// records. `None` for other transparencies.
+/// records; a radial run instead reaches `xScale` and `yScale` times half
+/// the object's width and height from its centre. `None` for other
+/// transparencies.
 pub(crate) fn object_transparency_mask(style: &str) -> Option<(tracedraw_core::Fill, u8)> {
     use tracedraw_core::{Color, Fill, Fountain, FountainKind, Stop};
     let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    let Json::Obj(items) = parse_json(t)? else {
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
         return None;
     };
     let field = |obj: &[(String, Json)], key: &str| -> Option<Json> {
         obj.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     };
-    let Json::Obj(tr) = field(&items, "transparency")? else {
+    let Json::Obj(tr) = field(items, "transparency")? else {
         return None;
     };
     let Json::Obj(fill) = field(&tr, "fill")? else {
@@ -2347,13 +2646,34 @@ pub(crate) fn object_transparency_mask(style: &str) -> Option<(tracedraw_core::F
             return None;
         };
         let mut parts = s.split(',');
-        if !parts.next()?.starts_with("GRAY") {
-            return None;
+        if parts.next()?.starts_with("GRAY") {
+            let v: f32 = parts.nth(1)?.trim().parse().ok()?;
+            return Some((v / 255.0).clamp(0.0, 1.0));
         }
-        let v: f32 = parts.nth(1)?.trim().parse().ok()?;
-        Some((v / 255.0).clamp(0.0, 1.0))
+        // A node given in another model (RGB, CMYK) counts by its
+        // lightness, as the record's fountain does (#3095: only greys
+        // were read, and such a transparency opened solid).
+        let [r, g, b] = parse_color_spec(&s)?.to_rgb_f32_builtin();
+        Some((r * 0.2126 + g * 0.7152 + b * 0.0722).clamp(0.0, 1.0))
     };
-    let (first, last) = (grey("primaryColor")?, grey("secondaryColor")?);
+    let (mut first, mut last) = (grey("primaryColor")?, grey("secondaryColor")?);
+    // The section's start and end amounts run the nodes' transparency
+    // from the one to the other: 0 and 1 in every file seen, whichever
+    // grey comes first. A run from 1 down to 0 is taken as the reversed
+    // transparency (#2736: Reverse Fill on a radial transparency drew as
+    // the plain one; manual node edits swap the greys instead). Assumed:
+    // no file with a reversed transparency has been seen.
+    let amount = |key: &str| num(&tr, key).filter(|v| (0.0..=1.0).contains(v));
+    if let (Some(s), Some(e)) = (amount("startTransparency"), amount("endTransparency")) {
+        if e < s {
+            let run = |g: f32| {
+                let t = f64::from(1.0 - g);
+                (1.0 - (s + (e - s) * t)).clamp(0.0, 1.0) as f32
+            };
+            first = run(first);
+            last = run(last);
+        }
+    }
     let kind = match num(&fill, "fountainType").unwrap_or(1.0) as i64 {
         2 => FountainKind::Radial,
         3 => FountainKind::Conical,
@@ -2380,6 +2700,25 @@ pub(crate) fn object_transparency_mask(style: &str) -> Option<(tracedraw_core::F
         edge_pad,
         ..Default::default()
     };
+    // A radial run whose scales are 1 ends at the object's edge, half
+    // its width from the centre (#2735: circles whose transparency is
+    // solid at the rim in the reporter's screenshots; read as an edge pad
+    // the run reached the box's corners, half the diagonal, and the rim
+    // stayed part way). The run is placed by nodes in half sizes, the
+    // scales the radius across and down.
+    if kind == FountainKind::Radial {
+        let sx = num(&fill, "xScale").unwrap_or(1.0).abs();
+        let sy = num(&fill, "yScale").unwrap_or(sx).abs();
+        if (1e-3..=1e3).contains(&sx) && (1e-3..=1e3).contains(&sy) {
+            let c = fountain.offset;
+            fountain.edge_pad = 0.0;
+            fountain.handles = Some(tracedraw_core::style::FountainHandles {
+                start: c,
+                end: tracedraw_core::geometry::Point::new(c.x + sx, c.y),
+                skew: tracedraw_core::geometry::Point::new(c.x, c.y + sy),
+            });
+        }
+    }
     crate::mirror_centred_stops(&mut fountain);
     let target = num(&tr, "appliesTo").unwrap_or(2.0).clamp(0.0, 2.0) as u8;
     Some((Fill::Fountain(fountain), target))
@@ -2393,7 +2732,8 @@ pub(crate) fn object_transparency_mask(style: &str) -> Option<(tracedraw_core::F
 /// columns assumed listed alike, as TraceDraw writes them).
 pub(crate) fn frame_columns(style: &str) -> Option<(u32, f64)> {
     let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    let Json::Obj(items) = parse_json(t)? else {
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
         return None;
     };
     let Json::Obj(frame) = &items.iter().find(|(k, _)| k == "frame")?.1 else {
@@ -2402,16 +2742,24 @@ pub(crate) fn frame_columns(style: &str) -> Option<(u32, f64)> {
     let Json::Str(cols) = &frame.iter().find(|(k, _)| k == "columns")?.1 else {
         return None;
     };
-    let v: Vec<f64> = cols
-        .split(',')
-        .map(|p| p.trim().parse::<f64>().ok())
-        .collect::<Option<Vec<f64>>>()?;
+    let v = column_numbers(cols)?;
     let n = v.len().div_ceil(2);
     if !(2..=64).contains(&n) {
         return None;
     }
     let gap = v.get(1).copied().filter(|g| g.is_finite() && *g >= 0.0)?;
     Some((n as u32, gap))
+}
+
+/// The numbers of a frame's `columns` setting, each column's width and
+/// the gap after it. A file of version 27 with two columns lists them
+/// `"556846,127000|556846,0"`, a bar between columns; a comma between all
+/// of them is read too. The bar was not, so such a frame lost its columns
+/// (#3506).
+fn column_numbers(cols: &str) -> Option<Vec<f64>> {
+    cols.split([',', '|'])
+        .map(|p| p.trim().parse::<f64>().ok())
+        .collect()
 }
 
 /// The width of a paragraph frame from an object's version 16+ style
@@ -2421,7 +2769,8 @@ pub(crate) fn frame_columns(style: &str) -> Option<(u32, f64)> {
 /// 21 file with one column; several columns assumed alike).
 pub(crate) fn frame_width_units(style: &str) -> Option<f64> {
     let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    let Json::Obj(items) = parse_json(t)? else {
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
         return None;
     };
     let Json::Obj(frame) = &items.iter().find(|(k, _)| k == "frame")?.1 else {
@@ -2430,10 +2779,7 @@ pub(crate) fn frame_width_units(style: &str) -> Option<f64> {
     let Json::Str(cols) = &frame.iter().find(|(k, _)| k == "columns")?.1 else {
         return None;
     };
-    let v: Vec<f64> = cols
-        .split(',')
-        .map(|p| p.trim().parse::<f64>().ok())
-        .collect::<Option<Vec<f64>>>()?;
+    let v = column_numbers(cols)?;
     if v.is_empty() {
         return None;
     }
@@ -2472,6 +2818,76 @@ fn inline_fill_color(fill: &Json) -> Option<Option<tracedraw_core::Color>> {
     parse_color_spec(spec).map(Some)
 }
 
+/// An inline outline of a version 16+ style string (#4055):
+/// `{"width":"5000","color":"CMYK100,USER,...","behindFill":"0",
+/// "joinType":"0","miterLimit":"5",...}`, the width in 1/254000 inch
+/// (10000 to the millimetre). `Some(None)` for width 0 (no outline of
+/// the characters' own), `None` when the width is not given.
+fn inline_outline(outline: &Json) -> Option<Option<tracedraw_core::Stroke>> {
+    use tracedraw_core::{LineCap, LineJoin, Stroke};
+    let Json::Obj(items) = outline else {
+        return None;
+    };
+    let get = |key: &str| items.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let width = get("width").and_then(Json::num)?;
+    if !width.is_finite() || width <= 0.0 {
+        return Some(None);
+    }
+    let color = match get("color") {
+        Some(Json::Str(spec)) => parse_color_spec(spec).unwrap_or(tracedraw_core::Color::BLACK),
+        _ => tracedraw_core::Color::BLACK,
+    };
+    let mut st = Stroke::new(color, width / 10_000.0);
+    let flag = |key: &str| get(key).and_then(Json::num).is_some_and(|n| n != 0.0);
+    st.behind_fill = flag("behindFill");
+    st.scale_with_object = flag("scaleWithObject");
+    // Where the outline lies on the letters (#4356): 0 centred, 1 inside,
+    // 2 outside; any other value, or none, centred.
+    st.position = outline_position(get("justification").and_then(Json::num));
+    st.join = match get("joinType").and_then(Json::num) {
+        Some(1.0) => LineJoin::Round,
+        Some(2.0) => LineJoin::Bevel,
+        _ => LineJoin::Miter,
+    };
+    st.cap = match get("endCaps").and_then(Json::num) {
+        Some(1.0) => LineCap::Round,
+        Some(2.0) => LineCap::Square,
+        _ => LineCap::Butt,
+    };
+    if let Some(a) = get("miterLimit")
+        .and_then(Json::num)
+        .filter(|a| a.is_finite() && *a > 0.0)
+    {
+        st.miter_limit = a.clamp(
+            *Stroke::MITER_LIMIT_RANGE.start(),
+            *Stroke::MITER_LIMIT_RANGE.end(),
+        );
+    }
+    Some(Some(st))
+}
+
+/// The place of a character outline from its style string's
+/// `justification` (#4356): 0 centred on the letters' edges, 1 inside,
+/// 2 outside; others centred.
+pub(crate) fn outline_position(code: Option<f64>) -> tracedraw_core::OutlinePosition {
+    use tracedraw_core::OutlinePosition;
+    match code {
+        Some(1.0) => OutlinePosition::Inside,
+        Some(2.0) => OutlinePosition::Outside,
+        _ => OutlinePosition::Center,
+    }
+}
+
+/// The `justification` code [`outline_position`] reads for `position`.
+pub(crate) fn outline_position_code(position: tracedraw_core::OutlinePosition) -> u8 {
+    use tracedraw_core::OutlinePosition;
+    match position {
+        OutlinePosition::Center => 0,
+        OutlinePosition::Inside => 1,
+        OutlinePosition::Outside => 2,
+    }
+}
+
 /// A colour written `MODEL,PALETTE,v1,v2,...` in version 16+ style strings.
 pub(crate) fn parse_color_spec(spec: &str) -> Option<tracedraw_core::Color> {
     use tracedraw_core::Color;
@@ -2490,6 +2906,22 @@ pub(crate) fn parse_color_spec(spec: &str) -> Option<tracedraw_core::Color> {
             unit(nums[2], 255.0) * 100.0,
             unit(nums[3], 255.0) * 100.0,
         ),
+        // `CMYK100` holds its inks on 0..255 too where a value passes
+        // 100 (an orange outline written "CMYK100,USER,0,152,255,0,100",
+        // #4055), else on 0..100.
+        "CMYK100" if nums.len() >= 4 => {
+            let max = if nums[..4].iter().any(|v| *v > 100.0) {
+                255.0
+            } else {
+                100.0
+            };
+            Color::cmyk_pct(
+                unit(nums[0], max) * 100.0,
+                unit(nums[1], max) * 100.0,
+                unit(nums[2], max) * 100.0,
+                unit(nums[3], max) * 100.0,
+            )
+        }
         "CMYK" if nums.len() >= 4 => Color::cmyk_pct(
             unit(nums[0], 100.0) * 100.0,
             unit(nums[1], 100.0) * 100.0,
@@ -2561,6 +2993,21 @@ mod tests {
     }
 
     use super::*;
+
+    /// A style string asked for several sections is parsed once; a
+    /// string that is not JSON stays unread every time (#3200).
+    #[test]
+    fn a_style_string_is_parsed_once() {
+        let st = r#"{"fill":{"winding":"1"},"outline":{"miterLimit":"45"},"transparency":{}}"#;
+        let a = parse_json(st).expect("parsed");
+        let b = parse_json(st).expect("parsed");
+        assert!(std::rc::Rc::ptr_eq(&a, &b));
+        assert_eq!(object_fill_winding(st), Some(true));
+        assert_eq!(object_miter_limit(st), Some(45.0));
+        assert!(object_transparency_is_empty(st));
+        assert!(parse_json("{not json").is_none());
+        assert!(parse_json("{not json").is_none());
+    }
 
     /// Style strings of version 17 on are UTF-8: a font named in Chinese
     /// keeps its name; bytes that are not UTF-8 read in the code page of
@@ -2901,8 +3348,30 @@ mod tests {
             Some(210.0)
         );
         assert_eq!(frame_width_units(r#"{"frame":{}}"#), None);
+        // Version 27, two columns: a bar between the columns (#3506).
+        let two = r#"{"frame":{"columns":"556846,127000|556846,0","equalWidthColumns":"1"}}"#;
+        assert_eq!(frame_columns(two), Some((2, 127000.0)));
+        assert_eq!(frame_width_units(two), Some(556846.0 * 2.0 + 127000.0));
         assert_eq!(frame_width_units(r#"{"frame":{"columns":"x"}}"#), None);
         assert_eq!(frame_width_units("not json"), None);
+    }
+
+    /// A version 24 run's own outline (#4055): 5000 units is 0.5 mm, the
+    /// `CMYK100` colour on 0..255 an orange; width 0 is no outline.
+    #[test]
+    fn a_character_outline_is_read_from_the_style_string() {
+        let st = r#"{"character":{"fill":{"type":"1","primaryColor":"CMYK,USER,0,0,0,100,100,u"},"outline":{"width":"5000","color":"CMYK100,USER,0,152,255,0,100,00000000-0000-0000-0000-000000000000","behindFill":"0","type":"0","miterLimit":"5","joinType":"0"},"latin":{"font":"Arial","size":"1354667"}}}"#;
+        let s = parse_style_string(st);
+        let Some(Some(o)) = s.outline else {
+            panic!("{:?}", s.outline);
+        };
+        assert!((o.width - 0.5).abs() < 1e-9, "{o:?}");
+        assert_eq!(o.color.to_rgb8(), tracedraw_core::Color::cmyk_pct(0.0, 152.0 / 2.55, 100.0, 0.0).to_rgb8());
+        assert!(!o.behind_fill);
+        assert_eq!(o.join, tracedraw_core::LineJoin::Miter);
+        let none = parse_style_string(r#"{"character":{"outline":{"width":"0","color":"CMYK,USER,0,0,0,100,100,u"}}}"#);
+        assert_eq!(none.outline, Some(None));
+        assert!(parse_color_spec("CMYK100,USER,0,60,100,0,100,u").is_some_and(|c| c.to_rgb8() == tracedraw_core::Color::cmyk_pct(0.0, 60.0, 100.0, 0.0).to_rgb8()));
     }
 
     #[test]
@@ -2916,6 +3385,56 @@ mod tests {
         assert!((o.unwrap() - 0.5).abs() < 1e-9);
         assert_eq!(object_opacity(r#"{"transparency":{},"fill":{}}"#), None);
         assert_eq!(object_opacity(r#"{"fill":{}}"#), None);
+    }
+
+    #[test]
+    fn a_merge_mode_other_than_normal_is_named() {
+        // Normal (0), as every file seen holds it, or no mode: nothing.
+        for normal in [
+            r#"{"transparency":{"mode":"0","uniformTransparency":"0.3"}}"#,
+            r#"{"transparency":{}}"#,
+            r#"{"fill":{"mode":"3"}}"#,
+            "not json",
+        ] {
+            assert_eq!(object_transparency_merge_code(normal), None, "{normal}");
+        }
+        let s = r#"{"transparency":{"fill":{"type":"1"},"mode":"4","uniformTransparency":"0"}}"#;
+        assert_eq!(object_transparency_merge_code(s), Some(4));
+    }
+
+    #[test]
+    fn radial_transparency_reaches_the_object_edge() {
+        // #2735: a radial transparency of scale 1 ends at the object's
+        // edge, half its width from the centre, not at its box's corners.
+        use tracedraw_core::geometry::{Point, Rect};
+        use tracedraw_core::{Fill, FountainKind};
+        let style = |scale: &str| {
+            format!(
+                r#"{{"transparency":{{"fill":{{"type":"2","fountainType":"2","angle":"0","xCenterOffset":"0","yCenterOffset":"0","xScale":"{scale}","yScale":"{scale}","primaryColor":"GRAY255,USER,0,100,0","secondaryColor":"GRAY255,USER,255,100,0"}},"appliesTo":"2"}}}}"#
+            )
+        };
+        let b = Rect::new(0.0, 0.0, 40.0, 40.0);
+        for (scale, radius) in [("1", 20.0), ("0.5", 10.0)] {
+            let (mask, _) = object_transparency_mask(&style(scale)).expect("mask");
+            let Fill::Fountain(f) = mask else {
+                panic!("{mask:?}")
+            };
+            assert_eq!(f.kind, FountainKind::Radial);
+            assert_eq!(f.edge_pad, 0.0);
+            // The run's end, at the rim, and its centre.
+            let at = |x: f64| f.param_at(b, Point::new(x, 20.0)).expect("placed");
+            assert!(
+                (at(20.0 + radius) - 1.0).abs() < 1e-9,
+                "{scale}: {}",
+                at(20.0 + radius)
+            );
+            assert!(at(20.0).abs() < 1e-9);
+            // Centre first: the file's first colour, the rim's, is last.
+            assert_eq!(
+                f.stops.last().map(|s| s.color),
+                Some(tracedraw_core::Color::Gray { v: 0.0 })
+            );
+        }
     }
 
     #[test]
@@ -2985,9 +3504,31 @@ mod tests {
         assert_eq!(line_breaks("Fazendo\rum bolo"), "Fazendo\num bolo");
         assert_eq!(
             line_breaks("a\r\nb\u{2028}c\u{2029}d\u{0B}e"),
-            "a\nb\nc\nd\ne"
+            "a\nb\u{2028}c\nd\ne"
         );
         assert_eq!(line_breaks("plain"), "plain");
+        assert_eq!(soft_line_breaks("a\rb\r\nc"), "a\u{2028}b\r\nc");
+        assert_eq!(soft_line_breaks("plain"), "plain");
+    }
+
+    /// #1238: version 27 style strings hold the axes of a variable font
+    /// in `font_axes` after `font`; read as a font name it replaced the
+    /// real one, so the text was drawn with a substitute and the missing
+    /// fonts box named the axes.
+    #[test]
+    fn font_axes_are_not_a_font_name() {
+        for axes in [
+            "<10>2003265652<29>2003265652 0 400 200 700 400 ",
+            "",
+            "7",
+            "<",
+        ] {
+            let s = parse_style_string(&format!(
+                r#"{{"character":{{"latin":{{"charset":"0","font":"Example Serif","font_axes":"{axes}","italic":"0","size":"136823"}}}}}}"#
+            ));
+            assert_eq!(s.family.as_deref(), Some("Example Serif"), "{axes:?}");
+            assert_eq!(s.font_id, None, "{axes:?}");
+        }
     }
 
     #[test]
@@ -3016,23 +3557,52 @@ mod tests {
         assert_eq!(parse_style_string("{broken").size_pt, None);
     }
 
+    /// A Latin font in its vertical form (`@`) gives the East Asian font
+    /// of the run the `@` too, as the ideographs of a version 22 column
+    /// of #3217 are set in faces named without it under an `@` Latin face.
+    #[test]
+    fn a_vertical_latin_font_makes_the_east_asian_one_vertical() {
+        for (east, read) in [
+            ("站酷文艺体", "@站酷文艺体"),
+            ("Arial", "@Arial"),
+            ("@宋体", "@宋体"),
+        ] {
+            let s = parse_style_string(&format!(
+                r#"{{"character":{{"latin":{{"font":"@站酷文艺体"}},"farEast":{{"font":"{east}"}}}}}}"#
+            ));
+            assert_eq!(s.for_east_asian().family.as_deref(), Some(read), "{east}");
+        }
+        // Under a horizontal Latin face the East Asian one stays as named.
+        let s = parse_style_string(
+            r#"{"character":{"latin":{"font":"Arial"},"farEast":{"font":"SimSun"}}}"#,
+        );
+        assert_eq!(s.for_east_asian().family.as_deref(), Some("SimSun"));
+    }
+
     #[test]
     fn split_scripts_cuts_east_asian_runs() {
         assert!(is_east_asian('荣') && is_east_asian('〇') && is_east_asian('ア'));
         assert!(!is_east_asian('A') && !is_east_asian('é') && !is_east_asian('5'));
+        let (l, a) = (Script::Latin, Script::EastAsian);
         assert_eq!(
-            split_scripts("Ab 荣誉, 250g铜版纸\n"),
+            split_scripts("Ab 荣誉, 250g铜版纸\n", true, false),
             vec![
-                ("Ab ".to_string(), false),
-                ("荣誉, ".to_string(), true),
-                ("250g".to_string(), false),
-                ("铜版纸\n".to_string(), true),
+                ("Ab ".to_string(), l),
+                ("荣誉, ".to_string(), a),
+                ("250g".to_string(), l),
+                ("铜版纸\n".to_string(), a),
             ]
         );
         // Neutral characters at the start go with the first run.
-        assert_eq!(split_scripts(" 在"), vec![(" 在".to_string(), true)]);
-        assert_eq!(split_scripts(" \n"), vec![(" \n".to_string(), false)]);
-        assert!(split_scripts("").is_empty());
+        assert_eq!(
+            split_scripts(" 在", true, false),
+            vec![(" 在".to_string(), a)]
+        );
+        assert_eq!(
+            split_scripts(" \n", true, false),
+            vec![(" \n".to_string(), l)]
+        );
+        assert!(split_scripts("", true, false).is_empty());
     }
 
     #[test]
@@ -3071,6 +3641,50 @@ mod tests {
             r#"{"character":{"latin":{"font":"Arial","size":"42333"},"farEast":{"font":"Arial","size":"42333"}}}"#,
         );
         assert!(!same.asian.as_ref().unwrap().differs_from(&same));
+    }
+
+    /// #2886: the `RTL` section of a style string is the font of the
+    /// Arabic, Persian and Hebrew letters; a run changing only the size
+    /// keeps it at that size; the joiners and direction marks between
+    /// letters stay in their word's run.
+    #[test]
+    fn style_string_rtl_section_is_the_right_to_left_font() {
+        let s = parse_style_string(
+            r#"{"character":{"RTL":{"font":"IRNazanin","size":"543325"},"latin":{"font":"Arial","size":"84667"}}}"#,
+        );
+        assert_eq!(s.family.as_deref(), Some("Arial"));
+        let r = s.rtl.as_ref().expect("right-to-left font");
+        assert_eq!(r.family.as_deref(), Some("IRNazanin"));
+        assert!(r.differs_from(&s));
+        let rs = s.for_rtl();
+        assert_eq!(rs.family.as_deref(), Some("IRNazanin"));
+        assert!(
+            (rs.size_pt.unwrap() - 154.0).abs() < 0.1,
+            "{:?}",
+            rs.size_pt
+        );
+        assert!(rs.rtl.is_none());
+        let sized = RunStyle {
+            size_pt: Some(20.0),
+            ..RunStyle::default()
+        };
+        assert_eq!(sized.over(&s).rtl.and_then(|r| r.size_pt), Some(20.0));
+        assert!(is_rtl_script('ب') && is_rtl_script('ש') && is_rtl_script('ﻻ'));
+        assert!(!is_rtl_script('A') && !is_rtl_script('5') && !is_rtl_script('荣'));
+        let (l, r) = (Script::Latin, Script::Rtl);
+        assert_eq!(
+            split_scripts("Ab می\u{200c}بینید 12", false, true),
+            vec![
+                ("Ab ".to_string(), l),
+                ("می\u{200c}بینید ".to_string(), r),
+                ("12".to_string(), l),
+            ]
+        );
+        // East Asian letters are cut off only when asked for.
+        assert_eq!(
+            split_scripts("荣ب", false, true),
+            vec![("荣".to_string(), l), ("ب".to_string(), r)]
+        );
     }
 
     #[test]
@@ -3240,5 +3854,156 @@ mod tests {
         // Records that all name style 0 leave the lengths to cut the runs.
         let t = read_txsm(&txsm8(b"x\xc4y", &[0, 0, 0]), 8, 0, &mut |_| {}).expect("txsm");
         assert_eq!(t.paragraphs[0].runs[0].text, "x\u{c4}y");
+    }
+
+    /// A version 24 artistic text whose second style record is a print
+    /// merge field (bit 3 of its third word), as in the file of #2969.
+    fn txsm24_merge_field(field: &str, text: &[u8]) -> Vec<u8> {
+        fn style(b: &mut Vec<u8>, s: &str) {
+            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        }
+        fn utf16(b: &mut Vec<u8>, s: &str) {
+            for u in s.encode_utf16() {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        let mut b = Vec::new();
+        b.extend_from_slice(&u32::MAX.to_le_bytes()); // frame layout
+        b.extend_from_slice(&[0; 32]);
+        b.extend_from_slice(&1800u16.to_le_bytes());
+        b.extend_from_slice(&[0; 3]);
+        b.extend_from_slice(&1u32.to_le_bytes()); // one frame
+        b.extend_from_slice(&32u32.to_le_bytes());
+        b.extend_from_slice(&[0; 48]);
+        b.extend_from_slice(&0u32.to_le_bytes()); // not on a path
+        b.extend_from_slice(&[0; 8]);
+        b.extend_from_slice(&1u32.to_le_bytes()); // one paragraph
+        b.extend_from_slice(&13u32.to_le_bytes());
+        b.extend_from_slice(&[0, 0]);
+        style(
+            &mut b,
+            r#"{"character":{"latin":{"font":"Arial","size":"12700"}}}"#,
+        );
+        b.extend_from_slice(&2u32.to_le_bytes()); // two records
+        for (st, merge) in [([7u16, 0, 0x04], false), ([1, 0x3fff, 0x1c], true)] {
+            for w in st {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+            b.extend_from_slice(&3u32.to_le_bytes());
+            utf16(&mut b, "PTB");
+            if merge {
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&(field.len() as u16).to_le_bytes());
+                utf16(&mut b, field);
+                style(&mut b, r#"{"character":{"latin":{"font":"Gabriola"}}}"#);
+            } else {
+                style(&mut b, r#"{"character":{}}"#);
+            }
+        }
+        b.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        for _ in text {
+            b.extend_from_slice(&[0, 0, 1 << 1, 0, 0, 0, 0, 0]);
+        }
+        b.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        b.extend_from_slice(text);
+        b.push(0); // no letter positions
+        b
+    }
+
+    #[test]
+    fn version_24_text_of_a_print_merge_field_is_read() {
+        let d = txsm24_merge_field("EVTI", b"\xa0<EVTI>");
+        let t = read_txsm(&d, 24, 0, &mut |w| panic!("{w}")).expect("txsm");
+        let runs: Vec<(&str, Option<&str>)> = t.paragraphs[0]
+            .runs
+            .iter()
+            .map(|r| (r.text.as_str(), r.style.family.as_deref()))
+            .collect();
+        assert_eq!(runs, [("\u{a0}<EVTI>", Some("Gabriola"))]);
+        // Field names of other lengths keep the records after them in step.
+        let d = txsm24_merge_field("DS", b"\xa0<DS>");
+        let t = read_txsm(&d, 24, 0, &mut |w| panic!("{w}")).expect("txsm");
+        assert_eq!(t.paragraphs[0].runs[0].text, "\u{a0}<DS>");
+        // A record cut inside the field name is not read past the end.
+        for cut in 0..d.len() {
+            let _ = read_txsm(&d[..cut], 24, 0, &mut |_| {});
+        }
+    }
+
+    /// A version 18 artistic text whose second style record is a graphic
+    /// placed in the line (bit 1 of its third word: a word, the graphic's
+    /// byte count and its bytes before the locale), as the two texts of
+    /// the file of #3181 hold one after their first letter. The text is
+    /// read, the graphic left out with a warning.
+    #[test]
+    fn version_18_text_with_a_graphic_in_the_line_is_read() {
+        fn style(b: &mut Vec<u8>, s: &str) {
+            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        }
+        let graphic = b"CMX3\x1b\0\0\0\x16\0\0\0Corel Binary Meta File\x01\0\0\0";
+        let mut b = Vec::new();
+        b.extend_from_slice(&1u32.to_le_bytes()); // frame layout
+        b.extend_from_slice(&[0; 32]);
+        b.extend_from_slice(&1700u16.to_le_bytes());
+        b.extend_from_slice(&[0; 3]);
+        b.extend_from_slice(&1u32.to_le_bytes()); // one frame
+        b.extend_from_slice(&32u32.to_le_bytes());
+        b.extend_from_slice(&[0; 48]);
+        b.extend_from_slice(&0u32.to_le_bytes()); // not on a path
+        b.extend_from_slice(&[0; 8]);
+        b.extend_from_slice(&1u32.to_le_bytes()); // one paragraph
+        b.extend_from_slice(&66u32.to_le_bytes());
+        b.extend_from_slice(&[0, 0]);
+        style(
+            &mut b,
+            r#"{"character":{"latin":{"font":"Arial","size":"12700"}}}"#,
+        );
+        b.extend_from_slice(&2u32.to_le_bytes()); // two records
+        for (st, picture) in [([6u16, 0, 0x04], false), ([1, 0x3fff, 0x06], true)] {
+            for w in st {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+            if picture {
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&(graphic.len() as u32).to_le_bytes());
+                b.extend_from_slice(graphic);
+            }
+            b.extend_from_slice(&3u32.to_le_bytes());
+            for u in "ENS".encode_utf16() {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+            if picture {
+                style(&mut b, r#"{"character":{"latin":{"font":"Gabriola"}}}"#);
+            } else {
+                style(&mut b, r#"{"character":{}}"#);
+            }
+        }
+        let text = b"G\xa0rass";
+        b.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        for k in 0..text.len() {
+            let idx = if k == 1 { 1u8 } else { 0 };
+            b.extend_from_slice(&[0, 0, idx << 1, 0, 0, 0, 0, 0]);
+        }
+        b.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        b.extend_from_slice(text);
+        b.push(0); // no letter positions
+        let mut warnings = Vec::new();
+        let t = read_txsm(&b, 18, 0, &mut |w| warnings.push(w)).expect("txsm");
+        let all: String = t.paragraphs[0].runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(all, "G\u{a0}rass");
+        assert_eq!(
+            t.paragraphs[0].runs[1].style.family.as_deref(),
+            Some("Gabriola")
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("graphic")),
+            "{warnings:?}"
+        );
+        // A record cut inside the graphic is not read past the end.
+        for cut in 0..b.len() {
+            let _ = read_txsm(&b[..cut], 18, 0, &mut |_| {});
+        }
     }
 }

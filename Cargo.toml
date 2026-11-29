@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.44.0"
+version = "0.53.0"
 edition = "2021"
 authors = ["TraceDraw members and contributors"]
 license = "MIT OR Apache-2.0"
@@ -39,6 +39,7 @@ tracedraw-tracecut = { path = "crates/tracecut" }
 
 kurbo = { version = "0.13", features = ["serde"] }
 tiny-skia = "0.12"
+fontdb = "0.24"
 ttf-parser = { version = "0.25", features = ["gvar-alloc"] }
 rustybuzz = "0.20"
 unicode-general-category = "1.1"

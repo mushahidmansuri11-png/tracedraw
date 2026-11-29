@@ -139,9 +139,20 @@ the dialog keeps what was read until OK or Cancel.
 - Text: `BT`/`ET` blocks with Tf, Td, TD, Tm, T*, TL, Tc, Tw, Tz, Ts, Tr,
   Tj, TJ, ' and ". Consecutive strings on the same baseline merge into
   one artistic text object; a gap over 0.18 em (or a TJ adjustment under
-  -180) inserts a space. Font family comes from BaseFont without the
-  subset prefix (`Arial-BoldMT` becomes Arial, bold), bold and italic
-  from the name, the descriptor flags and StemV. Characters decode
+  -180) inserts a space. A TJ adjustment of more than an em back (over
+  1000) or more than three ems on (under -3000) ends the text: the next
+  string is a text of its own at its place, as drawing programs write the
+  labels of a column in one array (#3508,
+  `pdf_import::tests::labels_set_apart_in_one_array_keep_their_places`).
+  Font family comes from BaseFont without the
+  subset prefix (`Arial-BoldMT` becomes Arial, bold); a part after the
+  dash that holds a number stays, so `Raj-01` keeps its
+  whole name in the missing fonts list (#3554,
+  `pdf_import::tests::a_numbered_font_keeps_its_number`). Only the parts
+  that name a style go: a word of the family's own name stays, its dash
+  read as a space, so `Lohit-Devanagari` is Lohit Devanagari, not Lohit,
+  while `Khand-Bold` is Khand, bold (#3651). Bold and italic
+  come from the name, the descriptor flags and StemV. Characters decode
   through ToUnicode CMaps (bfchar, bfrange), then the font's Encoding
   (WinAnsi, MacRoman, Standard, Differences with glyph names), then
   Latin-1. Advances use Widths, W/DW for CID fonts, and Helvetica metrics
@@ -159,9 +170,49 @@ the dialog keeps what was read until OK or Cancel.
   simple CFF fonts (`pdf_glyphs.rs`). Each glyph sits at
   `Trm * translate(advance) * scale(Tfs * Th, Tfs)` with the font's units
   per em (CFF: its FontMatrix); the fill colour and opacity are the
-  text's, clipping as for text. Text whose font is not embedded (or a
+  text's, clipping as for text. The curve fills by the nonzero rule, as
+  the font does, so letters that touch or overlap, and a letter whose own
+  contours cross, stay filled there instead of showing a hole (#3525).
+  Text whose font is not embedded (or a
   Type 3 font) stays text, and the app turns it into curves with the
   installed font that stands in (`remaining_text_to_curves`).
+- Paragraph text (#2323, `ImportOptions::text_as_paragraphs`, the Join
+  lines into paragraph text box under Text in the Import PDF dialog and
+  Options > File Formats, `pdf_text_paragraphs`, on at first): a PDF
+  keeps no paragraphs, only lines. After the pages are read
+  (`pdf_paragraphs.rs`), the texts of a line (pieces in other fonts, a
+  bold word) join into one, and lines that follow one another in the
+  page's objects become one paragraph text frame when they are in the
+  same font, size, turn and opacity, each 0.8 to 2.5 em under the last
+  at the same spacing, and lined up on the left (the first line may be
+  indented, and so may the first line of each paragraph after it),
+  centred or on the right. A line that starts with a piece in another
+  font than its own (a list item's bullet in a symbol font) starts an
+  item of its own and is not run on into the line above (#3551,
+  `pdf_paragraphs::tests::a_bulleted_line_is_not_run_on`). A line with
+  room left for the next line's
+  first word (letters of 0.65 em) ends its paragraph (a line break);
+  the others run on with a space (none after a hyphen). Lines lined up
+  on the left whose full lines all end within 0.3 mm of one another are
+  justified. The frame keeps the spacing in points (Leading in points),
+  and is laid out with the text engine before it replaces its lines:
+  only if the engine breaks the text where the file broke it, with the
+  baselines where the file has them, in a frame 0.3 mm, 1.5 % or 4 %
+  wider than the lines, else each line ended by a line break in a frame
+  10 % wider, else the lines stay artistic texts. The frame's top is
+  where the engine puts the first baseline that far down. A frame whose
+  last line is full goes on in the next block in the same font, about as
+  wide and as spaced, when that block starts the next column of the page
+  (higher up, to the right) or the next page: its text ends with the
+  space between them and both carry the object data `pdf.flow`
+  (`chain:place`), which the app turns into the links of linked frames
+  (`text.next`, `text.prev`) once they have their ids
+  (`textflow::imported_flow_links`), on Open and on Import, in the same
+  undo step. Text typed in the first frame then flows on into the next
+  (`textflow::tests::a_pdf_with_text_running_over_a_page_opens_as_linked_frames`,
+  `crates/io/tests/pdf_paragraphs.rs`). A family a PDF names without its
+  spaces ("DejaVuSans") draws in that family, not in a stand-in with
+  other widths (`family_spelling::a_family_spelt_without_spaces_is_found`).
 - The app asks how to read the text when a PDF or AI file is opened or
   imported (the Import PDF dialog: Text or Curves, Do not ask again);
   Options > File Formats keeps the choice (`pdf_text_as_curves`,
@@ -280,6 +331,17 @@ their own crypt filter and signature contents are left alone.
   `pictures_are_reduced_only_when_asked_on_the_desktop`.
 - Garbage and truncated input return an error, never a panic.
 
+- Hebrew and Arabic read in Text mode come back in the order they are
+  typed. A PDF draws such text as it shows, its glyphs left to right on
+  the page, and the text kept that order, so "שלום" came in as "םולש",
+  from TraceDraw's own PDF exports too. A line that holds letters written
+  right to left goes through the Unicode bidirectional algorithm: its
+  Hebrew and Arabic words turn around, the Latin words and numbers among
+  them read as before, and a letter keeps the points or vowel marks after
+  it. Text that an `ActualText` gives is in typed order already and stays
+  as it is (`pdf_import::tests::hebrew_and_arabic_from_a_pdf_come_back_in_typed_order`).
+  A line of right-to-left text that starts with a Latin word on the page
+  is taken as left-to-right text, as other PDF readers take it.
 - Devanagari text (Hindi, Marathi, Nepali, ...) read in Text mode comes
   back in the order it is typed: a PDF draws the short i sign (ि) before
   the consonant cluster it belongs to and the reph (र्) after its
@@ -317,6 +379,21 @@ their own crypt filter and signature contents are left alone.
   An empty `ActualText` or one of soft hyphens leaves the glyphs (a
   hyphen drawn at a line end) their own characters
   (`pdf_import::tests::hindi_drawn_apart_or_with_actual_text_comes_in_as_typed_words`).
+  An `ActualText` that starts with a tab or space, over a space glyph and
+  then a letter the tab stop moved on, keeps its letter: the space stays
+  in the first text and the rest goes to the letter's text, so पृष्ठ after
+  a tab no longer came in as िृष्ठ. A short i sign right after a letter
+  an `ActualText` gave is typed after that letter and stays there: a word
+  processor's Hindi PDF that gives some letters by `ActualText` and the
+  rest in typed order showed निदेशालय, विभाग and अनिल as नदिेशालय, वभिाग
+  and अनलि (#3177,
+  `pdf_import::tests::hindi_typed_after_an_actual_text_letter_keeps_its_i_signs`).
+  A text that begins with tabs or spaces (a list item's tab after its
+  bullet, drawn as a space glyph, then the letters moved on with `Td`)
+  comes in without them and starts where its first letter was drawn:
+  the tab was kept, so in another font the letters slid back over the
+  bullet, as डॉ. did in a Hindi list (#3718,
+  `pdf_import::tests::leading_tab_or_space_is_left_out_and_text_starts_at_its_first_letter`).
 - Hindi written by Export as PDF with its font comes back as the typed
   words, shaped to the glyphs of the original: all 59 words of the
   Devanagari corpus (35 came back wrong before, with letters doubled,
@@ -390,3 +467,25 @@ their own crypt filter and signature contents are left alone.
   Devanagari font, which the tests also install; the reporter's own file
   uses a system font we cannot ship or install here, so it was not
   opened with its font.
+
+  Without the font installed, the embedded font's own outlines are read
+  first (`crates/io/src/pdf_indic_shapes.rs`): a glyph the `cmap` does
+  not name is drawn with the outlines of glyphs it does name. A glyph
+  whose contours are, point for point, a named letter's contours and a
+  named sign's (each set moved as a whole) stands for the letter and the
+  sign (कु, कू, न् with its virama shown, ें, ों, ीं; the aa sign with
+  the e or ai sign makes the o or au sign); a glyph all of whose points
+  are points of a consonant's outline, with fewer of them and a shorter
+  advance, is its half form (श्); a glyph with the short i sign's advance
+  and foot that shares a good part of its hook is the short i sign drawn
+  longer for a wider cluster. These texts are taken as the `cmap`'s are,
+  and the other glyphs are worked out from them by the rules above (the
+  half form of क, drawn unlike क, follows from the short i sign before
+  it being known). Only an exact match counts; a glyph that two readings
+  fit is left to the rules. On the second file sent with #1806 (a
+  letter in a Hindi font with no `GSUB` in its subset), स्कूल came in as
+  स्ूल, मुश्किल as मुक्किल, विश्वास as विविास and उपयुक्त as उपयुति; all
+  its words now come in as typed
+  (`pdf_import::tests::glyphs_the_map_holds_nowhere_are_read_off_their_outlines`,
+  `pdf_indic_shapes::tests`, with a small TrueType font the tests
+  build).

@@ -57,6 +57,68 @@ mantém todos e [[menu.object.boundary]] mantém todos.
 Áreas preenchidas lado a lado, e os resultados de Soldar, Aparar e Interseção,
 se encontram exatamente onde os contornos se cruzam, sem fresta entre eles.
 
+## Pedaços e combinação ao vivo {#pieces}
+
+Estes comandos ficam no mesmo submenu. Cada um troca os objetos selecionados
+num só passo de desfazer:
+
+- [[menu.object.break_pieces]] corta os objetos sobrepostos em todos os
+  pedaços que os contornos formam, cada um com o preenchimento do objeto de
+  cima. Mesmo embaixo do objeto de cima, as bordas dos objetos de baixo
+  continuam cortando.
+- [[menu.object.merge_colors]] mantém o que aparece de cada objeto e junta
+  os pedaços que se tocam e têm o mesmo preenchimento.
+- [[menu.object.cut_to_top]] recorta os objetos de baixo pelo contorno do
+  objeto de cima, depois remove o objeto de cima.
+- [[menu.object.piece_outlines]] transforma cada pedaço num contorno sem
+  preenchimento, na cor do pedaço.
+- [[menu.object.exclude]] faz uma só curva onde um número ímpar de objetos
+  se sobrepõe: onde dois se sobrepõem, a sobreposição é recortada.
+
+Os resultados ficam juntos num grupo, sem contorno (menos em Excluir
+sobreposições, que mantém o contorno do objeto de cima).
+
+[[menu.object.combine_live]] mantém os objetos. Ele os agrupa e desenha o
+grupo como uma curva combinada, com a pintura do objeto de cima. Na entrada
+[[effect.combine]] do painel Efeitos, escolha [[menu.object.weld]],
+[[menu.object.back_minus_front]] (com a pintura do objeto de baixo),
+[[menu.object.intersect]] ou [[menu.object.exclude]]. Mover ou editar um
+objeto dentro do grupo atualiza a curva, e Converter em curvas a torna
+definitiva.
+
+![Quebrar em pedaços: cada pedaço de três objetos sobrepostos, afastados aqui para aparecerem](../../img/lines-shapes-shaping-pieces-1.png)
+
+![Contornos dos pedaços: cada pedaço como contorno na sua cor](../../img/lines-shapes-shaping-pieces-2.png)
+
+## Cortar por um objeto, em grade, e limpar {#cutting}
+
+- [[menu.object.cut_below]] usa o único objeto selecionado como faca. Cada
+  objeto embaixo dele na página que ele cobre é cortado pelo contorno nas
+  partes de dentro e de fora. Cada parte mantém a pintura e o lugar do
+  objeto. A faca é removida. Grupos, textos e imagens ficam como estão.
+- [[menu.object.cut_grid]] transforma cada objeto selecionado em linhas e
+  colunas de peças, na pintura e no lugar do objeto. A janela tem os
+  mesmos quatro campos para as linhas e para as colunas: o número, a
+  altura ou largura de cada uma, o espaço entre elas e o total que
+  ocupam juntas. O total começa com o tamanho do objeto; mudar o número,
+  o espaço ou o total reparte o total de novo, e digitar uma altura ou
+  largura mantém o número e muda o total. Um total menor que o objeto
+  monta a grade a partir do canto superior esquerdo do objeto. Manter a
+  forma do objeto faz das peças as partes do objeto dentro de cada caixa
+  (um círculo é dividido em pedaços de círculo) em vez de caixas
+  inteiras; Adicionar linhas-guia coloca uma linha-guia em cada borda
+  das linhas e colunas; Agrupar as peças mantém todas em um grupo. Com
+  Prévia ligada, o desenho mostra as peças como linhas sobre o objeto
+  enquanto a janela está aberta, e a janela diz quantas peças serão e o
+  tamanho delas.
+- [[menu.object.remove_strays]] remove pontos isolados, curvas sem
+  preenchimento, sem contorno e sem efeito, e textos artísticos vazios das
+  camadas destravadas da página. A barra de status diz quantos saíram.
+
+Cada um é um só passo de desfazer.
+
+![A janela Cortar em grade sobre uma elipse selecionada](../../img/lines-shapes-shaping-cutting.png)
+
 ## O painel Modelagem {#shaping-docker}
 
 Abra o painel [[docker.shaping]] com
@@ -73,6 +135,27 @@ Abra o painel [[docker.shaping]] com
 3. Selecione os objetos, o alvo por último.
 4. Clique no botão com o nome da operação. Ele fica claro até haver objetos
    suficientes selecionados, e uma linha diz quantos são necessários.
+
+## Deslocamento de contorno {#outline-offset}
+
+[[menu.object.outline_offset]] (menu Objeto) desenha um novo contorno a uma
+distância definida dos objetos selecionados, como uma curva separada:
+
+1. Selecione os objetos e escolha [[menu.object.outline_offset]].
+2. Digite a [[dialog.outline_offset_distance]], nas unidades do desenho.
+3. Escolha [[dialog.outline_offset_outside]] ou [[dialog.outline_offset_inside]]
+   e clique em OK.
+
+Cada objeto ganha uma curva nova com o preenchimento e o contorno do
+objeto; o original fica como está. Uma curva externa vai para trás do seu
+objeto e uma interna, para a frente, e as curvas novas ficam
+selecionadas. Uma linha aberta ganha uma faixa fechada em volta dos dois
+lados. Cantos deixa os cantos do novo contorno vivos, arredondados ou
+chanfrados, e Contornos cria vários de uma vez, cada um à distância do
+anterior. Com a prévia ligada, o desenho mostra os novos contornos
+enquanto a janela está aberta. A janela lembra a última distância, os
+cantos e o número. Para contornos que continuam ligados ao objeto, use a
+ferramenta Contorno.
 
 Relacionado: [[menu.object.combine]] (<kbd>Ctrl+L</kbd>) torna vários objetos
 uma única curva sem mudar as formas, e [[menu.object.break_apart]] separa uma

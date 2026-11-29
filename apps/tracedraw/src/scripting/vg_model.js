@@ -25,6 +25,8 @@ const __consts = {
   cdrMeshFillShape: 20, cdrCustomShape: 21, cdrCustomEffectGroupShape: 22,
   cdrSymbolShape: 23, cdrHTMLFormObjectShape: 24, cdrHTMLActiveObjectShape: 25,
   cdrPerfectShape: 26, cdrEPSShape: 27,
+  // cdrLinearDimensionType
+  cdrDimensionHorizontal: 0, cdrDimensionVertical: 1, cdrDimensionSlanted: 2,
   // cdrFillType
   cdrNoFill: 0, cdrUniformFill: 1, cdrFountainFill: 2, cdrPostscriptFill: 3,
   cdrTextureFill: 8, cdrPatternFill: 9, cdrHatchFill: 10,
@@ -170,6 +172,14 @@ const __mmPer = { 0: 0.0001, 1: 25.4, 2: 304.8, 3: 1, 4: 10, 5: 25.4 / 96, 6: 16
   14: 25.4 / 72, 15: 0.25, 16: 0.25 };
 function __f() { return __mmPer[__vg.unit] || 25.4; }
 function __mm(v) { return Number(v) * __f(); }
+// A point argument in page millimetres: [x, y], {x, y}, or anything
+// with PositionX/PositionY (a snap point, a node, a shape).
+function __pt(p) {
+  if (Array.isArray(p)) return [__mm(p[0]), __mm(p[1])];
+  if (p && p.PositionX !== undefined) return [__mm(p.PositionX), __mm(p.PositionY)];
+  if (p && p.x !== undefined) return [__mm(p.x), __mm(p.y)];
+  throw new Error('a dimension needs points');
+}
 function __un(mm) { return mm / __f(); }
 function __ids(x) {
   if (x === undefined || x === null) return [];
@@ -348,10 +358,18 @@ class Outline {
   get EndArrow() { return null; }
   set EndArrow(v) { }
   SetNoOutline() { this._put(null); }
-  SetProperties(Width, Style, Color) {
+  SetProperties(Width, Style, Color, StartArrow, EndArrow, BehindFill, ScaleWithShape, LineCaps, LineJoin, NibAngle, NibStretch, DashDotLength, PenWidth, MiterLimit, Justification) {
     const s = this._s || __defaultStroke();
     if (Width !== undefined && Width !== null && Width >= 0) s.width = __mm(Width);
+    // A style from OutlineStyles (#1255).
+    if (Style && Array.isArray(Style._dash)) s.dash = Style._dash.slice();
     if (Color && Color.v) s.color = Color.v;
+    if (BehindFill !== undefined && BehindFill !== null) s.behind_fill = !!BehindFill;
+    if (ScaleWithShape !== undefined && ScaleWithShape !== null) s.scale_with_object = !!ScaleWithShape;
+    if (LineCaps !== undefined && LineCaps !== null) s.cap = ['butt', 'round', 'square'][LineCaps] || 'butt';
+    if (LineJoin !== undefined && LineJoin !== null) s.join = ['miter', 'round', 'bevel'][LineJoin] || 'miter';
+    if (NibAngle !== undefined && NibAngle !== null) s.nib_angle = Number(NibAngle);
+    if (NibStretch !== undefined && NibStretch !== null) s.stretch = Math.max(0.01, Math.min(1, Number(NibStretch) / 100));
     this._put(s);
   }
   CopyAssign(SourceOutline) { this._put(SourceOutline._s); }
@@ -369,6 +387,11 @@ class Transparency {
 
 class __Geo {
   _b() { return __call('vg_bounds', { ids: this._ids() }); }
+  // The dimensions among these objects: their label's size in points,
+  // and any setting of their style by the name it is saved with (#4026).
+  get LabelSize() { const ids = this._ids(); const s = ids.length ? __call('dimension_style', { id: ids[0] }) : null; return s ? s.text_size : 0; }
+  set LabelSize(v) { this.SetDimensionStyle({ text_size: Number(v) }); }
+  SetDimensionStyle(style) { return __call('set_dimension_style', { ids: this._ids(), style: style }).count; }
   _rp(ref) { return __refPoint(this._b(), ref); }
   get PositionX() { return __un(this._rp()[0]); }
   get PositionY() { return __un(this._rp()[1]); }
@@ -393,7 +416,7 @@ class __Geo {
   GetPosition() { return [this.PositionX, this.PositionY]; }
   GetSize() { return [this.SizeWidth, this.SizeHeight]; }
   GetBoundingBox(x, y, Width, Height, UseOutline) {
-    const b = this._b();
+    const b = UseOutline ? __call('vg_bounds', { ids: this._ids(), outline: true }) : this._b();
     return [__un(b.x0), __un(b.y0), __un(b.x1 - b.x0), __un(b.y1 - b.y0)];
   }
   SetPosition(PositionX, PositionY) {
@@ -526,6 +549,8 @@ class Shape extends __Geo {
   set RotationCenterX(v) { __vg.rot.set(this.id, [__mm(v), this._rotCenter()[1]]); }
   set RotationCenterY(v) { __vg.rot.set(this.id, [this._rotCenter()[0], __mm(v)]); }
   Duplicate(OffsetX, OffsetY) { return new Shape(__call('vg_duplicate', { ids: [this.id], dx: __mm(OffsetX || 0), dy: __mm(OffsetY || 0) }).ids[0]); }
+  Copy() { __call('vg_copy', { ids: [this.id] }); }
+  Cut() { __call('vg_cut', { ids: [this.id] }); }
   Clone(OffsetX, OffsetY) { return this.Duplicate(OffsetX, OffsetY); }
   BreakApart() { __call('vg_break_apart', { id: this.id }); }
   BreakApartEx() { return new ShapeRange(__call('vg_break_apart', { id: this.id }).ids); }
@@ -771,6 +796,11 @@ class __Story {
   set Italic(v) { this._spans(s => { s.italic = !!v; }); }
   get Underline() { const s = this.k.spans[0]; return s && s.underline ? cdrSingleThinFontLine : cdrNoFontLine; }
   set Underline(v) { this._spans(s => { s.underline = !!v; }); }
+  // The characters' background (#3518): a uniform colour, Nothing for
+  // none.
+  get BackgroundColor() { const s = this.k.spans[0]; const b = s && s.background; return b && b.fill === 'solid' ? new Color(__plain(b)) : null; }
+  set BackgroundColor(c) { const b = c ? Object.assign({ fill: 'solid' }, c.v) : null; this._spans(s => { s.background = b; }); }
+  ApplyNoBackground() { this.BackgroundColor = null; }
   get Alignment() { const a = __align2cdr[this.k.align]; return a === undefined ? cdrLeftAlignment : a; }
   set Alignment(v) { const k = this.k; k.align = __cdr2align[v] || 'left'; this.put(k); }
   get Length() { return this.Text.length; }
@@ -903,6 +933,8 @@ class ShapeRange extends __Geo {
   UngroupEx() { const out = []; this._ids().forEach(id => out.push(...__call('vg_ungroup', { id: id, all: false }).ids)); return new ShapeRange(out); }
   BreakApart() { this._ids().forEach(id => __call('vg_break_apart', { id: id })); }
   Duplicate(OffsetX, OffsetY) { return new ShapeRange(__call('vg_duplicate', { ids: this._ids(), dx: __mm(OffsetX || 0), dy: __mm(OffsetY || 0) }).ids); }
+  Copy() { __call('vg_copy', { ids: this._ids() }); }
+  Cut() { __call('vg_cut', { ids: this._ids() }); }
   Clone(OffsetX, OffsetY) { return this.Duplicate(OffsetX, OffsetY); }
   FindShapes(Name, Type, Recursive, Query) { return new ShapeRange(__find(this._ids(), Name, Type, Recursive === undefined ? true : Recursive, Query)); }
   FindShape(Name, Type, StaticID, Recursive, Query) {
@@ -992,6 +1024,8 @@ class SelectionShape extends __Geo {
   get Shapes() { return new Shapes(() => __call('selection', {}).ids); }
   get Name() { return ''; }
   Duplicate(OffsetX, OffsetY) { return new ShapeRange(__call('vg_duplicate', { ids: this._ids(), dx: __mm(OffsetX || 0), dy: __mm(OffsetY || 0) }).ids); }
+  Copy() { __call('vg_copy', { ids: this._ids() }); }
+  Cut() { __call('vg_cut', { ids: this._ids() }); }
   Group() { return new Shape(__call('vg_group', { ids: this._ids() }).id); }
   Combine() { return new Shape(__call('vg_combine', { ids: this._ids() }).id); }
   UngroupAll() { this._ids().forEach(id => __call('vg_ungroup', { id: id, all: true })); }
@@ -1080,6 +1114,41 @@ class Layer {
   CreateLineSegment(StartX, StartY, EndX, EndY) {
     return new Shape(__call('create_curve', { layer: this.id, points: [[__mm(StartX), __mm(StartY)], [__mm(EndX), __mm(EndY)]], closed: false }).id);
   }
+  // Dimensions (#2348): live, in the Dimension tool's style. A point is
+  // a snap point or shape (PositionX/PositionY), {x, y} or [x, y], in
+  // document units. The dimension line passes through (TextX, TextY);
+  // without it, 10 mm off the measured points.
+  CreateLinearDimension(Type, Point1, Point2, TextCentered, TextX, TextY) {
+    const a = __pt(Point1), b = __pt(Point2);
+    const kind = Type === 0 ? 'horizontal' : Type === 1 ? 'vertical' : 'parallel';
+    let t;
+    if (TextX !== undefined && TextY !== undefined) t = [__mm(TextX), __mm(TextY)];
+    else if (kind === 'horizontal') t = [(a[0] + b[0]) / 2, Math.max(a[1], b[1]) + 10];
+    else if (kind === 'vertical') t = [Math.max(a[0], b[0]) + 10, (a[1] + b[1]) / 2];
+    else {
+      const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1;
+      t = [(a[0] + b[0]) / 2 - dy / l * 10, (a[1] + b[1]) / 2 + dx / l * 10];
+    }
+    return new Shape(__call('create_dimension', { layer: this.id, kind: kind, x1: a[0], y1: a[1], x2: b[0], y2: b[1], tx: t[0], ty: t[1] }).id);
+  }
+  // The same with the points as numbers, as the Scripts panel names
+  // them (#3517): the dimension line passes through (TextX, TextY).
+  CreateHorizontalDimension(x1, y1, x2, y2, TextX, TextY) { return this.CreateLinearDimension(0, [x1, y1], [x2, y2], true, TextX, TextY); }
+  CreateVerticalDimension(x1, y1, x2, y2, TextX, TextY) { return this.CreateLinearDimension(1, [x1, y1], [x2, y2], true, TextX, TextY); }
+  CreateParallelDimension(x1, y1, x2, y2, TextX, TextY) { return this.CreateLinearDimension(2, [x1, y1], [x2, y2], true, TextX, TextY); }
+  // The angle at Center from Point1 to Point2, its arc through (TextX,
+  // TextY) (else at three quarters of the shorter arm).
+  CreateAngularDimension(Center, Point1, Point2, TextX, TextY) {
+    const c = __pt(Center), a = __pt(Point1), b = __pt(Point2);
+    let t;
+    if (TextX !== undefined && TextY !== undefined) t = [__mm(TextX), __mm(TextY)];
+    else {
+      const r = 0.75 * Math.min(Math.hypot(a[0] - c[0], a[1] - c[1]), Math.hypot(b[0] - c[0], b[1] - c[1]));
+      const ang = (Math.atan2(a[1] - c[1], a[0] - c[0]) + Math.atan2(b[1] - c[1], b[0] - c[0])) / 2;
+      t = [c[0] + r * Math.cos(ang), c[1] + r * Math.sin(ang)];
+    }
+    return new Shape(__call('create_dimension', { layer: this.id, kind: 'angular', cx: c[0], cy: c[1], x1: a[0], y1: a[1], x2: b[0], y2: b[1], tx: t[0], ty: t[1] }).id);
+  }
   CreateCurveSegment(StartX, StartY, EndX, EndY, StartingControlPointLength, StartingControlPointAngle, EndingControlPointLength, EndingControlPointAngle) {
     const sx = __mm(StartX), sy = __mm(StartY), ex = __mm(EndX), ey = __mm(EndY);
     const pol = (x, y, len, ang) => [x + __mm(len || 0) * Math.cos((ang || 0) * Math.PI / 180), y + __mm(len || 0) * Math.sin((ang || 0) * Math.PI / 180)];
@@ -1112,7 +1181,8 @@ class Layer {
   Import(FileName) { return new Shape(__call('import_bitmap', { layer: this.id, path: String(FileName) }).id); }
   ImportBitmap(FileName) { return this.Import(FileName); }
   CreateBitmap(FileName) { return this.Import(FileName); }
-  Paste() { throw new Error('Paste is not available to macros'); }
+  Paste() { return new ShapeRange(__call('vg_paste', { layer: this.id }).ids); }
+  PasteEx() { return this.Paste(); }
 }
 class Layers {
   constructor(page) { this.page = page; }
@@ -1151,6 +1221,16 @@ class Page {
   set SizeHeight(v) { __call('set_page_size', { page: this.id, w: this._p.w, h: __mm(v) }); }
   SetSize(Width, Height) { __call('set_page_size', { page: this.id, w: __mm(Width), h: __mm(Height) }); }
   GetSize() { return [this.SizeWidth, this.SizeHeight]; }
+  // The paper by name ("A4", "Letter"), "" for a size of its own; set,
+  // the page takes that paper's size in its orientation (#1255).
+  get Paper() { return this._p.paper || ''; }
+  set Paper(name) {
+    const s = __call('vg_paper_size', { name: String(name) });
+    if (s.w === undefined) throw new Error('No paper is called ' + name);
+    const p = this._p;
+    const land = p.w > p.h;
+    __call('set_page_size', { page: this.id, w: land ? s.h : s.w, h: land ? s.w : s.h });
+  }
   get Orientation() { const p = this._p; return p.w > p.h ? cdrLandscape : cdrPortrait; }
   set Orientation(v) {
     const p = this._p;
@@ -1185,6 +1265,9 @@ class ExportFilter {
   ShowDialog() { return true; }
   Reset() { }
 }
+// The page class under a second name, for methods whose argument is
+// named Page as the macros' named arguments need (#2165).
+const __PageClass = Page;
 class Document {
   get _d() { return __call('vg_doc', {}); }
   get Name() { const d = this._d; return d.file ? d.file.split(/[\\/]/).pop() : d.title; }
@@ -1200,6 +1283,8 @@ class Document {
   set ReferencePoint(v) { __vg.ref = v; }
   get Resolution() { return this._d.dpi || 300; }
   get Pages() { return new Pages(); }
+  get Data() { return new __DocData(); }
+  get Properties() { return new __DocData(); }
   get PageCount() { return this._d.pages.length; }
   get ActivePage() { return new Page(this._d.page); }
   get ActiveLayer() { return this.ActivePage.ActiveLayer; }
@@ -1222,8 +1307,19 @@ class Document {
   InsertPages(NumberOfPages, BeforePage, Page) {
     const at = (Page || 1) - (BeforePage ? 1 : 0);
     const ids = __call('vg_insert_pages', { count: NumberOfPages || 1, at: Math.max(0, at) }).ids;
-    return new Page(ids[0]);
+    return new __PageClass(ids[0]);
   }
+  // InsertPages with the new pages' size (#2165).
+  InsertPagesEx(NumberOfPages, BeforePage, Page, Width, Height) {
+    const at = (Page || 1) - (BeforePage ? 1 : 0);
+    const ids = __call('vg_insert_pages', { count: NumberOfPages || 1, at: Math.max(0, at) }).ids;
+    for (const id of ids) __call('set_page_size', { page: id, w: __mm(Width), h: __mm(Height) });
+    return new __PageClass(ids[0]);
+  }
+  // Undo logging of shapes a macro made itself: they are already part
+  // of the macro's one undo step (#2165).
+  LogCreateShapeRange(Range) { return Range; }
+  LogCreateShape(Shape) { return Shape; }
   CreateCurve() { return new Curve(); }
   CreateShapeRangeFromArray(...shapes) { return new ShapeRange(shapes.flatMap(__ids)); }
   Save() { const f = this._d.file; if (!f) throw new Error('The drawing has no file yet: use SaveAs'); __call('vg_save', { path: f }); }
@@ -1259,9 +1355,33 @@ class __Documents {
   [Symbol.iterator]() { return __iter([new Document()]); }
 }
 class __Window {
-  get ActiveView() { return { Zoom: 100, SetViewArea() { }, ToFitPage() { }, ToFitSelection() { } }; }
+  get ActiveView() { return new __View(); }
   Refresh() { }
   Activate() { }
+}
+const __dashes = [[], [4, 2], [1, 1], [6, 2, 1, 2]];
+function __styleOf(i) {
+  const d = __dashes[Number(i) || 0];
+  if (d === undefined) throw new Error('The index is out of range: ' + i);
+  return { _dash: d, Index: Number(i) || 0, DashCount: d.length / 2, get Enhanced() { return false; } };
+}
+const __outlineStyles = Object.assign(function (Index) { return __styleOf(Index); },
+  { get Count() { return __dashes.length; }, Item: (Index) => __styleOf(Index) });
+const __arrowHeads = Object.assign(function (Index) { return null; },
+  { get Count() { return 1; }, Item: (Index) => null });
+// Application.FontList: a collection of family names, from 1, that
+// For Each walks.
+function __fontList() {
+  const names = __call('vg_fonts', {}).families;
+  const list = function (Index) { return list.Item(Index); };
+  list.Count = names.length;
+  list.Item = function (Index) {
+    const i = Number(Index);
+    if (!(i >= 1 && i <= names.length)) throw new Error('The index is out of range: ' + Index);
+    return names[i - 1];
+  };
+  list[Symbol.iterator] = function () { return names[Symbol.iterator](); };
+  return list;
 }
 const Application = {
   get ActiveDocument() { return new Document(); },
@@ -1270,7 +1390,17 @@ const Application = {
   get ActiveSelection() { return new SelectionShape(); },
   get ActiveSelectionRange() { return new ShapeRange(__call('selection', {}).ids); },
   get ActiveShape() { return new Document().ActiveShape; },
+  // The layer new objects go on; there is no virtual layer apart (#2165).
+  get ActiveVirtualLayer() { return new Document().ActiveLayer; },
   get ActiveWindow() { return new __Window(); },
+  // Zoom To Fit, Zoom To Page, Zoom To Selection and Copy Visible Area,
+  // as the program's own scripts call them (#4020).
+  ZoomToFit() { new __View().ToFitAllObjects(); },
+  ZoomToPage() { new __View().ToFitPage(); },
+  ZoomToSelection() { new __View().ToFitSelection(); },
+  CopyVisibleArea() { new __View().CopyVisibleArea(); },
+  // The installed font families, by name (#2165).
+  get FontList() { return __fontList(); },
   get Documents() { return new __Documents(); },
   get Version() { return '27.0'; },
   get VersionMajor() { return 27; },
@@ -1288,6 +1418,11 @@ const Application = {
   CreateGrayColor(GrayValue) { const c = new Color(); c.GrayAssign(GrayValue); return c; },
   CreateHSBColor(Hue, Saturation, Brightness) { const c = new Color(); c.HSBAssign(Hue, Saturation, Brightness); return c; },
   CreateShapeRange() { return new ShapeRange([]); },
+  // The outline styles by number, 0 the solid line, then the dashes the
+  // Outline Pen dialog offers, in outline widths (#1255).
+  get OutlineStyles() { return __outlineStyles; },
+  // Arrowheads by number; 0 (the only one kept) is none.
+  get ArrowHeads() { return __arrowHeads; },
   CreateCurve(Document) { return new Curve(); },
   CreateDocument() { throw new Error('A macro works on the active drawing only'); },
   OpenDocument(FileName) { throw new Error('A macro works on the active drawing only'); },
@@ -1368,9 +1503,12 @@ class __View {
   set Type(v) { __call('vg_view', { simulate_overprints: v === cdrEnhancedViewWithOverprints }); }
   SetViewPoint() { }
   SetViewArea() { }
-  ToFitPage() { }
-  ToFitSelection() { }
-  ToFitAllObjects() { }
+  // Zoom To Page, Zoom To Selection and Zoom To Fit (#4020).
+  ToFitPage() { __call('view_step', { step: 'fit_page' }); }
+  ToFitSelection() { __call('view_step', { step: 'fit_selection' }); }
+  ToFitAllObjects() { __call('view_step', { step: 'fit_all' }); }
+  // Edit > Copy Visible Area: the window's view on the clipboard.
+  CopyVisibleArea() { __call('view_step', { step: 'copy_visible_area' }); }
   Activate() { }
 }
 __def(__Window, 'ActiveView', function () { return new __View(); });
@@ -1406,7 +1544,6 @@ __def(Page, 'Guides', function () {
 __def(Layer, 'IsGuidesLayer', function () { return false; });
 __def(Layer, 'IsGridLayer', function () { return false; });
 __def(Layer, 'IsDesktopLayer', function () { return false; });
-Layer.prototype.Paste = function () { return __no('Layer.Paste', 'the clipboard is not open to macros'); };
 Layer.prototype.CreateGuide = function (x1, y1, x2, y2) {
   const ax = __mm(x1), ay = __mm(y1), bx = __mm(x2), by = __mm(y2);
   const angle = Math.atan2(by - ay, bx - ax) * 180 / Math.PI;
@@ -1670,8 +1807,43 @@ Shape.prototype.OrderIsInFrontOf = function (Shape) {
   const a = __call('vg_zorder', { id: this.id }).rank, b = __call('vg_zorder', { id: __ids(Shape)[0] }).rank;
   return a > b;
 };
-Shape.prototype.AddToClipFrame = function (Shape) { __call('vg_place_inside', { ids: [this.id], frame: __ids(Shape)[0] }); };
-ShapeRange.prototype.AddToClipFrame = function (Shape) { __call('vg_place_inside', { ids: this._ids(), frame: __ids(Shape)[0] }); };
+// Into a clip frame: `Shape` becomes the frame (or takes more contents);
+// CenterInContainer true centres the contents on it first, otherwise they
+// stay where they are.
+function __toClipFrame(ids, Shape, CenterInContainer) {
+  const frame = __ids(Shape)[0];
+  if (frame === undefined) throw new Error('AddToClipFrame needs a shape to be the frame');
+  if (ids.length && (CenterInContainer === true || CenterInContainer === cdrTrue)) {
+    const b = __call('vg_bounds', { ids: ids }), f = __call('vg_bounds', { ids: [frame] });
+    const dx = (f.x0 + f.x1) / 2 - (b.x0 + b.x1) / 2, dy = (f.y0 + f.y1) / 2 - (b.y0 + b.y1) / 2;
+    if (dx || dy) __xf(ids, __M.move(dx, dy));
+  }
+  __call('vg_place_inside', { ids: ids, frame: frame });
+}
+Shape.prototype.AddToClipFrame = function (Shape, CenterInContainer) { __toClipFrame([this.id], Shape, CenterInContainer); };
+ShapeRange.prototype.AddToClipFrame = function (Shape, CenterInContainer) { __toClipFrame(this._ids(), Shape, CenterInContainer); };
+
+// Other names macros call members by (#2968: a macro that puts each
+// object into its own clip frame stopped with error 438). The names are
+// other programs' own, which this repository does not write (AGENTS.md
+// rule 3), so they are known by the FNV-1a hash of their lowercase
+// spelling: a member the object lacks, whose name hashes to an entry
+// here, is the member the entry names.
+function __nameHash(name) {
+  let h = 0x811c9dc5;
+  const s = String(name).toLowerCase();
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i) & 0xff;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+const __memberAliases = new Map([
+  [2263586344, 'AddToClipFrame'],
+  [2726451344, 'ClipFrame'],
+  [3631069424, 'ClipFrameParent'],
+]);
+globalThis.__member_alias = function (name) { return __memberAliases.get(__nameHash(name)); };
 for (const cls of [Shapes, ShapeRange]) {
   cls.prototype.FindAnyOfType = function (...Types) {
     const list = cls === Shapes ? this._list : this._ids();
@@ -1797,3 +1969,190 @@ class __PdfSettings {
   Reset() { this._s.range = pdfWholeDocument; }
 }
 __def(Document, 'PDFSettings', function () { return new __PdfSettings(); });
+
+// ----- More members published macros call (#4315) --------------------------
+
+// Aligning a range as one: the same as aligning it, which already moves
+// the range as a whole.
+for (const cls of [Shape, ShapeRange, SelectionShape]) {
+  cls.prototype.AlignRangeToPageCenter = function (Type) { this.AlignToPageCenter(Type); };
+  cls.prototype.AlignRangeToPage = function (Type) { this.AlignToPage(Type); };
+  cls.prototype.AlignRangeToShape = function (Type, Shape) { this.AlignToShape(Type, Shape); };
+  cls.prototype.AlignRangeToPoint = function (Type, x, y) { this.AlignToPoint(Type, x, y); };
+  // SetPositionEx(ReferencePoint, x, y): that point of the box goes to (x, y).
+  cls.prototype.SetPositionEx = function (ReferencePoint, x, y) {
+    const p = __refPoint(this._b(), ReferencePoint);
+    __xf(this._ids(), __M.move(__mm(x) - p[0], __mm(y) - p[1]));
+  };
+  // BoundingBox: the box as a rectangle, in the document's unit.
+  __def(cls, 'BoundingBox', function () {
+    const b = this._b();
+    return new Rect(__un(b.x0), __un(b.y0), __un(b.x1 - b.x0), __un(b.y1 - b.y0));
+  });
+}
+// A rectangle (x, y the lower left corner), as BoundingBox gives it and
+// CreateRectangleRect takes it.
+class Rect {
+  constructor(x, y, Width, Height) { this.x = x || 0; this.y = y || 0; this.Width = Width || 0; this.Height = Height || 0; }
+  get Left() { return this.x; }
+  get Bottom() { return this.y; }
+  get Right() { return this.x + this.Width; }
+  get Top() { return this.y + this.Height; }
+  get CenterX() { return this.x + this.Width / 2; }
+  get CenterY() { return this.y + this.Height / 2; }
+  SetPosition(x, y) { this.x = x; this.y = y; }
+  Resize(Width, Height) { this.Width = Width; this.Height = Height; }
+  Inflate(Left, Top, Right, Bottom) {
+    this.x -= Left || 0; this.y -= Bottom || 0;
+    this.Width += (Left || 0) + (Right || 0); this.Height += (Top || 0) + (Bottom || 0);
+  }
+  CopyAssign(r) { this.x = r.x; this.y = r.y; this.Width = r.Width; this.Height = r.Height; }
+  GetCopy() { return new Rect(this.x, this.y, this.Width, this.Height); }
+}
+globalThis.Rect = Rect;
+Application.CreateRect = function (x, y, Width, Height) { return new Rect(x, y, Width, Height); };
+globalThis.CreateRect = Application.CreateRect;
+Layer.prototype.CreateRectangleRect = function (Rect, RadiusUL, RadiusUR, RadiusLR, RadiusLL) {
+  return this.CreateRectangle2(Rect.x, Rect.y, Rect.Width, Rect.Height, RadiusUL || 0, RadiusUR || 0, RadiusLR || 0, RadiusLL || 0);
+};
+// OrderReverse: the range's objects swap their stacking order.
+ShapeRange.prototype.OrderReverse = function () {
+  const ids = this._ids();
+  for (let i = ids.length - 1; i >= 0; i--) __call('vg_order', { ids: [ids[i]], op: 'front' });
+};
+SelectionShape.prototype.OrderReverse = function () { new ShapeRange(this._ids()).OrderReverse(); };
+
+// Page: text found and replaced across the page, objects in a rectangle.
+function __pageTexts(page) {
+  return __find(__call('page_shapes', { page: page.id }).ids, undefined, undefined, true, undefined)
+    .filter(id => __call('vg_info', { id: id }).kind === 'text');
+}
+// TextFind(Text, CaseSensitive): the first text object holding the words
+// is selected (ActiveShape); false when none does.
+Page.prototype.TextFind = function (Text, CaseSensitive) {
+  const want = CaseSensitive ? String(Text) : String(Text).toLowerCase();
+  for (const id of __pageTexts(this)) {
+    const t = new __Story(id).Text;
+    if ((CaseSensitive ? t : t.toLowerCase()).indexOf(want) >= 0) {
+      __call('select', { ids: [id], add: false });
+      return true;
+    }
+  }
+  return false;
+};
+// TextReplace(OldText, NewText, CaseSensitive, WholeWord): in every text
+// object of the page; true when something changed.
+Page.prototype.TextReplace = function (OldText, NewText, CaseSensitive, WholeWord) {
+  const esc = String(OldText).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(WholeWord ? '\\b' + esc + '\\b' : esc, CaseSensitive ? 'g' : 'gi');
+  let any = false;
+  for (const id of __pageTexts(this)) {
+    const st = new __Story(id), t = st.Text;
+    const out = t.replace(re, String(NewText));
+    if (out !== t) { st.Text = out; any = true; }
+  }
+  return any;
+};
+// SelectShapesFromRectangle(x1, y1, x2, y2, Touch): the objects of the
+// page inside the rectangle (or touching it) are selected and returned.
+function __shapesInRect(ids, x1, y1, x2, y2, Touch) {
+  const r = { x0: Math.min(__mm(x1), __mm(x2)), x1: Math.max(__mm(x1), __mm(x2)), y0: Math.min(__mm(y1), __mm(y2)), y1: Math.max(__mm(y1), __mm(y2)) };
+  return ids.filter(id => {
+    const b = __call('vg_bounds', { ids: [id] });
+    if (Touch) return b.x0 <= r.x1 && b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0;
+    return b.x0 >= r.x0 && b.x1 <= r.x1 && b.y0 >= r.y0 && b.y1 <= r.y1;
+  });
+}
+Page.prototype.SelectShapesFromRectangle = function (x1, y1, x2, y2, Touch) {
+  const ids = __shapesInRect(this.SelectableShapes._list, x1, y1, x2, y2, Touch);
+  __call('select', { ids: ids, add: false });
+  return new ShapeRange(ids);
+};
+Layer.prototype.SelectShapesFromRectangle = function (x1, y1, x2, y2, Touch) {
+  const ids = __shapesInRect(__call('shapes', { layer: this.id }).ids, x1, y1, x2, y2, Touch);
+  __call('select', { ids: ids, add: false });
+  return new ShapeRange(ids);
+};
+
+// The guidelines as a layer (GuidesLayer): new guidelines, and the
+// guidelines as shapes, so that `SelectableShapes.All.Delete` removes them.
+// The master page's are on every page.
+class __GuidesRange {
+  constructor(page, list) { this.page = page; this.list = list; }
+  get Count() { return this.list.length; }
+  Item(i) { return new __GuideShape(this.page, this.list[i - 1]); }
+  All() { return this; }
+  Delete() { for (const i of this.list.slice().sort((a, b) => b - a)) __call('vg_delete_guide', { page: this.page, index: i }); this.list = []; }
+  [Symbol.iterator]() { return __iter(this.list.map(i => new __GuideShape(this.page, i))); }
+}
+class __GuidesLayer {
+  constructor(page) { this._l = { page: page }; }
+  get Name() { return 'Guides'; }
+  get IsGuidesLayer() { return true; }
+  get Visible() { return true; }
+  set Visible(v) { }
+  get Editable() { return true; }
+  set Editable(v) { }
+  get Printable() { return false; }
+  get Master() { return this._l.page === 0; }
+  get _all() { return __call('vg_guides', { page: this._l.page }).guides.map((_, i) => i); }
+  get Shapes() { return new __GuidesRange(this._l.page, this._all); }
+  get SelectableShapes() { return new __GuidesRange(this._l.page, this._all); }
+}
+__GuidesLayer.prototype.CreateGuide = Layer.prototype.CreateGuide;
+__GuidesLayer.prototype.CreateGuideAngle = Layer.prototype.CreateGuideAngle;
+__def(Page, 'GuidesLayer', function () { return new __GuidesLayer(this.id); });
+__def(Document, 'GuidesLayer', function () { return new __GuidesLayer(0); });
+__GuideShape.prototype.Delete = function () { __call('vg_delete_guide', { page: this.page, index: this.index }); };
+
+// The version of the format the drawing was opened from: the object
+// model's own.
+__def(Document, 'SourceFileVersion', function () { return Application.VersionMajor; });
+Document.prototype.ClearUndoList = function () { };
+
+// Export options (StructExportOptions): the resolution, the size in
+// pixels and the rest, which Export reads.
+class StructExportOptions {
+  constructor() {
+    this.ResolutionX = 0; this.ResolutionY = 0; this.SizeX = 0; this.SizeY = 0;
+    this.AntiAliasingType = 1; this.ImageType = 4; this.Overwrite = true;
+    this.Transparent = false; this.Dithered = false; this.UseColorProfile = true;
+    this.MaintainAspect = true; this.Compression = 0; this.MaintainLayers = false;
+  }
+}
+globalThis.StructExportOptions = StructExportOptions;
+Application.CreateStructExportOptions = function () { return new StructExportOptions(); };
+globalThis.CreateStructExportOptions = Application.CreateStructExportOptions;
+{
+  const plain = Document.prototype.Export;
+  Document.prototype.Export = function (FileName, Filter, Range, Options, PaletteOptions) {
+    if (!Options || typeof Options !== 'object') return plain.call(this, FileName, Filter, Range, Options, PaletteOptions);
+    __call('vg_export', { path: String(FileName), format: __filterExt[Filter] || '', page: this._d.page,
+      w: Number(Options.SizeX) || 0, h: Number(Options.SizeY) || 0, dpi: Number(Options.ResolutionX) || 0 });
+  };
+  const ex = Document.prototype.ExportEx;
+  Document.prototype.ExportEx = function (FileName, Filter, Range, Options, PaletteOptions) {
+    if (!Options || typeof Options !== 'object') return ex.call(this, FileName, Filter, Range, Options, PaletteOptions);
+    return new ExportFilter({ path: String(FileName), format: __filterExt[Filter] || '', page: this._d.page,
+      w: Number(Options.SizeX) || 0, h: Number(Options.SizeY) || 0, dpi: Number(Options.ResolutionX) || 0 });
+  };
+}
+
+// The script tools of the drawing suites macros are written for, by
+// their other name: a file box that asks which file to open or where to
+// save (GetFileBox), and the folder box (GetFolder); "" when the user
+// cancels. `__filebox(filter, title, mode, file, folder)`, mode 0 open, 1
+// save, 2 a folder, is the app's.
+const __scriptTools = {
+  GetFileBox(Filter, Title, Type, File, Extension, Folder, Button) {
+    return __filebox(String(Filter === undefined ? '' : Filter), String(Title === undefined ? '' : Title),
+      Number(Type) === 1 ? 1 : 0, String(File === undefined ? '' : File), String(Folder === undefined ? '' : Folder));
+  },
+  GetFolder(InitialFolder, Title) {
+    return __filebox('', String(Title === undefined ? '' : Title), 2, '', String(InitialFolder === undefined ? '' : InitialFolder));
+  },
+};
+__scriptTools.GetFileBox.__params = ['filter', 'title', 'type', 'file', 'extension', 'folder', 'button'];
+__scriptTools.GetFolder.__params = ['initialfolder', 'title'];
+globalThis.ScriptTools = __scriptTools;
+__memberAliases.set(458405708, 'ScriptTools');

@@ -11,7 +11,10 @@ where the contours of its outline overlap.
   lettering made of overlapping pieces); a contour turning the other way
   is still a hole.
 
-Text always fills nonzero, whatever its object's rule.
+Text always fills nonzero, whatever its object's rule. So does the
+outline of a text bent by an effect (envelope, perspective, distortion) or
+fitted to a path once it becomes a curve: broken apart, or written to a
+`.cdr` file, where it goes out as a nonzero curve (#2733).
 
 ## Where it is set
 
@@ -33,9 +36,14 @@ mixed.
 - `.tdraw`: saved as `fill_rule` (left out for even-odd).
 - `.cdr`: read from version 16 on, from the object style string's
   `fill.winding` ("1" nonzero, "0" or left out even-odd), and written there
-  for a nonzero object. Before version 16 no file seen holds a fill rule:
-  a nonzero curve is written as the even-odd outline of the area it fills,
-  so it looks the same. See `docs/cdr-format.md`.
+  for a nonzero object. A nonzero curve (and the outline of a text that
+  goes out as a curve) is written, in every version, as the even-odd
+  outline of the area it fills, so it looks the same wherever it opens:
+  before version 16 no file seen holds a fill rule, and from 16 CorelDRAW
+  still filled such curves even-odd, with holes where their parts
+  overlapped, although the style string held the winding (#2733,
+  `write::tests::a_nonzero_curve_goes_out_as_the_area_it_fills`). See
+  `docs/cdr-format.md`.
 
 ## Tests
 

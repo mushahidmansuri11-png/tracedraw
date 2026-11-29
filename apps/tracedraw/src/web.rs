@@ -215,9 +215,11 @@ fn mime_for(name: &str) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "jxl" => "image/jxl",
         "gif" => "image/gif",
         "html" => "text/html",
-        "tdraw" | "json" => "application/json",
+        // A .tdraw is gzip-compressed JSON (#2849).
+        "json" => "application/json",
         "txt" | "js" | "csv" => "text/plain",
         _ => "application/octet-stream",
     }
@@ -242,6 +244,10 @@ fn watch_pasted_files() {
         };
         let files: Vec<web_sys::File> = (0..list.length()).filter_map(|i| list.get(i)).collect();
         if files.is_empty() {
+            return;
+        }
+        if crate::clipboard::handed_awaited() {
+            e.prevent_default();
             return;
         }
         let text = data.get_data("text/plain").ok().filter(|t| !t.is_empty());

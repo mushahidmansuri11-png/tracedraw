@@ -12,8 +12,14 @@ pub mod camera;
 pub mod color;
 pub mod creative;
 pub mod distort;
+pub mod glitch;
+pub mod light;
 pub mod noise;
+pub mod paint;
 pub mod preview;
+pub mod print;
+pub mod sketch;
+pub mod strokes;
 pub mod texture;
 pub mod util;
 
@@ -200,6 +206,8 @@ pub fn catalog() -> impl Iterator<Item = &'static EffectSpec> {
         .chain(creative::EFFECTS.iter())
         .chain(texture::CUSTOM.iter())
         .chain(distort::EFFECTS.iter())
+        .chain(glitch::EFFECTS.iter())
+        .chain(light::EFFECTS.iter())
         .chain(noise::NOISE.iter())
         .chain(noise::SHARPEN.iter())
         .chain(texture::TEXTURE.iter())
@@ -220,6 +228,8 @@ pub fn groups() -> Vec<(&'static str, &'static [EffectSpec])> {
         ("menu.effects.creative", creative::EFFECTS),
         ("menu.effects.custom", texture::CUSTOM),
         ("menu.effects.distort", distort::EFFECTS),
+        ("menu.effects.glitch", glitch::EFFECTS),
+        ("menu.effects.light", light::EFFECTS),
         ("menu.effects.noise", noise::NOISE),
         ("menu.effects.sharpen", noise::SHARPEN),
         ("menu.effects.texture", texture::TEXTURE),
@@ -422,7 +432,12 @@ pub fn vector_base(
     // A blend's steps are drawn beside the picture, not in it.
     c.effects
         .retain(|e| !tracedraw_core::document::beside_picture(e));
-    c.transform = Affine::scale_non_uniform(sx, sy);
+    // Fountain fills lie on the page box, so they are turned and mirrored
+    // the way the picture will be turned back on the page, or a turned or
+    // mirrored object's gradient ran the wrong way in its picture (#3983).
+    let local = Affine::scale_non_uniform(sx, sy);
+    c.carry_fills(local * shape.transform.inverse(), Affine::IDENTITY);
+    c.transform = local;
     let b = c.bounds();
     if !(b.width().is_finite() && b.height().is_finite()) || b.width() <= 0.0 && b.height() <= 0.0 {
         return None;
@@ -453,6 +468,7 @@ pub fn vector_base(
                 zoom,
                 origin_x: 0.0,
                 origin_y: h as f64,
+                stretch_y: 1.0,
             },
             preview: None,
             wireframe: false,
@@ -786,10 +802,21 @@ impl crate::app::App {
                     out.push(s.clone());
                 }
             }
-            if let tracedraw_core::document::ShapeKind::Group { children } = &s.kind {
-                for c in children {
-                    walk(c, dpi, out);
+            // Inside groups and clip frames too: a picture inside a clip
+            // frame made from an earlier state was never made again (#4105).
+            match &s.kind {
+                tracedraw_core::document::ShapeKind::Group { children } => {
+                    for c in children {
+                        walk(c, dpi, out);
+                    }
                 }
+                tracedraw_core::document::ShapeKind::ClipFrame { frame, contents } => {
+                    walk(frame, dpi, out);
+                    for c in contents {
+                        walk(c, dpi, out);
+                    }
+                }
+                _ => {}
             }
         }
         if !self.has_document() {
@@ -1175,6 +1202,110 @@ mod tests {
         assert_eq!(same, src);
     }
 
+    /// A blurred object inside a clip frame whose picture was made from an
+    /// earlier state of it gets a new picture, as one on the layer does
+    /// (#4105: the picture of the object as it was stayed).
+    #[test]
+    fn a_stale_picture_inside_a_clip_frame_is_made_again() {
+        use tracedraw_core::document::ShapeKind;
+        use tracedraw_core::Rect;
+        let mut app = crate::app::App::headless();
+        let sq = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(40.0, 40.0, 60.0, 60.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("square");
+        let cmd = app
+            .bitmap_fx_command(sq, |v| {
+                let mut blur = new_effect("gaussian_blur");
+                blur.params.insert("radius".into(), 10.0);
+                v.push(blur);
+            })
+            .expect("blur");
+        app.run(cmd);
+        let fr = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 150.0, 150.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("frame");
+        app.place_inside(vec![sq], fr);
+        let mut clip = app.doc().find_shape(fr).expect("clip").clone();
+        let ShapeKind::ClipFrame { contents, .. } = &mut clip.kind else {
+            panic!("a clip frame");
+        };
+        // Its state changes under the picture (scaled to half).
+        contents[0].transform = tracedraw_core::geometry::Affine::scale(0.5);
+        let _ = app.engine.amend(&tracedraw_core::Command::ReplaceShapes {
+            replacements: vec![(fr, clip)],
+        });
+        let stale = app.doc().find_shape(sq).expect("square").clone();
+        assert_ne!(stale.raster_fx.as_ref().unwrap().source, stale.raster_source());
+        app.sync_raster_fx();
+        let s = app.doc().find_shape(sq).expect("square");
+        assert_eq!(s.raster_fx.as_ref().unwrap().source, s.raster_source());
+    }
+
+    /// A Gaussian blur on a vector object spreads past the object's box
+    /// on the page: a view of only the blurred rim shows it as the whole
+    /// page does (#4082: the picture was cut at the object's box, a hard
+    /// edge round the blur).
+    #[test]
+    fn a_blurred_vector_object_is_not_cut_at_its_box() {
+        use tracedraw_core::document::{Shape, ShapeKind};
+        use tracedraw_core::geometry::{Rect, Size};
+        let mut doc = tracedraw_core::Document::new("t", Size::new(100.0, 100.0));
+        let mut sq = Shape::new(
+            tracedraw_core::ShapeId(7),
+            ShapeKind::Rect {
+                rect: Rect::new(40.0, 40.0, 60.0, 60.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        sq.fill = tracedraw_core::Fill::Solid(tracedraw_core::Color::BLACK);
+        sq.stroke = None;
+        let mut blur = new_effect("gaussian_blur");
+        blur.params.insert("radius".into(), 40.0);
+        sq.raster_fx = vector_raster_fx(&sq, &[], vec![blur], true, 150.0);
+        let rect = sq.raster_fx.as_ref().expect("picture").rect;
+        assert!(rect.x1 > 62.0, "the picture grows past the object: {rect:?}");
+        let page = doc.pages[0].id;
+        let layer = doc.pages[0].layers[0].id;
+        doc.layer_mut(layer).unwrap().shapes.push(sq);
+        let zoom = 4.0;
+        let alpha_at = |x0: f64, w: u32, x: f64, y: f64| {
+            let pm = tracedraw_render::render_page(
+                &doc,
+                page,
+                &tracedraw_render::RenderOptions {
+                    width: w,
+                    height: 400,
+                    view: tracedraw_render::ViewTransform {
+                        zoom,
+                        origin_x: -x0 * zoom,
+                        origin_y: 400.0,
+                        stretch_y: 1.0,
+                    },
+                    preview: None,
+                    wireframe: false,
+                    ..tracedraw_render::RenderOptions::default()
+                },
+            )
+            .expect("renders");
+            let px = ((x - x0) * zoom) as u32;
+            let py = (400.0 - y * zoom) as u32;
+            pm.pixel(px, py).expect("inside").alpha()
+        };
+        let whole = alpha_at(0.0, 400, 63.5, 50.0);
+        assert!(whole > 0, "the blur reaches past the box");
+        let rim = alpha_at(63.0, 36, 63.5, 50.0);
+        assert_eq!(rim, whole, "a view of the rim alone shows it too");
+    }
+
     #[test]
     fn effects_are_added_edited_and_removed_in_single_steps() {
         use tracedraw_core::document::ShapeKind;
@@ -1281,6 +1412,39 @@ mod tests {
             .expect("in the page")
             .demultiply();
         [px.red(), px.green(), px.blue(), px.alpha()]
+    }
+
+    #[test]
+    fn imported_gaussian_blur_is_listed_editable_and_cached() {
+        let (doc, _) = tracedraw_cdr::open_bytes(
+            include_bytes!("../../../../crates/cdr/tests/fixtures/gaussian-blur.cdr"),
+            "Gaussian control",
+        )
+        .unwrap();
+        let id = doc
+            .all_layers()
+            .flat_map(|l| &l.shapes)
+            .find(|s| s.raster_fx.is_some())
+            .unwrap()
+            .id;
+        let mut app = crate::app::App::headless();
+        app.engine.replace(doc);
+        app.select(vec![id]);
+        assert_eq!(app.bitmap_effects(id)[0].params["radius"], 15.0);
+        app.sync_raster_fx();
+        let before = app.doc().find_shape(id).unwrap().raster_fx.clone().unwrap();
+        assert!(!before.png.is_empty());
+        app.sync_raster_fx();
+        assert_eq!(
+            app.doc().find_shape(id).unwrap().raster_fx.as_ref(),
+            Some(&before)
+        );
+        app.edit_bitmap_effects(id, "Edit Effect", |effects| {
+            effects[0].params.insert("radius".into(), 5.0);
+        });
+        assert_eq!(app.bitmap_effects(id)[0].params["radius"], 5.0);
+        app.undo();
+        assert_eq!(app.bitmap_effects(id)[0].params["radius"], 15.0);
     }
 
     #[test]

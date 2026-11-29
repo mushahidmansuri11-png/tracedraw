@@ -116,6 +116,13 @@ pub fn draw_on(painter: &Painter, r: Rect, tool: Tool, color: Color32, bg: Color
             pen.node(12.0, 12.0, true);
             pen.pointer(12.8, 12.9, 0.58, false);
         }
+        Tool::Join => {
+            // Two curves whose ends meet in one node, a stroke over it.
+            pen.line("M3 18C5 12 8 11 12 11", ink);
+            pen.line("M12 11c4 0 6-3 9-7", ink);
+            pen.thin("M9 15l6-8", acc);
+            pen.node(12.0, 11.0, true);
+        }
         Tool::Smooth => {
             // Jagged ink becomes a smooth wave from the node on.
             pen.line("M3 16l3-7 3 7 3-7", ink);
@@ -229,6 +236,16 @@ pub fn draw_on(painter: &Painter, r: Rect, tool: Tool, color: Color32, bg: Color
             pen.line("M3 21h6", acc);
         }
 
+        Tool::ShapeBuilder => {
+            // Two overlapping squares, the parts a stroke crossed merged
+            // in the accent, the stroke ending in a plus (#1149).
+            pen.fill("M9 9h6v6H9z", acc, true);
+            pen.fill("M15 9h6v6h-6z", acc, true);
+            pen.thin("M3 3h12v12H3zM9 9h12v12H9z", ink);
+            pen.line("M6 12c3-1 9-1 13 0", ink);
+            pen.thin("M19 2v5M16.5 4.5h5", ink);
+        }
+
         // Zoom group.
         Tool::Zoom => {
             // A lens showing a magnified curve and node.
@@ -288,6 +305,13 @@ pub fn draw_on(painter: &Painter, r: Rect, tool: Tool, color: Color32, bg: Color
                 pen.handle(x, y, 1.8);
             }
             pen.node(11.0, 12.0, true);
+        }
+        Tool::CurvaturePen => {
+            // A smooth curve running through the points clicked.
+            pen.line("M3 18C5 10 8 6 11 10S17 19 21 6", ink);
+            pen.node(3.0, 18.0, false);
+            pen.node(11.0, 10.0, false);
+            pen.node(21.0, 6.0, true);
         }
         Tool::Polyline => {
             pen.line("M3 19L7 6 13 15 20 4", ink);
@@ -438,10 +462,24 @@ pub fn draw_on(painter: &Painter, r: Rect, tool: Tool, color: Color32, bg: Color
             pen.circle(16.0, 12.0, 4.8, pen.wash(), LINE, ink);
             pen.line("M3 7.5h6.5M2 12h6M3 16.5h6.5", acc);
         }
+        Tool::Balloon => {
+            // A speech balloon, its tail down to the left, the node on
+            // the tail's tip.
+            pen.body("M12 4C6.5 4 3 6.9 3 10.3c0 2.2 1.5 4.1 3.8 5.2L5 20.5l5.2-3.9c.6.1 1.2.1 1.8.1 5.5 0 9-2.9 9-6.4S17.5 4 12 4z");
+            pen.node(5.0, 20.5, true);
+        }
         Tool::GraphPaper => {
             // A grid of cells, the node on its corner.
             pen.body(&rrect(3.0, 3.0, 18.0, 18.0, 2.0));
             pen.thin("M9 3v18M15 3v18M3 9h18M3 15h18", ink);
+            pen.node(21.0, 21.0, true);
+        }
+        Tool::ShapeGenerator => {
+            // A pattern of quarter circles filling a box, the node on
+            // its corner.
+            pen.body(&rrect(3.0, 3.0, 18.0, 18.0, 2.0));
+            pen.thin("M3 12a9 9 0 0 0 9-9M12 21a9 9 0 0 1 9-9", acc);
+            pen.thin("M3 7.5a4.5 4.5 0 0 0 4.5-4.5M16.5 21a4.5 4.5 0 0 1 4.5-4.5", ink);
             pen.node(21.0, 21.0, true);
         }
 
@@ -578,6 +616,12 @@ pub fn draw_on(painter: &Painter, r: Rect, tool: Tool, color: Color32, bg: Color
             pen.line("M15 9l6-6", acc);
             pen.solid(&rrect(3.0, 9.0, 12.0, 12.0, 1.0));
         }
+        Tool::InnerShadow => {
+            // A square box with its shadow inside, along its top and
+            // left edges, in the accent.
+            pen.solid(&rrect(4.0, 4.0, 16.0, 16.0, 0.0));
+            pen.fill("M4 4h16v4h-12v12h-4z", Pen::alpha(acc, 0.6), false);
+        }
         Tool::BlockShadow => {
             // A circle with a solid accent block cast behind it.
             pen.stroke("M9.5 9.5L15 15", 12.0, acc);
@@ -696,7 +740,9 @@ pub enum Action {
     /// Snapping off: the snap icon crossed out in red when on.
     SnapOff,
     Options,
-    Welcome,
+    /// New from Template: a folder with a plus and a sheet standing in
+    /// it (#1677).
+    Template,
     Fullscreen,
     /// View toggles: a ruler, the grid and guidelines, each with an eye.
     ShowRulers,
@@ -710,14 +756,47 @@ pub enum Action {
     GitPush,
 }
 
-/// The New button's green badge with a white plus.
+/// The green of the plus on New and New from Template.
 const NEW_GREEN: Color32 = Color32::from_rgb(0x1E, 0x9E, 0x3C);
+
+/// The colour of the parts cut out of a solid icon drawn in `color`:
+/// white when the icon is darker than the bar, the bar's own colour when
+/// it is lighter (the dark and High Contrast themes, #2591).
+fn knockout_for(color: Color32) -> Color32 {
+    let luma =
+        |c: Color32| 0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b());
+    let bar = Tokens::panel();
+    if luma(color) > luma(bar) {
+        bar
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// A plus in a green circle centred on `c` (New and New from Template,
+/// #1677), ringed in the bar's colour; in the icon colour when dimmed.
+fn plus_badge(painter: &Painter, c: Pos2, k: f32, enabled: bool, color: Color32) {
+    let fill = if enabled { NEW_GREEN } else { color };
+    painter.circle(c, 3.6 * k, fill, Stroke::new(1.0 * k, Tokens::panel()));
+    let w = Stroke::new(1.3 * k, Color32::WHITE);
+    let h = 1.9 * k;
+    painter.line_segment([c - Vec2::new(h, 0.0), c + Vec2::new(h, 0.0)], w);
+    painter.line_segment([c - Vec2::new(0.0, h), c + Vec2::new(0.0, h)], w);
+}
 
 pub fn draw_action(painter: &Painter, r: Rect, a: Action, color: Color32) {
     let k = r.width() / 16.0;
     let s = Stroke::new(1.25 * k, color);
     let thin = Stroke::new(0.9 * k, color);
-    let enabled = color == Tokens::icon();
+    // Only a dimmed icon loses its green: the Welcome screen draws its
+    // big buttons in the accent and keeps the green plus (#1677).
+    let enabled = color != Tokens::icon_off() && color != Tokens::menu_text_off();
+    // The light parts cut out of a solid icon (the floppy's label and
+    // shutter, the page over the clipboard and the copied page): white
+    // on a dark icon, the bar's own colour on a light one. White on the
+    // light icons of the dark and High Contrast themes left a pale blot
+    // where the disk and the pages should show (#2591).
+    let knockout = knockout_for(color);
     // A page with a folded top-right corner.
     let page = |painter: &Painter, x0: f32, y0: f32, x1: f32, y1: f32| {
         painter.add(epaint::PathShape::closed_line(
@@ -757,43 +836,39 @@ pub fn draw_action(painter: &Painter, r: Rect, a: Action, color: Color32) {
     };
     match a {
         Action::New => {
-            page(painter, 2.5, 2.5, 11.5, 15.0);
-            let badge = Rect::from_min_max(p(r, 9.5, 0.5), p(r, 15.5, 6.5));
-            painter.rect_filled(badge, 0.0, if enabled { NEW_GREEN } else { color });
-            let c = badge.center();
-            let w = Stroke::new(1.2 * k, Color32::WHITE);
-            painter.line_segment(
-                [c - Vec2::new(2.0 * k, 0.0), c + Vec2::new(2.0 * k, 0.0)],
-                w,
-            );
-            painter.line_segment(
-                [c - Vec2::new(0.0, 2.0 * k), c + Vec2::new(0.0, 2.0 * k)],
-                w,
-            );
+            // A page with a plus in a green circle at its bottom right
+            // (#1677). A ring in the bar's colour parts the circle from
+            // the page under it.
+            page(painter, 2.0, 1.5, 11.5, 14.5);
+            plus_badge(painter, p(r, 11.5, 11.5), k, enabled, color);
         }
         Action::Open => {
-            // Back of the folder, then its open front flap, filled dark.
-            painter.add(epaint::PathShape::closed_line(
+            // An open folder (#1677): the back with its tab, then the
+            // front flap tipped forward, lightly shaded. The back is an
+            // open line: closed, it drew a stroke from its right edge
+            // back up to the tab, across the folder's top corner (#2340).
+            let bold = Stroke::new(1.4 * k, color);
+            painter.add(epaint::PathShape::line(
                 vec![
-                    p(r, 1.5, 3.0),
-                    p(r, 6.0, 3.0),
-                    p(r, 7.5, 4.5),
-                    p(r, 13.0, 4.5),
+                    p(r, 1.5, 13.5),
+                    p(r, 1.5, 2.5),
+                    p(r, 6.0, 2.5),
+                    p(r, 7.5, 4.0),
+                    p(r, 13.0, 4.0),
                     p(r, 13.0, 7.0),
                 ],
-                s,
+                bold,
             ));
             painter.add(epaint::PathShape::convex_polygon(
                 vec![
-                    p(r, 3.5, 7.0),
+                    p(r, 4.0, 7.0),
                     p(r, 15.0, 7.0),
                     p(r, 12.5, 14.0),
                     p(r, 1.5, 14.0),
                 ],
-                Color32::TRANSPARENT,
-                s,
+                color.gamma_multiply(0.18),
+                bold,
             ));
-            painter.line_segment([p(r, 1.5, 3.0), p(r, 1.5, 14.0)], s);
         }
         Action::Save => {
             // A solid floppy disk with a white label and shutter.
@@ -811,7 +886,7 @@ pub fn draw_action(painter: &Painter, r: Rect, a: Action, color: Color32) {
             painter.rect_filled(
                 Rect::from_min_max(p(r, 4.0, 1.5), p(r, 11.0, 5.5)),
                 0.0,
-                Color32::WHITE,
+                knockout,
             );
             painter.rect_filled(
                 Rect::from_min_max(p(r, 8.5, 2.2), p(r, 10.0, 4.8)),
@@ -821,7 +896,7 @@ pub fn draw_action(painter: &Painter, r: Rect, a: Action, color: Color32) {
             painter.rect_filled(
                 Rect::from_min_max(p(r, 4.0, 9.0), p(r, 12.0, 14.5)),
                 0.0,
-                Color32::WHITE,
+                knockout,
             );
         }
         Action::Print => {
@@ -882,7 +957,7 @@ pub fn draw_action(painter: &Painter, r: Rect, a: Action, color: Color32) {
                     painter.rect_filled(
                         Rect::from_min_max(p(r, 6.0, 5.5), p(r, 14.5, 15.0)),
                         0.0,
-                        Color32::WHITE,
+                        knockout,
                     );
                     page(painter, 6.0, 5.5, 14.5, 15.0);
                     lines(painter, 8.0, 9.0, 12.5);
@@ -896,7 +971,7 @@ pub fn draw_action(painter: &Painter, r: Rect, a: Action, color: Color32) {
                     painter.rect_filled(
                         Rect::from_min_max(p(r, 7.0, 6.0), p(r, 14.5, 15.0)),
                         0.0,
-                        Color32::WHITE,
+                        knockout,
                     );
                     page(painter, 7.0, 6.0, 14.5, 15.0);
                     lines(painter, 9.0, 9.0, 12.5);
@@ -1033,10 +1108,33 @@ pub fn draw_action(painter: &Painter, r: Rect, a: Action, color: Color32) {
             painter.circle_filled(c, 5.0 * k, color);
             painter.circle_filled(c, 2.0 * k, Tokens::panel());
         }
-        Action::Welcome => {
-            for y in [4.0, 8.0, 12.0] {
-                painter.line_segment([p(r, 2.5, y), p(r, 13.5, y)], Stroke::new(1.8 * k, color));
-            }
+        Action::Template => {
+            // A sheet standing in a folder, the folder with a plus in a
+            // green circle (#1677). The sheet shows only above the
+            // folder, so nothing has to hide its lower part.
+            let bold = Stroke::new(1.4 * k, color);
+            painter.add(epaint::PathShape::line(
+                vec![
+                    p(r, 6.5, 6.5),
+                    p(r, 6.5, 0.75),
+                    p(r, 11.5, 0.75),
+                    p(r, 13.5, 2.75),
+                    p(r, 13.5, 6.5),
+                ],
+                s,
+            ));
+            painter.add(epaint::PathShape::closed_line(
+                vec![
+                    p(r, 1.5, 4.5),
+                    p(r, 5.0, 4.5),
+                    p(r, 6.5, 6.5),
+                    p(r, 14.5, 6.5),
+                    p(r, 14.5, 14.5),
+                    p(r, 1.5, 14.5),
+                ],
+                bold,
+            ));
+            plus_badge(painter, p(r, 8.0, 10.5), k * 0.85, enabled, color);
         }
         Action::ShowRulers => {
             // An L-shaped ruler with ticks.
@@ -1226,6 +1324,122 @@ mod tests {
             tool_color(Tool::OutlinePen, plain)
         );
         set_colored(false);
+    }
+
+    /// #2591: in every theme the Save, Copy and Paste icons' cut-out
+    /// parts (label, shutter, pages) differ from the icon's colour by
+    /// about as much as the bar does, so the disk and the pages read.
+    /// White cut-outs on the light icons of the dark themes left a blot.
+    #[test]
+    fn the_save_copy_and_paste_icons_read_in_every_theme() {
+        use crate::theme::{set_theme, Theme};
+        let luma = |c: Color32| {
+            0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b())
+        };
+        let ctx = egui::Context::default();
+        let r = Rect::from_min_size(Pos2::ZERO, Vec2::splat(16.0));
+        for theme in Theme::ALL {
+            set_theme(theme);
+            let icon = Tokens::icon();
+            let bar = Tokens::panel();
+            for a in [Action::Save, Action::Copy, Action::Paste] {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    draw_action(ui.painter(), r, a, icon);
+                });
+                out.textures_delta.clear();
+                let fills: Vec<Color32> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|c| match &c.shape {
+                        egui::Shape::Rect(rs) => Some(rs.fill),
+                        _ => None,
+                    })
+                    .filter(|f| *f != icon && *f != Color32::TRANSPARENT)
+                    .collect();
+                assert!(!fills.is_empty(), "{theme:?} {a:?}");
+                for f in fills {
+                    let gap = (luma(f) - luma(icon)).abs();
+                    assert!(
+                        gap + 1.0 >= (luma(bar) - luma(icon)).abs().min(120.0),
+                        "{theme:?} {a:?}: cut-out {f:?} on icon {icon:?}"
+                    );
+                }
+            }
+        }
+        set_theme(Theme::Light);
+    }
+
+    /// The Open icon's folder has no stray stroke across its top corner:
+    /// the back of the folder was a closed outline, whose closing side ran
+    /// from the back's right edge up to the tab (#2340).
+    #[test]
+    fn the_open_icon_has_no_stray_stroke() {
+        let ctx = egui::Context::default();
+        let r = Rect::from_min_size(Pos2::ZERO, Vec2::splat(16.0));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            draw_action(ui.painter(), r, Action::Open, Tokens::icon());
+        });
+        out.textures_delta.clear();
+        // Every stroked side of the icon, the closing side of a closed
+        // path too.
+        let mut sides = Vec::new();
+        for c in &out.shapes {
+            match &c.shape {
+                egui::Shape::Path(path) if path.stroke.width > 0.0 => {
+                    let pts = &path.points;
+                    sides.extend(pts.windows(2).map(|w| (w[0], w[1])));
+                    if path.closed && pts.len() > 2 {
+                        sides.push((pts[pts.len() - 1], pts[0]));
+                    }
+                }
+                egui::Shape::LineSegment { points, .. } => sides.push((points[0], points[1])),
+                _ => {}
+            }
+        }
+        assert!(!sides.is_empty());
+        // Between the tab and the flap, above the flap's top edge, the
+        // folder is empty.
+        let empty = Pos2::new(7.25, 5.0);
+        for (a, b) in sides {
+            let ab = b - a;
+            let t = ((empty - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+            let d = (a + ab * t - empty).length();
+            assert!(d > 0.4, "a stroke from {a:?} to {b:?} crosses the folder");
+        }
+    }
+
+    /// New and New from Template carry the same plus in a green circle
+    /// and Open is an open folder, on the Welcome screen, the toolbar and
+    /// the File menu alike (#1677).
+    #[test]
+    fn new_and_template_icons_have_the_green_circled_plus() {
+        let ctx = egui::Context::default();
+        let r = Rect::from_min_size(Pos2::ZERO, Vec2::splat(16.0));
+        let circles = |a: Action, color: Color32| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                draw_action(ui.painter(), r, a, color);
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .filter_map(|c| match c.shape {
+                    egui::Shape::Circle(c) => Some(c),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for a in [Action::New, Action::Template] {
+            let c = circles(a, Tokens::icon());
+            assert_eq!(c.len(), 1, "{a:?}: one badge");
+            assert_eq!(c[0].fill, NEW_GREEN, "{a:?}: the badge is green");
+            assert!(r.expand(0.5).contains(c[0].center), "{a:?}: in the box");
+            // In the Welcome screen's accent too; dimmed, the badge
+            // takes the dimmed colour.
+            assert_eq!(circles(a, Tokens::ACCENT)[0].fill, NEW_GREEN, "{a:?}");
+            let off = Tokens::icon_off();
+            assert_eq!(circles(a, off)[0].fill, off, "{a:?} dimmed");
+        }
+        assert!(circles(Action::Open, Tokens::icon()).is_empty());
     }
 
     /// The shapes `draw` adds for `tool` in a 22 px box.
