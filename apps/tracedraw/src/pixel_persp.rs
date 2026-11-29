@@ -7,7 +7,7 @@
 //! different thing (`pixel_warp`): this is one move of four corners.
 //! See docs/behavior/edit-inside-picture.md.
 
-use image::{Rgba, RgbaImage};
+use image::{GrayImage, Luma, Rgba, RgbaImage};
 
 /// Which way the perspective narrows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,6 +135,85 @@ pub fn apply(src: &RgbaImage, kind: Persp, amount: f64) -> RgbaImage {
     quad(src, dst).unwrap_or_else(|| src.clone())
 }
 
+
+/// The layer turned, scaled and flipped about its centre: `scale` (1 is
+/// the size it is), `angle` degrees clockwise, flips across the centre, and
+/// a shift in pixels. Sampled per pixel, so the layer keeps its size.
+pub fn transform(
+    src: &RgbaImage,
+    scale: f64,
+    angle: f64,
+    dx: f64,
+    dy: f64,
+    flip_h: bool,
+    flip_v: bool,
+) -> RgbaImage {
+    let (w, h) = src.dimensions();
+    let mut out = RgbaImage::new(w, h);
+    if w == 0 || h == 0 || !(scale.is_finite() && scale > 1e-6) {
+        return src.clone();
+    }
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    let (s, c) = angle.to_radians().sin_cos();
+    for (x, y, q) in out.enumerate_pixels_mut() {
+        // Where this pixel of the output came from: undo the shift, the turn,
+        // the scale and the flips, about the centre.
+        let px = x as f64 + 0.5 - cx - dx;
+        let py = y as f64 + 0.5 - cy - dy;
+        let rx = (px * c + py * s) / scale;
+        let ry = (-px * s + py * c) / scale;
+        let sx = if flip_h { -rx } else { rx } + cx;
+        let sy = if flip_v { -ry } else { ry } + cy;
+        if sx < 0.0 || sy < 0.0 || sx >= w as f64 || sy >= h as f64 {
+            continue;
+        }
+        *q = *src.get_pixel(sx as u32, sy as u32);
+    }
+    out
+}
+
+/// A drop shadow of the layer `src`: its shape moved by (dx, dy) and
+/// softened by `blur`, in `color` at `opacity` (0 to 1), as a layer under it.
+pub fn drop_shadow(src: &RgbaImage, dx: i32, dy: i32, blur: u32, color: [u8; 4], opacity: f32) -> RgbaImage {
+    let (w, h) = src.dimensions();
+    let mut m = GrayImage::new(w, h);
+    for (x, y, p) in src.enumerate_pixels() {
+        let (nx, ny) = (x as i64 + dx as i64, y as i64 + dy as i64);
+        if nx >= 0 && ny >= 0 && nx < w as i64 && ny < h as i64 {
+            m.put_pixel(nx as u32, ny as u32, Luma([p[3]]));
+        }
+    }
+    let m = if blur > 0 { crate::pixel_edit::feather(&m, blur) } else { m };
+    let k = opacity.clamp(0.0, 1.0) * color[3] as f32 / 255.0;
+    let mut out = RgbaImage::new(w, h);
+    for (x, y, q) in out.enumerate_pixels_mut() {
+        let a = (m.get_pixel(x, y)[0] as f32 * k).round() as u8;
+        if a > 0 {
+            *q = Rgba([color[0], color[1], color[2], a]);
+        }
+    }
+    out
+}
+
+/// An outline of the layer `src`: its shape grown by `size` pixels, in
+/// `color`, as a layer under it.
+pub fn outline(src: &RgbaImage, size: u32, color: [u8; 4]) -> RgbaImage {
+    let (w, h) = src.dimensions();
+    let mut m = GrayImage::new(w, h);
+    for (x, y, p) in src.enumerate_pixels() {
+        m.put_pixel(x, y, Luma([p[3]]));
+    }
+    let g = if size > 0 { crate::pixel_edit::grow(&m, size as i32) } else { m };
+    let mut out = RgbaImage::new(w, h);
+    for (x, y, q) in out.enumerate_pixels_mut() {
+        let a = g.get_pixel(x, y)[0];
+        if a > 0 {
+            *q = Rgba([color[0], color[1], color[2], a]);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +239,38 @@ mod tests {
         let img = RgbaImage::from_pixel(10, 10, Rgba([0, 0, 0, 255]));
         assert!(quad(&img, [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]).is_none());
         assert!(quad(&RgbaImage::new(0, 0), [(0.0, 0.0); 4]).is_none());
+    }
+
+    /// A flip mirrors, a scale of 2 doubles about the centre, and no change
+    /// is the same picture.
+    #[test]
+    fn transform_flips_scales_and_keeps_the_size() {
+        let mut img = RgbaImage::from_pixel(20, 20, Rgba([0, 0, 0, 0]));
+        img.put_pixel(2, 10, Rgba([255, 0, 0, 255]));
+        let same = transform(&img, 1.0, 0.0, 0.0, 0.0, false, false);
+        assert_eq!(same, img);
+        let f = transform(&img, 1.0, 0.0, 0.0, 0.0, true, false);
+        assert_eq!(f.get_pixel(17, 10)[3], 255, "mirrored across");
+        assert_eq!(f.get_pixel(2, 10)[3], 0);
+        let big = transform(&img, 2.0, 0.0, 0.0, 0.0, false, false);
+        assert_eq!(big.dimensions(), (20, 20));
+        assert_eq!(big.get_pixel(10, 10)[3], 0, "the middle is clear here");
+    }
+
+    /// A shadow lies where the layer was moved to; an outline grows it.
+    #[test]
+    fn drop_shadow_and_outline_lie_beside_the_layer() {
+        let mut src = RgbaImage::from_pixel(30, 30, Rgba([0, 0, 0, 0]));
+        for y in 10..20 {
+            for x in 10..20 {
+                src.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        let sh = drop_shadow(&src, 5, 5, 0, [0, 0, 0, 255], 1.0);
+        assert_eq!(sh.get_pixel(17, 17)[3], 255);
+        assert_eq!(sh.get_pixel(11, 11)[3], 0);
+        let ol = outline(&src, 2, [255, 0, 0, 255]);
+        assert_eq!(ol.get_pixel(8, 15)[3], 255);
+        assert_eq!(ol.get_pixel(2, 2)[3], 0);
     }
 }

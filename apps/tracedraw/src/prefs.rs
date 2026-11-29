@@ -275,6 +275,9 @@ pub struct FormatPrefs {
     /// Save As starts at `.cdr` rather than TraceDraw for a drawing
     /// without a file (#613).
     pub save_new_as_cdr: bool,
+    /// File > Save asks the type and version every time, as Save As does,
+    /// instead of writing straight to the file (off: Save writes to it).
+    pub ask_on_save: bool,
     /// File > Export goes straight to the file with the last choices
     /// ("Do not show filter dialog").
     pub skip_export_dialog: bool,
@@ -327,6 +330,7 @@ impl Default for FormatPrefs {
             import_link_pictures: true,
             cdr_version: tracedraw_cdr::write::NEWEST_VERSION,
             save_new_as_cdr: false,
+            ask_on_save: false,
             skip_export_dialog: false,
             export_selected_only: false,
             pdf_text_as_curves: false,

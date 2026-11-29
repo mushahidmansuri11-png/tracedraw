@@ -306,7 +306,7 @@ pub fn pattern_maker_window(app: &mut crate::app::App, ctx: &egui::Context) {
     }
     let mut open = true;
     let mut apply = false;
-    crate::ui::chrome::window(crate::i18n::tr("pattern_maker.title"))
+    egui::Window::new(crate::i18n::tr("pattern_maker.title"))
         .open(&mut open)
         .resizable(false)
         .show(ctx, |ui| {

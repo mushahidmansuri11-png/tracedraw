@@ -70,6 +70,64 @@ pub(crate) fn curves_on_double_click(kind: &ShapeKind) -> bool {
     )
 }
 
+/// The eraser's shape: the nib (along the drag, as now), or what lies
+/// inside a box, an oval or a lasso drawn by the drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EraserShape {
+    #[default]
+    Nib,
+    Box,
+    Oval,
+    Lasso,
+}
+
+/// The rectangle with the drag's first and last points as opposite corners.
+pub fn box_band(points: &[Point]) -> tracedraw_core::geometry::BezPath {
+    let mut out = tracedraw_core::geometry::BezPath::new();
+    let (Some(a), Some(b)) = (points.first(), points.last()) else {
+        return out;
+    };
+    if points.len() < 2 || (a.x - b.x).abs() < 1e-9 || (a.y - b.y).abs() < 1e-9 {
+        return out;
+    }
+    let r = tracedraw_core::geometry::Rect::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
+    use tracedraw_core::geometry::Shape as _;
+    r.to_path(0.01)
+}
+
+/// The ellipse inside the box of the drag's first and last points.
+pub fn oval_band(points: &[Point]) -> tracedraw_core::geometry::BezPath {
+    use tracedraw_core::geometry::Shape as _;
+    let mut out = tracedraw_core::geometry::BezPath::new();
+    let (Some(a), Some(b)) = (points.first(), points.last()) else {
+        return out;
+    };
+    if points.len() < 2 || (a.x - b.x).abs() < 1e-9 || (a.y - b.y).abs() < 1e-9 {
+        return out;
+    }
+    let c = tracedraw_core::geometry::Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+    let e = tracedraw_core::geometry::Ellipse::new(
+        c,
+        ((a.x - b.x).abs() / 2.0, (a.y - b.y).abs() / 2.0),
+        0.0,
+    );
+    e.to_path(0.01)
+}
+
+/// The closed polygon of the drag's points: a lasso.
+pub fn lasso_band(points: &[Point]) -> tracedraw_core::geometry::BezPath {
+    let mut out = tracedraw_core::geometry::BezPath::new();
+    if points.len() < 3 {
+        return out;
+    }
+    out.move_to(points[0]);
+    for p in &points[1..] {
+        out.line_to(*p);
+    }
+    out.close_path();
+    out
+}
+
 impl App {
     /// A node drag (`Drag::NodeMove`) reaching `p`: the grabbed node snaps
     /// and the chosen nodes follow; Ctrl keeps the move horizontal or
@@ -2364,6 +2422,14 @@ impl App {
     /// pressure gives at each place (#883), from a fifth of the width at
     /// the lightest touch.
     pub fn eraser_band(&self, points: &[Point]) -> tracedraw_core::geometry::BezPath {
+        // The shape modes erase what lies inside a box, an oval or a
+        // lasso drawn with the drag (on release); the nib erases along it.
+        match self.eraser_shape {
+            EraserShape::Box => return box_band(points),
+            EraserShape::Oval => return oval_band(points),
+            EraserShape::Lasso => return lasso_band(points),
+            EraserShape::Nib => {}
+        }
         // The hand's shake, about two screen pixels, is smoothed away
         // so the edge left is smooth and has few nodes (#2831).
         let steady = 2.0 / f64::from(self.view.zoom.max(1e-3));
@@ -3536,5 +3602,19 @@ mod every_segment_tests {
         assert_eq!(len(&app), 9);
         app.undo();
         assert_eq!(len(&app), 5);
+    }
+
+    /// The box, oval and lasso bands cover their areas: a 20 by 10 box is
+    /// 200, its oval about 157, a triangle of the same corners is 100; a
+    /// drag that is a line makes no band.
+    #[test]
+    fn the_eraser_shapes_cover_their_areas() {
+        let pts = [Point::new(0.0, 0.0), Point::new(20.0, 10.0)];
+        assert!((box_band(&pts).area().abs() - 200.0).abs() < 1e-6);
+        assert!((oval_band(&pts).area().abs() - 157.08).abs() < 0.5);
+        let tri = [Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(0.0, 10.0)];
+        assert!((lasso_band(&tri).area().abs() - 100.0).abs() < 1e-6);
+        assert!(box_band(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0)]).elements().is_empty());
+        assert!(lasso_band(&tri[..2]).elements().is_empty());
     }
 }

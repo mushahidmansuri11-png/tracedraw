@@ -342,6 +342,11 @@ pub fn file_formats_page(app: &mut App, ui: &mut Ui) {
 
         ui.end_row();
     });
+    ui.checkbox(&mut f.ask_on_save, tr("options.ask_on_save"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.ask_on_save",
+            "options.ask_on_save_tip",
+        ));
     ui.checkbox(&mut f.save_new_as_cdr, tr("options.save_new_as_cdr"))
         .rich_tip(crate::ui::tips::pair(
             "options.save_new_as_cdr",
