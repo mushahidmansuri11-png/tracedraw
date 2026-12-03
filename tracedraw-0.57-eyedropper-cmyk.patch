@@ -1,0 +1,72 @@
+diff -ruN /home/claude/u57/tracedraw-0.57.1/apps/tracedraw/src/ui/mod.rs e57/apps/tracedraw/src/ui/mod.rs
+--- /home/claude/u57/tracedraw-0.57.1/apps/tracedraw/src/ui/mod.rs	2026-12-02 11:54:37.000000000 +0000
++++ e57/apps/tracedraw/src/ui/mod.rs	2026-12-03 08:40:46.924926205 +0000
+@@ -164,6 +164,7 @@
+ mod tip_audit;
+ pub mod tips;
+ pub mod toolbar;
++pub mod toolbar_cmyk;
+ pub mod toolbox;
+ pub mod transform_docker;
+ pub mod transform_each;
+diff -ruN /home/claude/u57/tracedraw-0.57.1/apps/tracedraw/src/ui/toolbar.rs e57/apps/tracedraw/src/ui/toolbar.rs
+--- /home/claude/u57/tracedraw-0.57.1/apps/tracedraw/src/ui/toolbar.rs	2026-12-02 11:54:37.000000000 +0000
++++ e57/apps/tracedraw/src/ui/toolbar.rs	2026-12-03 08:40:44.506143578 +0000
+@@ -2131,6 +2131,18 @@
+                             .color(Tokens::text_dim())
+                             .size(11.0),
+                     );
++                    // The sample in CMYK inks, in per cent, beside the RGB.
++                    if let crate::ui::toolbar_cmyk::Inks(c_, m_, y_, k_) =
++                        crate::ui::toolbar_cmyk::inks(c)
++                    {
++                        ui.label(
++                            egui::RichText::new(format!(
++                                "C:{c_:.0} M:{m_:.0} Y:{y_:.0} K:{k_:.0}"
++                            ))
++                            .color(Tokens::text_dim())
++                            .size(11.0),
++                        );
++                    }
+                 } else {
+                     crate::ui::propbar::bar_hint(ui, tr("hint.bar_eyedropper"));
+                 }
+diff -ruN /home/claude/u57/tracedraw-0.57.1/apps/tracedraw/src/ui/toolbar_cmyk.rs e57/apps/tracedraw/src/ui/toolbar_cmyk.rs
+--- /home/claude/u57/tracedraw-0.57.1/apps/tracedraw/src/ui/toolbar_cmyk.rs	1970-01-01 00:00:00.000000000 +0000
++++ e57/apps/tracedraw/src/ui/toolbar_cmyk.rs	2026-12-03 08:40:44.506300737 +0000
+@@ -0,0 +1,35 @@
++//! The CMYK inks of a sampled colour, in per cent, for the Eyedropper's bar
++//! (the bar shows them beside the RGB). A colour in another model is
++//! converted to CMYK first; a spot or registration colour uses its process
++//! inks.
++
++use tracedraw_core::Color;
++
++/// The four inks in per cent (0 to 100).
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct Inks(pub f32, pub f32, pub f32, pub f32);
++
++/// The CMYK inks of `c` in per cent.
++pub fn inks(c: Color) -> Inks {
++    let k = match c {
++        Color::Cmyk { .. } => c,
++        other => other.process().convert_to("CMYK"),
++    };
++    match k {
++        Color::Cmyk { c, m, y, k } => Inks(c * 100.0, m * 100.0, y * 100.0, k * 100.0),
++        _ => Inks(0.0, 0.0, 0.0, 100.0),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A CMYK colour keeps its inks; pure black is all key ink.
++    #[test]
++    fn the_inks_are_in_per_cent() {
++        assert_eq!(inks(Color::Cmyk { c: 0.5, m: 0.0, y: 0.25, k: 1.0 }), Inks(50.0, 0.0, 25.0, 100.0));
++        let black = inks(Color::rgb8(0, 0, 0));
++        assert!((black.3 - 100.0).abs() < 0.5, "{black:?}");
++    }
++}

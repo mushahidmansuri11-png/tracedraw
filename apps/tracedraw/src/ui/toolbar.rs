@@ -2131,6 +2131,18 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                             .color(Tokens::text_dim())
                             .size(11.0),
                     );
+                    // The sample in CMYK inks, in per cent, beside the RGB.
+                    if let crate::ui::toolbar_cmyk::Inks(c_, m_, y_, k_) =
+                        crate::ui::toolbar_cmyk::inks(c)
+                    {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "C:{c_:.0} M:{m_:.0} Y:{y_:.0} K:{k_:.0}"
+                            ))
+                            .color(Tokens::text_dim())
+                            .size(11.0),
+                        );
+                    }
                 } else {
                     crate::ui::propbar::bar_hint(ui, tr("hint.bar_eyedropper"));
                 }

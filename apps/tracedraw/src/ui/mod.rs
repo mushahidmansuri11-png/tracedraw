@@ -164,6 +164,7 @@ pub mod update_progress;
 mod tip_audit;
 pub mod tips;
 pub mod toolbar;
+pub mod toolbar_cmyk;
 pub mod toolbox;
 pub mod transform_docker;
 pub mod transform_each;
