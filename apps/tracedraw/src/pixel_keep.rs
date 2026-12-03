@@ -224,6 +224,7 @@ pub fn load(text: &str, png: &[u8]) -> Option<(Vec<PixelLayer>, usize)> {
                 adjust: s.adjust,
                 style: s.style,
                 text: s.text,
+                smart: None,
             })
         })
         .collect::<Option<Vec<_>>>()?;

@@ -492,6 +492,9 @@ pub struct PixelLayer {
     /// everything beneath it (through its mask and opacity), changeable
     /// at any time.
     pub adjust: Option<tracedraw_core::BitmapEffect>,
+    /// A smart object's source and transform (see `pixel_smart.rs`); its
+    /// pixels are drawn from it, and it counts as locked.
+    pub smart: Option<crate::pixel_smart::SmartSource>,
     /// Its styles (shadow, glow, bevel, outline, overlays), worked out
     /// from its see-through each time the layers are put together
     /// (#4369).
@@ -514,6 +517,7 @@ impl PixelLayer {
             adjust: None,
             style: None,
             text: None,
+            smart: None,
         }
     }
 
@@ -1090,7 +1094,7 @@ impl PixelImage {
     pub fn active_locked(&self) -> bool {
         self.layers
             .get(self.active)
-            .is_some_and(|l| l.locked || l.adjust.is_some())
+            .is_some_and(|l| l.locked || l.adjust.is_some() || l.smart.is_some())
     }
 
     /// The layer in use is locked by its lock box (its mask may still be
@@ -1164,6 +1168,7 @@ impl PixelImage {
             n.clip = f.clip;
             n.style = f.style;
             n.text = f.text;
+            n.smart = f.smart;
         }
     }
 

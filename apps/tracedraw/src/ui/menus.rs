@@ -4348,6 +4348,7 @@ pub(crate) fn layout_menu(app: &mut App, ui: &mut Ui) {
     ) {
         app.fit_page_to_drawing();
     }
+    crate::layout_grids::grids_menu(ui, app);
     if item(ui, "menu.layout.page_background", "", true) {
         app.dialog = Dialog::Options;
         app.options_page = crate::ui::dialogs::OptionsPage::Background;

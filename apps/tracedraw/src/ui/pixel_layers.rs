@@ -404,6 +404,11 @@ enum RowAsk {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowCmd {
     Rename,
+    SmartMake,
+    SmartRaster,
+    SmartBigger,
+    SmartSmaller,
+    SmartTurn,
     Duplicate,
     Delete,
     Up,
@@ -428,6 +433,21 @@ fn run_cmd(pe: &mut PixelEdit, c: RowCmd) {
     let i = pe.pi.active;
     match c {
         RowCmd::Rename => {}
+        RowCmd::SmartMake => {
+            pe.apply_all(true, |pi| pi.make_smart().then(|| full(pi)).flatten());
+        }
+        RowCmd::SmartRaster => {
+            pe.apply_all(true, |pi| pi.rasterize_smart().then(|| full(pi)).flatten());
+        }
+        RowCmd::SmartBigger => {
+            pe.apply_all(true, |pi| pi.scale_smart(1.25).then(|| full(pi)).flatten());
+        }
+        RowCmd::SmartSmaller => {
+            pe.apply_all(true, |pi| pi.scale_smart(0.8).then(|| full(pi)).flatten());
+        }
+        RowCmd::SmartTurn => {
+            pe.apply_all(true, |pi| pi.turn_smart(90.0).then(|| full(pi)).flatten());
+        }
         RowCmd::Duplicate => {
             pe.apply_all(true, |pi| {
                 pi.duplicate_layer(name.clone());
@@ -523,6 +543,12 @@ fn row_menu(ui: &mut Ui, pe: &PixelEdit, i: usize) -> Option<RowCmd> {
     entry(ui, "pixel.layer.down", LayerIcon::Down, i > 0, RowCmd::Down);
     entry(ui, "pixel.layer.merge_down", LayerIcon::MergeDown, i > 0, RowCmd::MergeDown);
     entry(ui, "pixel.layer.flatten", LayerIcon::Flatten, pe.pi.is_layered(), RowCmd::Flatten);
+    let is_smart = l.smart.is_some();
+    entry(ui, "pixel.smart.make", LayerIcon::New, !is_smart, RowCmd::SmartMake);
+    entry(ui, "pixel.smart.raster", LayerIcon::Flatten, is_smart, RowCmd::SmartRaster);
+    entry(ui, "pixel.smart.bigger", LayerIcon::Up, is_smart, RowCmd::SmartBigger);
+    entry(ui, "pixel.smart.smaller", LayerIcon::Down, is_smart, RowCmd::SmartSmaller);
+    entry(ui, "pixel.smart.turn", LayerIcon::EditMask, is_smart, RowCmd::SmartTurn);
     crate::ui::menus::sep(ui);
     if has_mask {
         entry(ui, "pixel.mask.edit", LayerIcon::EditMask, true, RowCmd::PaintMask);

@@ -2015,6 +2015,13 @@ pub struct App {
     >,
     pub rasterize_complex_effects: bool,
     pub show_bleed: bool,
+    /// Layout > Grids (layout_grids.rs): the grid made last, the magazine grid
+    /// window, and the logo grid's cell and clearspace distance (mm).
+    pub grid_lines: Vec<tracedraw_core::document::GuideLine>,
+    pub page_grid: crate::layout_grids::PageGridForm,
+    pub show_page_grid: bool,
+    pub logo_cell: f64,
+    pub clearspace_mm: f64,
     pub show_printable_area: bool,
     /// The printers' hard margins, read off the interface's thread: the
     /// printable area on the canvas and in Print Preview (#1924).
@@ -3921,6 +3928,11 @@ impl App {
             view_plate_doc: std::cell::RefCell::new(None),
             rasterize_complex_effects: true,
             show_bleed: false,
+            grid_lines: Vec::new(),
+            page_grid: Default::default(),
+            show_page_grid: false,
+            logo_cell: 10.0,
+            clearspace_mm: 5.0,
             show_printable_area: false,
             printer_margins: Default::default(),
             mask_outside_page: false,
