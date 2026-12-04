@@ -1829,6 +1829,23 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 {
                     app.eraser_square = true;
                 }
+                // The shape the Eraser removes with: the nib, or what lies in a
+                // box, an oval or a lasso drawn by the drag.
+                use crate::eraser_shape::EraserShape;
+                for (shape, glyph, key) in [
+                    (EraserShape::Nib, "\u{270e}", "toolbar.eraser_nib"),
+                    (EraserShape::Box, "\u{25ad}", "toolbar.eraser_box"),
+                    (EraserShape::Oval, "\u{2b2d}", "toolbar.eraser_oval"),
+                    (EraserShape::Lasso, "\u{3030}", "toolbar.eraser_lasso"),
+                ] {
+                    if ui
+                        .add(egui::Button::new(glyph).selected(app.eraser_shape == shape))
+                        .rich_tip(tr(key))
+                        .clicked()
+                    {
+                        app.eraser_shape = shape;
+                    }
+                }
                 // On pictures: a soft edge and how much it takes (#3043).
                 for (key, v) in [
                     ("toolbar.eraser_hardness", &mut app.eraser_hardness),

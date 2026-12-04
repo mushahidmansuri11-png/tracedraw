@@ -2376,6 +2376,11 @@ impl App {
     /// pressure gives at each place (#883), from a fifth of the width at
     /// the lightest touch.
     pub fn eraser_band(&self, points: &[Point]) -> tracedraw_core::geometry::BezPath {
+        // A box, an oval or a lasso removes what lies inside the shape the
+        // drag makes; the nib keeps its own band below.
+        if let Some(area) = crate::eraser_shape::band(self.eraser_shape, points) {
+            return area;
+        }
         // The hand's shake, about two screen pixels, is smoothed away
         // so the edge left is smooth and has few nodes (#2831).
         let steady = 2.0 / f64::from(self.view.zoom.max(1e-3));

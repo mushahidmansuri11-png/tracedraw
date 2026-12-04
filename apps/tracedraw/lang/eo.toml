@@ -13238,3 +13238,7 @@ pixel.smart.raster = "Rasterize smart object" # mt
 pixel.smart.bigger = "Smart object bigger" # mt
 pixel.smart.smaller = "Smart object smaller" # mt
 pixel.smart.turn = "Turn smart object 90°" # mt
+toolbar.eraser_nib = "Nib: erases along the drag, with the round or square nib" # mt
+toolbar.eraser_box = "Box: erases what lies inside the rectangle the drag makes" # mt
+toolbar.eraser_oval = "Oval: erases what lies inside the ellipse the drag makes" # mt
+toolbar.eraser_lasso = "Lasso: erases what lies inside the shape the drag draws" # mt

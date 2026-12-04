@@ -280,6 +280,7 @@ mod shadow_tool;
 #[cfg(test)]
 mod shadow_split_tests;
 mod shape_builder;
+mod eraser_shape;
 mod shape_tool;
 #[cfg(test)]
 mod shaping_tests;

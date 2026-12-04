@@ -1535,6 +1535,8 @@ pub struct App {
     /// Eraser nib: thickness in mm and shape.
     pub eraser_width: f64,
     pub eraser_square: bool,
+    /// The Eraser's shape: the nib, or a box, an oval or a lasso (eraser_shape.rs).
+    pub eraser_shape: crate::eraser_shape::EraserShape,
     /// The Eraser on pictures (#3043): hardness, the share of the nib's
     /// radius erased fully before the edge fades out (0 to 1), and
     /// strength, how much of a pixel it erases at most (0 to 1).
@@ -3733,6 +3735,7 @@ impl App {
             brush_radius: 10.0,
             eraser_width: 6.35,
             eraser_square: false,
+            eraser_shape: Default::default(),
             eraser_hardness: 0.5,
             eraser_strength: 1.0,
             shadow_default: tracedraw_core::Shadow::default(),
