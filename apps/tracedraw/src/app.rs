@@ -2017,6 +2017,8 @@ pub struct App {
     >,
     pub rasterize_complex_effects: bool,
     pub show_bleed: bool,
+    /// The touch panel strip and Full mode (touch_panels.rs).
+    pub touch_panels: crate::touch_panels::TouchPanels,
     /// Object > Pattern Maker (pattern_maker.rs): its settings and window.
     pub pattern_settings: crate::pattern_maker::Settings,
     pub show_pattern_maker: bool,
@@ -3934,6 +3936,7 @@ impl App {
             view_plate_doc: std::cell::RefCell::new(None),
             rasterize_complex_effects: true,
             show_bleed: false,
+            touch_panels: Default::default(),
             pattern_settings: Default::default(),
             show_pattern_maker: false,
             grid_lines: Vec::new(),

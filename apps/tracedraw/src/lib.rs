@@ -283,6 +283,7 @@ mod shadow_split_tests;
 mod shape_builder;
 mod eraser_shape;
 mod shape_tool;
+mod touch_panels;
 #[cfg(test)]
 mod shaping_tests;
 mod shelf;
