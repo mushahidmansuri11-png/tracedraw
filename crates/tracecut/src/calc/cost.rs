@@ -43,14 +43,17 @@ pub enum ServiceUnit {
     Piece,
     /// Per hour of cutting time.
     Hour,
+    /// Per pierce (each outline is started once).
+    Pierce,
 }
 
 impl ServiceUnit {
-    pub const ALL: [ServiceUnit; 4] = [
+    pub const ALL: [ServiceUnit; 5] = [
         ServiceUnit::Metre,
         ServiceUnit::SquareMetre,
         ServiceUnit::Piece,
         ServiceUnit::Hour,
+        ServiceUnit::Pierce,
     ];
 }
 
@@ -139,6 +142,8 @@ pub struct Quantities {
     pub cut_length: f64,
     /// Cutting time (hours).
     pub hours: f64,
+    /// Pierces: one per object's outline, where the torch starts a cut.
+    pub pierces: f64,
 }
 
 /// The unit of a cost line's quantity.
@@ -148,6 +153,7 @@ pub enum QtyUnit {
     Metre,
     Piece,
     Hour,
+    Pierce,
 }
 
 /// One line of the cost table.
@@ -321,6 +327,7 @@ pub fn cost(
             ServiceUnit::SquareMetre => (area_m2, QtyUnit::SquareMetre),
             ServiceUnit::Piece => (sizes.len() as f64 * copies, QtyUnit::Piece),
             ServiceUnit::Hour => (non_negative(q.hours) * copies, QtyUnit::Hour),
+            ServiceUnit::Pierce => (non_negative(q.pierces) * copies, QtyUnit::Pierce),
         };
         push(&sv.name, false, qty, unit, sv.price);
     }
@@ -357,6 +364,7 @@ impl ServiceUnit {
             ServiceUnit::SquareMetre => "m2",
             ServiceUnit::Piece => "piece",
             ServiceUnit::Hour => "hour",
+            ServiceUnit::Pierce => "pierce",
         }
     }
 
@@ -369,6 +377,7 @@ impl ServiceUnit {
             "m2" | "m\u{b2}" | "sqm" => Some(ServiceUnit::SquareMetre),
             "piece" | "pc" | "pcs" | "each" => Some(ServiceUnit::Piece),
             "hour" | "h" | "hr" => Some(ServiceUnit::Hour),
+            "pierce" | "pierces" => Some(ServiceUnit::Pierce),
             _ => None,
         }
     }

@@ -926,6 +926,18 @@ impl App {
             blocks: job.blocks.clone(),
             cut_length: job.measurement.length,
             hours: est.total_s / 3600.0,
+            // One pierce per outline: the outside of each object and each of
+            // its holes (each subpath starts with a move).
+            pierces: outlines
+                .iter()
+                .flatten()
+                .map(|p| {
+                    p.elements()
+                        .iter()
+                        .filter(|e| matches!(e, tracedraw_core::geometry::PathEl::MoveTo(_)))
+                        .count()
+                })
+                .sum::<usize>() as f64,
         };
         let material = Material {
             name: tr("tracecut.cost_material"),
@@ -964,6 +976,7 @@ impl App {
             cost::QtyUnit::Metre => "m",
             cost::QtyUnit::Piece => "×",
             cost::QtyUnit::Hour => "h",
+            cost::QtyUnit::Pierce => "×",
         };
         let mut lines = vec![trf(
             "tracecut.cost_total",
