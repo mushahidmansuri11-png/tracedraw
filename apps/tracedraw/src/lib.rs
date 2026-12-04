@@ -234,6 +234,7 @@ mod picture_mosaic;
 mod picture_plates;
 mod pixel_adjust;
 mod layout_grids;
+mod pattern_maker;
 mod pixel_edit;
 mod pixel_edit_app;
 mod pixel_keep;

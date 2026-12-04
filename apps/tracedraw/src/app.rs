@@ -2017,6 +2017,9 @@ pub struct App {
     >,
     pub rasterize_complex_effects: bool,
     pub show_bleed: bool,
+    /// Object > Pattern Maker (pattern_maker.rs): its settings and window.
+    pub pattern_settings: crate::pattern_maker::Settings,
+    pub show_pattern_maker: bool,
     /// Layout > Grids (layout_grids.rs): the grid made last, the magazine grid
     /// window, and the logo grid's cell and clearspace distance (mm).
     pub grid_lines: Vec<tracedraw_core::document::GuideLine>,
@@ -3931,6 +3934,8 @@ impl App {
             view_plate_doc: std::cell::RefCell::new(None),
             rasterize_complex_effects: true,
             show_bleed: false,
+            pattern_settings: Default::default(),
+            show_pattern_maker: false,
             grid_lines: Vec::new(),
             page_grid: Default::default(),
             show_page_grid: false,
